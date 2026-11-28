@@ -31,10 +31,11 @@ jobs:
       - name: Existing RomM conflicts and snapshot decisions
         run: python engine/tests/test_save_channels.py
       - name: Shared memory card preservation
-        run: |
-          python engine/tests/test_ps2_memcard.py
-          python engine/tests/test_ps2_sync.py
-          python engine/tests/test_foreign_saves.py
+        run: python engine/tests/test_ps2_memcard.py
+      - name: Per-game PS2 restore
+        run: python engine/tests/test_ps2_sync.py
+      - name: Foreign whole-card restore
+        run: python engine/tests/test_foreign_saves.py
       - name: Snapshot state bank restore and isolation
         run: python engine/tests/test_snapshot_states.py
       - name: Folder save round trips
