@@ -14,6 +14,9 @@ selects `snes9x-x64.exe`, falling back to `snes9x.exe`, and writes
 `<effective launcher saves>/<system>/snes9x/sstates`.
 Generation can fail or be bypassed: the resolver reads the **actual config**,
 including absolute/relative overrides; missing/empty keys never use guessed roots.
+The second-pass resolver also uses #12's launcher path helpers to honor the
+actual `snes9x`/`installpath` folder override, rather than assuming
+`emulators/snes9x`. The content file must exist.
 
 [Snes9x 1.63 Windows source](https://github.com/snes9xgit/snes9x/blob/1.63/win32/wsnes9x.cpp)
 uses the content stem plus `.srm`, and numbered state extensions `.000` through
@@ -23,6 +26,13 @@ are ten banks of ten slots.
 [Directory resolution](https://github.com/snes9xgit/snes9x/blob/1.63/win32/win32.cpp)
 is executable-relative, not the caller's CWD. The native source version is
 naming evidence, not proof of the patched binary shipped by RetroBat.
+Only exact `1.63` runtime/core identities are accepted by this fixture adapter.
+[Native config parser](https://github.com/snes9xgit/snes9x/blob/1.63/conffile.cpp)
+and [key/comment semantics](https://github.com/snes9xgit/snes9x/blob/1.63/conffile.h)
+establish case-sensitive keys, last duplicate wins, backslash continuation,
+inline `#` comments and `##` escaping. Malformed config is refused explicitly.
+Linked artifact/config paths (including parent symlinks and Windows reparse
+points) are refused and artifact paths are rechecked during operations.
 
 ## Acceptance evidence
 

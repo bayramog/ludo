@@ -40,10 +40,14 @@ class RetroBatEvidenceTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.emulators = self.root / 'emulators'
         self.emulator = self.emulators / 'snes9x'
         self.emulator.mkdir(parents=True)
+        (self.root / 'Game (USA).sfc').write_bytes(b'fixture content')
+        self.local = self.root / 'emulationstation'
+        self.local.mkdir()
+        (self.local / 'emulatorLauncher.cfg').write_text('snes9x=snes9x\n')
         self.installation = RetroBatInstallation(
             'retrobat-a', str(self.root), '8.3.1', '', '',
             {'emulators': str(self.emulators), 'saves': str(self.root / 'saves')})
@@ -178,6 +182,48 @@ class RetroBatEvidenceTests(unittest.TestCase):
                                        adapter.path, lambda: False, exclusive=True)
             with self.subTest(field=field), self.assertRaises(ValueError):
                 target.restore(pack)
+
+    def test_snes_native_config_comments_case_duplicates_and_continuations(self):
+        (self.emulator / 'snes9x.conf').write_text(
+            '[Settings\\Win\\Files]\n'
+            'dir:Savestates=wrong-case\n'
+            'Dir:Savestates=obsolete\n'
+            'Dir:Savestates = "../../saves/##named" # native comment\n'
+            'Dir:SRAM = ../../saves/\\\n'
+            '  battery\n')
+        self.assertEqual(self.adapter().path.parent, self.root / 'saves/#named')
+        self.assertEqual(self.adapter(kind='save', slot='battery').path.parent,
+                         self.root / 'saves/battery')
+        (self.emulator / 'snes9x.conf').write_text(
+            '[Settings\\Win\\Files]\ndir:Savestates=wrong-case\n')
+        with self.assertRaisesRegex(NotImplementedError, 'unknown'):
+            self.adapter()
+
+    def test_launcher_folder_override_and_retargeted_parent_cannot_overwrite_shared_storage(self):
+        original = self.emulator
+        self.emulator = self.root / 'custom-snes9x'
+        self.emulator.mkdir()
+        (self.local / 'emulatorLauncher.cfg').write_text(f'snes9x={self.emulator}\n')
+        self.config(state='../owned')
+        (original / 'snes9x.conf').write_text('[Settings\\Win\\Files]\nDir:Savestates=wrong\n')
+        adapter = self.adapter()
+        self.assertEqual(adapter.path.parent, self.root / 'owned')
+        adapter.path.parent.mkdir()
+        adapter.path.write_bytes(b'owned')
+        pack = self.root / 'artifact.zip'
+        adapter.pack(pack)
+        adapter.path.unlink()
+        adapter.path.parent.rmdir()
+        shared = self.root / 'shared'
+        shared.mkdir()
+        unrelated = shared / adapter.path.name
+        unrelated.write_bytes(b'unrelated')
+        adapter.path.parent.symlink_to(shared, target_is_directory=True)
+        for operation in (adapter.discover, lambda: adapter.pack(pack),
+                          lambda: adapter.restore(pack), self.adapter):
+            with self.assertRaisesRegex(ValueError, 'Linked storage'):
+                operation()
+        self.assertEqual(unrelated.read_bytes(), b'unrelated')
 
 
 class AdapterTests(unittest.TestCase):

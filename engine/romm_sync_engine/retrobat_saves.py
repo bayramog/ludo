@@ -3,14 +3,13 @@
 Inventory entries are not support claims. Only evidenced, explicitly owned
 files can reach FileSaveAdapter; unknown/shared storage has no fallback.
 """
-import configparser
 import os
 from pathlib import Path, PurePosixPath
 import re
 
 from .installations import Capability
-from .retrobat import RetroBatError, resolve_path
-from .save_adapters import FileSaveAdapter, portable_member
+from .retrobat import RetroBatError, _app_path, _config, resolve_path
+from .save_adapters import FileSaveAdapter, _is_link, portable_member
 
 
 # System/core pairs from the pinned 8.3.1 manifest; reasons describe Ludo,
@@ -72,6 +71,49 @@ def capability(context, kind):
     return Capability('unknown', 'automated', OPEN_REASONS[context.emulator])
 
 
+def _unlinked_path(path):
+    for part in (path, *path.parents):
+        if _is_link(part):
+            raise ValueError(f'Linked storage has no exclusive ownership evidence: {part}')
+
+
+def _snes9x_directory(emulator_dir, kind):
+    config_path = emulator_dir / 'snes9x.conf'
+    _unlinked_path(config_path)
+    lines = iter(config_path.read_text(encoding='utf-8-sig').splitlines())
+    section = ''
+    settings = {}
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith(('#', ';')):
+            continue
+        if line.startswith('['):
+            if not line.endswith(']'):
+                raise RetroBatError('Malformed Snes9x section')
+            section = line[1:-1].strip()
+            continue
+        while line.endswith('\\'):
+            continuation = next(lines, None)
+            if continuation is None:
+                raise RetroBatError('Incomplete Snes9x config continuation')
+            line = line[:-1] + continuation.strip()
+        if '=' not in line:
+            raise RetroBatError('Malformed Snes9x setting')
+        key, raw = line.split('=', 1)
+        # Native ConfigEntry uses ## for a literal #, even inside quotes.
+        raw = re.sub(r'##|#.*', lambda match: '#' if match[0] == '##' else '', raw).strip()
+        if raw.startswith('"') and raw.endswith('"'):
+            raw = raw[1:-1]
+        settings[section, key.strip()] = raw
+    key = 'Dir:SRAM' if kind == 'save' else 'Dir:Savestates'
+    raw = settings.get((r'Settings\Win\Files', key))
+    if raw is None:
+        raise NotImplementedError(f'Effective Snes9x {key} is unknown')
+    if not raw:
+        raise NotImplementedError(f'Empty Snes9x {key} needs native fallback evidence')
+    return Path(resolve_path(raw, str(emulator_dir), windows=os.name == 'nt'))
+
+
 def file_adapter(installation, context, identity, writing, *, exclusive=False):
     """Resolve one Snes9x artifact, not an entire save tree or a RomM mapping.
 
@@ -90,32 +132,22 @@ def file_adapter(installation, context, identity, writing, *, exclusive=False):
             or identity.core != (context.core or context.emulator)
             or identity.os != 'windows'):
         raise ValueError('Save identity does not match the selected Windows runtime')
-    for version in (identity.runtime_version, identity.core_version):
-        if version.casefold() in ('unknown', 'none', 'default'):
-            raise ValueError('Exact native version evidence is required')
+    if identity.runtime_version != '1.63' or identity.core_version != '1.63':
+        raise ValueError('Snes9x naming evidence is limited to native version 1.63')
     member = PurePosixPath(identity.member)
     portable_member(member.name)
     rom = Path(context.rom)
-    if not rom.is_absolute() or rom.name != member.name:
+    if not rom.is_absolute() or rom.name != member.name or not rom.is_file():
         raise ValueError('Exact resolved content member is required')
     if rom.suffix.lower() in ('.zip', '.7z', '.squashfs'):
         raise NotImplementedError('Archive member resolution has no Snes9x evidence')
-    if not exclusive:
+    if exclusive is not True:
         raise ValueError('Shared or colliding names need a format-aware ownership adapter')
-    emulator_dir = Path(installation.paths['emulators']) / 'snes9x'
-    config = configparser.ConfigParser(interpolation=None, delimiters=('=',))
-    config.read_string((emulator_dir / 'snes9x.conf').read_text(encoding='utf-8-sig'))
-    section = r'Settings\Win\Files'
-    key = 'Dir:SRAM' if identity.kind == 'save' else 'Dir:Savestates'
-    if not config.has_option(section, key):
-        raise NotImplementedError(f'Effective Snes9x {key} is unknown')
-    raw = config.get(section, key).strip().strip('"')
-    if not raw:
-        raise NotImplementedError(f'Empty Snes9x {key} needs native fallback evidence')
-    # Snes9x resolves relative settings against the executable directory.
-    directory = Path(resolve_path(raw, str(emulator_dir), windows=os.name == 'nt'))
+    local = Path(installation.root) / 'emulationstation'
+    emulator_dir = _app_path(_config(local / 'emulatorLauncher.cfg'), local, context.emulator)
+    directory = _snes9x_directory(emulator_dir, identity.kind)
     if directory.exists() and not directory.is_dir():
-        raise RetroBatError(f'Snes9x {key} is not a directory')
+        raise RetroBatError('Configured Snes9x storage is not a directory')
     if identity.kind == 'save':
         if identity.slot != 'battery' or identity.format != 'snes9x-sram':
             raise ValueError('Expected Snes9x battery SRAM identity')
@@ -124,5 +156,13 @@ def file_adapter(installation, context, identity, writing, *, exclusive=False):
         if identity.format != 'snes9x-state' or not re.fullmatch(r'(?:0|[1-9][0-9]?)', identity.slot):
             raise ValueError('Expected Snes9x numbered state slot 0 through 99')
         extension = f'.{int(identity.slot):03d}'
-    return FileSaveAdapter(identity, directory / (member.stem + extension),
-                           writing, exclusive=True)
+    filename = member.stem + extension
+    portable_member(filename)
+    path = directory / filename
+    _unlinked_path(path)
+
+    def guarded_writing():
+        _unlinked_path(path)
+        return writing()
+
+    return FileSaveAdapter(identity, path, guarded_writing, exclusive=True)
