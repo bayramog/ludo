@@ -58,7 +58,7 @@ class RetroBatEvidenceTests(unittest.TestCase):
 
     def config(self, save='../../saves/snes', state='../../saves/snes/snes9x/sstates'):
         (self.emulator / 'snes9x.conf').write_text(
-            '\ufeff[Settings\\Win\\Files]\r\n'
+            '[Settings\\Win\\Files]\r\n'
             f'Dir:SRAM = "{save}"\r\nDir:Savestates = "{state}"\r\n',
             encoding='utf-8')
 
@@ -198,6 +198,10 @@ class RetroBatEvidenceTests(unittest.TestCase):
         (self.emulator / 'snes9x.conf').write_text(
             '[Settings\\Win\\Files]\ndir:Savestates=wrong-case\n')
         with self.assertRaisesRegex(NotImplementedError, 'unknown'):
+            self.adapter()
+        (self.emulator / 'snes9x.conf').write_text(
+            '\ufeff[Settings\\Win\\Files]\nDir:Savestates=would-be-ignored-header\n')
+        with self.assertRaisesRegex(NotImplementedError, 'BOM-prefixed'):
             self.adapter()
 
     def test_launcher_folder_override_and_retargeted_parent_cannot_overwrite_shared_storage(self):

@@ -103,7 +103,10 @@ def _unlinked_path(path):
 def _snes9x_directory(emulator_dir, kind):
     config_path = emulator_dir / 'snes9x.conf'
     _unlinked_path(config_path)
-    lines = iter(config_path.read_text(encoding='utf-8-sig').splitlines())
+    text = config_path.read_text(encoding='utf-8')
+    if text.startswith('\ufeff'):
+        raise NotImplementedError('BOM-prefixed Snes9x config has no effective-section evidence')
+    lines = iter(text.splitlines())
     section = ''
     settings = {}
     for line in lines:

@@ -30,7 +30,7 @@ exercises save and state refusal for every unknown pair while retaining
 unrelated sentinel bytes. The data-driven native format table covers Snes9x,
 Stella, Supermodel and Raine (states only), with separate format/slot/root facts
 and a single artifact implementation. Snes9x fixtures exercise both system roots,
-all 100 slots, native config comments/duplicates/continuations, launcher-folder
+all 100 slots, native config comments/duplicates/continuations, BOM refusal, launcher-folder
 overrides and linked-parent refusal. Stella uses exact effective Cart_Name,
 all ten slots and CTY/FA2 files, never shared AtariVox/SaveKey EEPROM. Supermodel
 uses the native loader name and effective game catalog, never an archive-stem
@@ -59,7 +59,7 @@ were rerun after all implementation and fixture changes.
 | Existing worktree `.venv` | Reused Python 3.13.16 environment; dependencies present, no reinstall needed. |
 | `.venv/bin/python engine/tests/test_save_adapters.py RetroBatEvidenceTests` | Passed: 12 tests, all 19 groups / 30 manifest pairs covered through subtests. |
 | `.venv/bin/python engine/tests/test_save_adapters.py` | Passed: 38 tests, also passed under the canonical runner. |
-| `cd app && ../.venv/bin/pytest -q` | Passed: 717 tests, zero failures/skips, 134.95 seconds. |
+| `cd app && ../.venv/bin/pytest -q` | Passed: 717 tests, zero failures/skips, 135.39 seconds. |
 | `cd engine && PATH=$PWD/../.venv/bin:$PATH tests/run.sh` | Exit 1: 99 selected files, 93 passed, six inherited macOS failed groups; two documented native-library exclusions. |
 | Read-only six-file comparison against the integration worktree | Reproduced all six failing groups with `python -B tests/run.py --native` and the exact filenames below; no batch-caused failing groups. |
 | `.venv/bin/python -m compileall -q engine/romm_sync_engine/retrobat_saves.py` and `git diff --check` | Passed. |

@@ -33,6 +33,10 @@ establish case-sensitive keys, last duplicate wins, backslash continuation,
 inline `#` comments and `##` escaping. Malformed config is refused explicitly.
 Linked artifact/config paths (including parent symlinks and Windows reparse
 points) are refused and artifact paths are rechecked during operations.
+The [1.63 stream reader](https://github.com/snes9xgit/snes9x/blob/1.63/stream.cpp)
+and config parser do not strip UTF-8 BOM bytes. A BOM-prefixed first section can
+be ignored natively, so the adapter explicitly refuses BOM-prefixed configs
+instead of silently accepting an effective section the emulator did not read.
 
 ## Acceptance evidence
 
