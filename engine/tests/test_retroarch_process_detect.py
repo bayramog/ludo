@@ -9,6 +9,7 @@ stayed local until some other game's save triggered a sync.
 import sys
 import types
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -39,7 +40,8 @@ def running(procs):
         setattr(fake, err, type(err, (Exception,), {}))
     sys.modules['psutil'] = fake
     m = AutoSyncManager.__new__(AutoSyncManager)
-    return m.is_retroarch_running()
+    with patch.object(sys, 'platform', 'linux'):
+        return m.is_retroarch_running()
 
 
 ARGV = ['/app/retrodeck/components/retroarch/bin/retroarch', '-L',

@@ -6248,6 +6248,7 @@ class RomMClient:
         if not self.ensure_authenticated() or not save_id:
             return False
 
+        response = None
         try:
             download_url = urljoin(self.base_url, f"/api/{save_type}/{save_id}/content")
             params = []
@@ -6265,6 +6266,7 @@ class RomMClient:
             # Retry without device_id on 404
             if response.status_code == 404 and device_id:
                 download_url = urljoin(self.base_url, f"/api/{save_type}/{save_id}/content")
+                response.close()
                 response = self.session.get(download_url, stream=True, timeout=30)
                 used_device_id = False
 
@@ -6272,6 +6274,7 @@ class RomMClient:
             if response.status_code != 200 and fallback_url:
                 full_fallback = urljoin(self.base_url, fallback_url)
                 logging.debug(f"Trying fallback URL for {save_type} {save_id}: {fallback_url}")
+                response.close()
                 response = self.session.get(full_fallback, stream=True, timeout=30)
                 used_device_id = False
 
@@ -6305,6 +6308,9 @@ class RomMClient:
         except Exception as e:
             logging.warning(f"Error downloading {save_type} {save_id}: {e}")
             return False
+        finally:
+            if response is not None:
+                response.close()
 
     def get_save_history(self, rom_id):
         """Fetch all server saves/states for a ROM via its detail endpoint.
@@ -10455,6 +10461,8 @@ class RetroArchInterface:
                     argv = proc.info['cmdline'] or []
                     if argv and _retroarch_executable(argv[0]):
                         return True
+                    if sys.platform == 'win32':
+                        continue
                     cmd = ' '.join(argv).lower()
                     # A real launch: the flatpak/snap wrapper running the
                     # emulator with a core.
@@ -12464,9 +12472,10 @@ class RetroArchInterface:
             if stem.lower().endswith('.state.auto'):
                 stem = stem[:-len('.state.auto')]
             stem = re.sub(r'\.state\d*$', '', stem)
-            existing = {f.get('name') for f in local}
+            existing = {f.get('name', '').casefold() for f in local}
             tgt_name = next((f"{stem}.state{n}" for n in range(1, 10)
-                             if f"{stem}.state{n}" not in existing), f"{stem}.state1")
+                             if f"{stem}.state{n}".casefold() not in existing
+                             and not (dest_dir / f"{stem}.state{n}").exists()), None)
         return dest_dir, tgt_name
 
     def restore_save_version(self, romm_client, game, entry, save_type,
@@ -12501,7 +12510,7 @@ class RetroArchInterface:
             dest = Path(dest_dir) / tgt_name
             save_id = entry.get('id')
             dest.parent.mkdir(parents=True, exist_ok=True)
-            fd, staged_name = tempfile.mkstemp(prefix=dest.name + '.', suffix='.restore-part',
+            fd, staged_name = tempfile.mkstemp(prefix='.ludo-', suffix='.restore-part',
                                              dir=dest.parent)
             os.close(fd)
             staged = Path(staged_name)
@@ -12516,9 +12525,24 @@ class RetroArchInterface:
                             'error': 'RetroArch started during restore; close it and retry.'}
                 if dest.exists() and not as_copy:
                     backup = dest.with_suffix(dest.suffix + '.backup')
-                    shutil.copy2(dest, backup)
+                    backup_stage = staged.with_suffix('.backup-part')
+                    try:
+                        shutil.copy2(dest, backup_stage)
+                        os.replace(backup_stage, backup)
+                    finally:
+                        backup_stage.unlink(missing_ok=True)
                     _log(f"💾 Backed up current {dest.name} → {backup.name}")
-                os.replace(staged, dest)
+                if self.emulator_process_running():
+                    return {'success': False, 'dest': str(dest), 'tgt_name': tgt_name,
+                            'error': 'RetroArch started during restore; close it and retry.'}
+                if as_copy:
+                    # A concurrent restore may have claimed the free slot.
+                    if sys.platform == 'win32':
+                        os.rename(staged, dest)
+                    else:
+                        os.link(staged, dest)
+                else:
+                    os.replace(staged, dest)
             finally:
                 staged.unlink(missing_ok=True)
             # Restore the matching screenshot so RetroArch's thumbnail stays in sync.
@@ -12526,16 +12550,34 @@ class RetroArchInterface:
                 try:
                     data = romm_client.fetch_screenshot_bytes(entry, save_type)
                     if data:
-                        shot = dest.with_name(dest.name + '.png')
-                        if shot.exists() and not as_copy:
+                        if self.emulator_process_running():
+                            _log("State restored, but screenshot restore deferred: RetroArch started")
+                        else:
+                            shot = dest.with_name(dest.name + '.png')
+                            fd, name = tempfile.mkstemp(prefix='.ludo-', suffix='.restore-part',
+                                                       dir=shot.parent)
+                            os.close(fd)
+                            shot_stage = Path(name)
                             try:
-                                shot.rename(shot.with_suffix(shot.suffix + '.backup'))
-                            except Exception:
-                                pass
-                        with open(shot, 'wb') as f:
-                            f.write(data)
+                                shot_stage.write_bytes(data)
+                                if self.emulator_process_running():
+                                    _log("State restored, but screenshot restore deferred: RetroArch started")
+                                else:
+                                    if shot.exists() and not as_copy:
+                                        backup_stage = shot_stage.with_suffix('.backup-part')
+                                        try:
+                                            shutil.copy2(shot, backup_stage)
+                                            os.replace(backup_stage, shot.with_suffix('.png.backup'))
+                                        finally:
+                                            backup_stage.unlink(missing_ok=True)
+                                    if self.emulator_process_running():
+                                        _log("State restored, but screenshot restore deferred: RetroArch started")
+                                    else:
+                                        os.replace(shot_stage, shot)
+                            finally:
+                                shot_stage.unlink(missing_ok=True)
                 except Exception as e:
-                    logging.debug(f"Restore screenshot failed: {e}")
+                    logging.warning(f"State restored, but screenshot restore failed: {e}")
             _log(f"✅ Restored {save_type[:-1]} → {dest.name}")
             return {'success': True, 'dest': str(dest), 'tgt_name': tgt_name, 'error': None}
         except Exception as e:
@@ -13814,7 +13856,10 @@ class AutoSyncManager:
                     # the app's own name on RetroArch's command line.
                     if cmdline and _retroarch_executable(cmdline[0]):
                         return True
-                    elif len(cmdline) > 0:
+                    elif len(cmdline) > 0 and sys.platform != 'win32':
+                        if name in ('python', 'python3', 'bash', 'sh', 'zsh', 'fish',
+                                    'node', 'grep', 'pgrep', 'ugrep', 'awk', 'sed'):
+                            continue
                         cmd_str = ' '.join(cmdline).lower()
                         # Exclude our own app but include real RetroArch
                         if ('retroarch' in cmd_str and 
@@ -17078,18 +17123,31 @@ class AutoSyncManager:
             sync.finish_download(rom_file_id, out.channel, out.snapshot)
             return save_channels.ChannelOutcome('downloaded', snapshot=out.snapshot,
                                                 channel=out.channel)
-        if out.backup and path.exists():
-            stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
-            shutil.copy2(path, path.with_suffix(path.suffix + f".local-{stamp}"))
-        tmp = path.with_suffix(path.suffix + '.part')
-        tmp.write_bytes(data)
-        if self.is_retroarch_running():
-            tmp.unlink()
-            self.log("Channel restore deferred: RetroArch started during download")
-            return save_channels.ChannelOutcome('failed', reason='RetroArch started; retry after exit')
-        converted = self._convert_channel_save(tmp, path, save, game)
-        if not converted:
-            os.replace(tmp, path)
+        tmp = None
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd, name = tempfile.mkstemp(prefix='.ludo-', suffix='.restore-part', dir=path.parent)
+            os.close(fd)
+            tmp = Path(name)
+            tmp.write_bytes(data)
+            if self.is_retroarch_running():
+                self.log("Channel restore deferred: RetroArch started during download")
+                return save_channels.ChannelOutcome('failed', reason='RetroArch started; retry after exit')
+            if out.backup and path.exists():
+                stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+                shutil.copy2(path, path.with_suffix(path.suffix + f".local-{stamp}"))
+            if self.is_retroarch_running():
+                self.log("Channel restore deferred: RetroArch started during backup")
+                return save_channels.ChannelOutcome('failed', reason='RetroArch started; retry after exit')
+            converted = self._convert_channel_save(tmp, path, save, game)
+            if not converted:
+                os.replace(tmp, path)
+        except OSError as e:
+            self.log(f"Channel restore failed for {path.name}: {e}")
+            return save_channels.ChannelOutcome('failed', reason=str(e))
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
         sync.finish_download(rom_file_id, out.channel, out.snapshot)
         if converted:
             # The snapshot's hashes are of the other client's unit, which
@@ -17124,10 +17182,13 @@ class AutoSyncManager:
             return False
         unit = tmp.with_suffix(Path(save.get('file_name') or '').suffix or '.bin')
         os.replace(tmp, unit)
-        if save_convert.convert_into_core(unit, path, platform, core,
-                                          game.get('local_path'), self.log):
-            return True
-        os.replace(unit, tmp)
+        try:
+            if save_convert.convert_into_core(unit, path, platform, core,
+                                              game.get('local_path'), self.log):
+                return True
+            os.replace(unit, tmp)
+        finally:
+            unit.unlink(missing_ok=True)
         return False
 
     def _channel_states(self, game, emulator):
@@ -17201,7 +17262,8 @@ class AutoSyncManager:
                 png = local.path.with_name(local.path.name + '.png')
                 if (shot_path and local.content_hash == remote.get('content_hash')
                         and not png.exists()):
-                    self._write_state_png(sync, shot_path, png)
+                    if not self._write_state_png(sync, shot_path, png):
+                        return False
                 continue
             dest = local.path if local is not None else target_dir / f'{stem}{suffix}'
             data = sync.api.download(remote['download_path'])
@@ -17211,29 +17273,59 @@ class AutoSyncManager:
             if self.is_retroarch_running():
                 self.log("State restore deferred: RetroArch started during download")
                 return False
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            if local is not None and backup:
-                stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
-                shutil.copy2(dest, dest.with_name(dest.name + f'.local-{stamp}'))
-            tmp = dest.with_name(dest.name + '.part')
-            tmp.write_bytes(data)
-            os.replace(tmp, dest)
+            tmp = None
+            try:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                fd, name = tempfile.mkstemp(prefix='.ludo-', suffix='.restore-part', dir=dest.parent)
+                os.close(fd)
+                tmp = Path(name)
+                tmp.write_bytes(data)
+                if local is not None and backup:
+                    stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f')
+                    shutil.copy2(dest, dest.with_name(dest.name + f'.local-{stamp}'))
+                if self.is_retroarch_running():
+                    self.log("State restore deferred: RetroArch started during staging")
+                    return False
+                os.replace(tmp, dest)
+            except OSError as e:
+                self.log(f"State restore failed for {dest.name}: {e}")
+                return False
+            finally:
+                if tmp is not None:
+                    tmp.unlink(missing_ok=True)
             if shot_path:
-                self._write_state_png(sync, shot_path, dest.with_name(dest.name + '.png'))
+                if not self._write_state_png(sync, shot_path, dest.with_name(dest.name + '.png')):
+                    return False
             written += 1
         if written:
             self.log(f"⬇️ {written} state(s) for {game.get('name') or stem} "
                      f"← {states.core}")
         return True
 
-    @staticmethod
-    def _write_state_png(sync, shot_path, png):
+    def _write_state_png(self, sync, shot_path, png):
+        if self.is_retroarch_running():
+            self.log("State screenshot restore deferred while RetroArch is running")
+            return False
         shot = sync.api.download(shot_path)
         if shot is None:
+            self.log(f"State screenshot download failed for {png.name}")
             return False
-        tmp = png.with_name(png.name + '.part')
-        tmp.write_bytes(shot)
-        os.replace(tmp, png)
+        tmp = None
+        try:
+            fd, name = tempfile.mkstemp(prefix='.ludo-', suffix='.restore-part', dir=png.parent)
+            os.close(fd)
+            tmp = Path(name)
+            tmp.write_bytes(shot)
+            if self.is_retroarch_running():
+                self.log("State screenshot restore deferred: RetroArch started during download")
+                return False
+            os.replace(tmp, png)
+        except OSError as e:
+            self.log(f"State screenshot restore failed for {png.name}: {e}")
+            return False
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
         return True
 
     def run_negotiated_save_sync(self, conflict_resolver=None, trigger="", only_rom_id=None):
@@ -18816,7 +18908,7 @@ class AutoSyncManager:
                 if self.is_retroarch_running():
                     self.log(f"Pre-launch restore deferred for {game_name}: RetroArch started")
                     return
-                self.log(f"✅ Pre-launch sync complete for {game_name}")
+                self.log(f"Pre-launch restore attempt finished for {game_name}; see sync results above")
             else:
                 self.log(f"⚠️ No ROM ID available for pre-launch sync of {game_name}")
         
