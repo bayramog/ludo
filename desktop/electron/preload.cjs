@@ -123,12 +123,10 @@ function startPolling() {
   // can no longer have one's release cancel the other's live press.
   const sources = new Map();  // source key → { buttons: Set<id>, dir: string|null }
   let sent = { buttons: new Set(), dir: null };  // what the UI last heard
-  // Set while the window is in the background, so the first frame after focus
-  // returns can re-sync silently instead of replaying held buttons as presses.
-  let wasUnfocused = false;
-  // Swallow the next flush, adopting its state as the baseline without
-  // announcing it (see the wasUnfocused note in poll()).
+  // Adopt held inputs after interruption without announcing them.
   let adoptNext = false;
+  let blockedButtons = new Set();
+  let blockedDirection = false;
 
   // The pad Chromium is currently delivering, as "vendor:product", and the pad
   // each kernel-read node belongs to. The kernel reader opens EVERY pad, including
@@ -179,7 +177,21 @@ function startPolling() {
       for (const id of s.buttons) buttons.add(id);
       if (dir === null) dir = s.dir;
     }
-    if (adoptNext) { adoptNext = false; sent = { buttons, dir }; return; }
+    if (adoptNext) {
+      adoptNext = false;
+      blockedButtons = new Set(buttons);
+      blockedDirection = dir !== null;
+    }
+    // A held input on return belongs to the game/OS, including its release.
+    // Wait for neutral before accepting a new press or stick movement.
+    for (const id of blockedButtons) {
+      if (!buttons.has(id)) blockedButtons.delete(id);
+      else buttons.delete(id);
+    }
+    if (blockedDirection) {
+      if (dir === null) blockedDirection = false;
+      dir = null;
+    }
     const pad = window.__rommGamepad;
     if (pad) {
       // Presses first, then releases: a press and a release in the same flush is
@@ -192,8 +204,11 @@ function startPolling() {
   }
 
   function releaseAll() {
+    // Disconnect/blur is cancellation, not a tap on the focused control.
+    window.__rommGamepad?.cancel();
     sources.clear();
-    flush();
+    sent = { buttons: new Set(), dir: null };
+    adoptNext = true;
   }
 
   function poll() {
@@ -203,9 +218,8 @@ function startPolling() {
     // under the same stick/button presses meant for the game. Gate on real
     // window focus: release any held inputs and idle until the app is focused
     // again (alt-tab back, or the emulator exits).
-    if (!document.hasFocus()) {
+    if (!document.hasFocus() || document.hidden) {
       releaseAll();
-      wasUnfocused = true;
       requestAnimationFrame(poll);
       return;
     }
@@ -228,23 +242,14 @@ function startPolling() {
       chromiumPad = null;
       shadowed.clear();
       chromiumPressAt.clear();
-      if (sources.delete("chromium")) flush();
+      if (sources.delete("chromium")) {
+        window.__rommGamepad?.cancel();
+        sent = { buttons: new Set(), dir: null };
+        adoptNext = true;
+        flush();
+      }
       requestAnimationFrame(poll);
       return;
-    }
-
-    // First focused frame after a spell in the background: ADOPT whatever is
-    // held without announcing it, so only genuinely new presses reach the UI.
-    //
-    // This is the mirror of releaseAll() above, and it is not symmetry for its
-    // own sake. Quitting RetroArch from its menu is an A press; RetroArch exits
-    // on the press, focus lands back on us while A is still physically down, and
-    // the poll below would report it as a brand-new press. The UI activates on
-    // the RELEASE that follows (see gamepad.ts) — which clicked the game tile
-    // that still had focus and relaunched the game the user had just quit.
-    if (wasUnfocused) {
-      wasUnfocused = false;
-      adoptNext = true;
     }
 
     const key = padKeyOf(gp);
@@ -293,13 +298,16 @@ function startPolling() {
   // behave identically no matter which source produced the press.
   ipcRenderer.on("romm:native-pad", (_e, kind, payload) => {
     // A pad must not move the UI while a launched game holds focus.
-    if (!document.hasFocus()) return;
+    if (!document.hasFocus() || document.hidden) return;
     // One source PER DEVICE NODE, keyed by the evdev path. This is what makes a
     // multi-interface pad behave: the 8BitDo Ultimate reports each press on both
     // of its nodes, and merging them by union turns the duplicate into one press
     // instead of two events that can interleave into a self-cancelling mess.
     if (payload.node && payload.pad) nodePad.set(payload.node, payload.pad);
     if (kind === "gone") {
+      window.__rommGamepad?.cancel();
+      sent = { buttons: new Set(), dir: null };
+      adoptNext = true;
       sources.delete(payload.node);
       nodePad.delete(payload.node);
       shadowed.delete(payload.node);
@@ -338,6 +346,10 @@ function startPolling() {
   // starts clean (the poll loop below does the actual reading every frame).
   window.addEventListener("gamepadconnected", () => { /* poll picks it up */ });
   window.addEventListener("gamepaddisconnected", releaseAll);
+  window.addEventListener("blur", releaseAll);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) releaseAll();
+  });
 
   requestAnimationFrame(poll);
 }

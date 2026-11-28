@@ -115,6 +115,14 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+      - name: Retain interaction evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-interaction-${{ matrix.os }}
+          path: compat-evidence/desktop/desktop-test.log
+          if-no-files-found: error
+
   decky:
     name: Decky plugin (typecheck + build)
     runs-on: ubuntu-latest

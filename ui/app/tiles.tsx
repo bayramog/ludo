@@ -548,7 +548,7 @@ export const GameTile = memo(function GameTile({ game, onOpen, onActiveCover, fo
       // already opened the picker, so do nothing.
       if (pressTimer.current) {
         clearTimeout(pressTimer.current); pressTimer.current = null;
-        if (!longFired.current) primary();
+        if (!e?.detail?.is_cancelled && !longFired.current) primary();
       }
     }
   };
@@ -1288,6 +1288,9 @@ export const CollectionTile = memo(function CollectionTile({ group, onOpen, focu
       onClick={() => onOpen(group)}
       onActivate={onActivate}
       onButtonDown={onBtnDown}
+      onButtonUp={(e: any) => {
+        if (e?.detail?.button === GamepadButton.OK && e?.detail?.is_cancelled) clearTimeout(holdTimer.current);
+      }}
       onOKActionDescription="Open"
       onOptionsButton={toggleSync}
       onOptionsActionDescription={synced ? 'Sync off' : 'Sync'}
@@ -1453,6 +1456,9 @@ export const PlatformTile = memo(function PlatformTile({ group, onOpen, focusRef
       ref={setRefs}
       onActivate={onActivate} onClick={() => onOpen(group)}
       onButtonDown={onBtnDown}
+      onButtonUp={(e: any) => {
+        if (e?.detail?.button === GamepadButton.OK && e?.detail?.is_cancelled) clearTimeout(holdTimer.current);
+      }}
       onOKActionDescription="Open"
       onContextMenu={(e: any) => { e.preventDefault(); e.stopPropagation(); openMenu(); }}
       onFocus={() => { setFocused(true); claimFocus(); _tileFocusScrub(selfRef.current, group.label); }}
