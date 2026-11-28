@@ -199,3 +199,25 @@ state-naming variants, eight explicit state refusals, and seven variants with
 source-documented battery naming. Every live Windows/Linux acceptance item
 remains open. No shell, UI, installation-routing or lifetime policy was added
 by this pass. Integration's shell changes are inherited, not batch edits.
+
+### Fresh verification
+
+Verification uses the existing worktree CPython 3.13.16 environment. No
+dependency manifests changed or packages were missing, so no reinstall was
+necessary. Final implementation commit: `0a81a0cd5811cf3079599913232183dc24375e40`.
+
+| Command | Second-pass result |
+| --- | --- |
+| `.venv/bin/python engine/tests/test_retroarch_roundtrips.py` | Passed: 44 tests, zero failures/errors/skips; 0.694 seconds. |
+| `cd app && ../.venv/bin/pytest -q` | Passed: 717 tests, zero failures/skips; 135.40 seconds. |
+| `cd engine && PATH=$PWD/../.venv/bin:$PATH tests/run.sh` | Exit 1: 99 selected files, 93 passed, six inherited macOS failure groups; two documented native-library exclusions. Core fixtures passed all 44 tests. |
+| `cd .venv/core-b1-second-baseline/engine && ../../bin/python tests/run.py --native test_bios_readiness_sigil test_dreamcast_sync test_emulator_saves_process test_play_sessions_linux_boot test_switch_content_sigil test_title_ids_sigil` | Exit 1: exactly the same six failing files. Snapshot derived read-only from integration `1dddcd4`, inside this worktree, then removed. |
+| `git diff --check` and batch/manifest/receipt reconciliation | Passed: 25 cores, 48 variants, all five acceptance rows per issue. |
+| Desktop/UI/npm and live Windows/Linux emulator tests | Not run: shell changes were inherited from verified integration, not edited by this batch; native device acceptance remains open. |
+
+No own failure remains. The inherited groups are `test_bios_readiness_sigil.py`,
+`test_dreamcast_sync.py`, `test_emulator_saves_process.py`,
+`test_play_sessions_linux_boot.py`, `test_switch_content_sigil.py` and
+`test_title_ids_sigil.py`. None is owned by this batch, so their platform/native
+boundaries were not rewritten. Research downloads and the baseline snapshot
+were removed; bounded verification logs remain ignored in `.venv`.
