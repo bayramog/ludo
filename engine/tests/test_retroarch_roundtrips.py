@@ -16,6 +16,8 @@ import zlib
 
 ENGINE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ENGINE))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from link_support import make_link  # noqa: E402
 _home = tempfile.TemporaryDirectory(prefix='ludo-retroarch-tests-', dir=ENGINE)
 os.environ.update(HOME=_home.name, USERPROFILE=_home.name,
                   APPDATA=str(Path(_home.name) / 'roaming'),
@@ -204,12 +206,25 @@ class CoreFileTests(unittest.TestCase):
                                content_name='A' * 123 + '.neo')
         self.assertEqual(adapter.path.name, 'A' * 123 + '.nv')
         self.assertFalse(adapter.path.exists())
-        deep = self.root / ('d' * 170)
-        self.cfg.write_text(f'savefile_directory = "{deep}"\n', encoding='utf-8')
-        with self.assertRaisesRegex(ValueError, 'destination would be truncated'):
-            self.adapter('geolith', 'neogeo', 'save', 'srm', 'srm',
-                         content_name='Game.neo')
-        self.assertFalse(deep.exists())
+        # The core's destination buffer limit is absolute, so size the save
+        # directory from this fixture root rather than assuming a long temp
+        # path (a short Windows checkout root left a fixed 170 under limit).
+        limit = retroarch_saves.CORE_NATIVE_SAVE_LIMITS['geolith'][2]
+        overhead = len(str(self.root / 'x' / 'Game.srm').encode('utf-8')) - 1
+        for length, truncated in ((limit - overhead, False), (limit - overhead + 1, True)):
+            deep = self.root / ('d' * length)
+            self.assertLessEqual(length, 255)
+            self.cfg.write_text(f'savefile_directory = "{deep}"\n', encoding='utf-8')
+            with self.subTest(destination_bytes=overhead + length):
+                if truncated:
+                    with self.assertRaisesRegex(ValueError, 'destination would be truncated'):
+                        self.adapter('geolith', 'neogeo', 'save', 'srm', 'srm',
+                                     content_name='Game.neo')
+                else:
+                    adapter = self.adapter('geolith', 'neogeo', 'save', 'srm', 'srm',
+                                           content_name='Game.neo')
+                    self.assertEqual(len(str(adapter.path).encode('utf-8')), limit)
+            self.assertFalse(deep.exists())
 
     def test_known_custom_containers_are_refused_without_touching_native_storage(self):
         for core, system, format, native, reason in (
@@ -514,7 +529,7 @@ class CoreLayoutTests(unittest.TestCase):
         alias = content.with_name('Game (USA).gba')
         content.parent.mkdir(parents=True)
         content.write_bytes(b'content')
-        alias.symlink_to(content)
+        make_link(self, alias, content)
         with self.assertRaisesRegex(ValueError, 'exact RomM member'):
             resolve(alias)
         self.cfg.write_text('savefile_directory = "default"\n', encoding='utf-8')
@@ -523,7 +538,7 @@ class CoreLayoutTests(unittest.TestCase):
         external = self.root / 'external.gba'
         external.write_bytes(b'content')
         content.unlink()
-        content.symlink_to(external)
+        make_link(self, content, external)
         with self.assertRaisesRegex(ValueError, 'exact RomM member'):
             resolve(content)
 
@@ -1258,7 +1273,7 @@ class CoreEvidenceTests(unittest.TestCase):
         outside = self.root / 'unowned.rom'
         outside.write_bytes(content.read_bytes())
         content.unlink()
-        content.symlink_to(outside)
+        make_link(self, content, outside)
         with self.assertRaisesRegex(ValueError, 'escape or alias'):
             self.resolve(context, identity)
         content.unlink()
@@ -1266,7 +1281,7 @@ class CoreEvidenceTests(unittest.TestCase):
         shared = self.root / 'shared-storage'
         shared.mkdir()
         (shared / 'Game zx81 (USA).state42').write_bytes(b'unrelated state')
-        (self.app / 'states').symlink_to(shared, target_is_directory=True)
+        make_link(self, self.app / 'states', shared, directory=True)
         with self.assertRaisesRegex(ValueError, 'shared storage'):
             self.resolve(context, identity)
         self.assertEqual((shared / 'Game zx81 (USA).state42').read_bytes(), b'unrelated state')
@@ -1285,7 +1300,7 @@ class CoreEvidenceTests(unittest.TestCase):
                 self.resolve(context, identity)
         unowned = self.root / 'unowned-roms'
         unowned.mkdir()
-        (self.root / 'roms' / 'linked-system').symlink_to(unowned, target_is_directory=True)
+        make_link(self, self.root / 'roms' / 'linked-system', unowned, directory=True)
         with self.assertRaisesRegex(NotImplementedError, 'Linked ROM directories'):
             self.resolve(context, identity)
 

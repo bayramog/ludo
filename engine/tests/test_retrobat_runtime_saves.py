@@ -9,6 +9,8 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from link_support import make_link  # noqa: E402
 
 from romm_sync_engine.installations import InstallationProfile
 from romm_sync_engine.retrobat_inventory import parse_manifest
@@ -195,7 +197,7 @@ class RuntimeTests(unittest.TestCase):
         sentinel.write_bytes(b'unrelated shared state')
         retired = adapter.path.parent.with_name('retired')
         adapter.path.parent.rename(retired)
-        adapter.path.parent.symlink_to(shared, target_is_directory=True)
+        make_link(self, adapter.path.parent, shared, directory=True)
         for operation in (adapter.discover, lambda: adapter.pack(pack), lambda: adapter.restore(pack)):
             with self.assertRaisesRegex(ValueError, 'Linked'):
                 operation()
@@ -213,7 +215,7 @@ class RuntimeTests(unittest.TestCase):
         content.parent.mkdir()
         other = content.with_name('Other.nds')
         other.write_bytes(b'other game')
-        content.symlink_to(other)
+        make_link(self, content, other)
         with self.assertRaisesRegex(ValueError, 'Linked'):
             self.adapter('nds', 'desmume')
         content.unlink()

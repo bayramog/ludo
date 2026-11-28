@@ -12,6 +12,8 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from link_support import make_link  # noqa: E402
 
 from romm_sync_engine import cemu_saves, retrobat_saves as R
 from romm_sync_engine.installations import InstallationProfile
@@ -392,7 +394,7 @@ class RetroBatSaveTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'running'):
                 operation()
         link = adapter.unit['account'] / 'link'
-        link.symlink_to(self.root / 'unrelated')
+        make_link(self, link, self.root / 'unrelated')
         for operation in (adapter.discover, lambda: adapter.pack(self.root / 'link.zip'),
                           lambda: adapter.restore(archive)):
             with self.assertRaisesRegex(ValueError, 'symlink'):
@@ -426,7 +428,7 @@ class RetroBatSaveTests(unittest.TestCase):
         shared = self.root / 'shared'
         shared.mkdir()
         alias = self.root / 'redirect'
-        alias.symlink_to(shared, target_is_directory=True)
+        make_link(self, alias, shared, directory=True)
         target = R.CemuSaveAdapter(
             self.profile, source.identity, alias / 'mlc01',
             source.title_id, source.account, lambda: False)

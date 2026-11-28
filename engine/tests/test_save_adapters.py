@@ -1,4 +1,5 @@
 """Portable adapter and restore failure evidence; no emulator or RomM required."""
+import contextlib
 import io
 import json
 import os
@@ -14,6 +15,8 @@ import xml.etree.ElementTree as ET
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from link_support import make_link  # noqa: E402
 
 from romm_sync_engine import emulator_saves, folder_saves, save_adapters as A, retrobat_saves
 from romm_sync_engine.retrobat import RetroBatInstallation
@@ -289,7 +292,9 @@ class RetroBatEvidenceTests(unittest.TestCase):
         emulator = self.emulators / 'stella'
         emulator.mkdir()
         (self.local / 'emulatorLauncher.cfg').write_text(f'stella={emulator}\n')
-        with sqlite3.connect(emulator / 'stella.sqlite3') as db:
+        # sqlite3's own context manager commits but never closes; an open
+        # handle blocks temp cleanup on Windows (WinError 32).
+        with contextlib.closing(sqlite3.connect(emulator / 'stella.sqlite3')) as db, db:
             db.execute('CREATE TABLE settings (setting TEXT PRIMARY KEY, value TEXT)')
             db.executemany('INSERT INTO settings VALUES (?, ?)',
                            [('statedir', str(self.root / 'wrong-states')),
@@ -1219,7 +1224,7 @@ class NativeRetroBatTests(unittest.TestCase):
                         self.profile, other_context, other_identity, config, lambda: False,
                         members=(ident.member, other))
         alias = self.root / 'save alias'
-        alias.symlink_to(self.save_root, target_is_directory=True)
+        make_link(self, alias, self.save_root, directory=True)
         config.write_text(json.dumps({'Preferences': {
             'OverrideSaveDataFolder': True, 'SaveDataFolder': str(alias),
             'OverrideSaveStateFolder': True, 'SaveStateFolder': str(self.state_root),

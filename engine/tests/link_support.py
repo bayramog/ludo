@@ -1,0 +1,30 @@
+"""Create real filesystem links for refusal tests, probing the OS capability.
+
+Unprivileged Windows (no Developer Mode / SeCreateSymbolicLinkPrivilege)
+refuses symlink creation with WinError 1314. Directory links then fall back to
+an NTFS junction, which is also a reparse point and exercises the same
+save_adapters._is_link refusal. File symlinks have no unprivileged
+equivalent, so only that case skips, and only when creation actually failed:
+Windows CI with Developer Mode still runs every symlink assertion.
+"""
+import os
+from pathlib import Path
+
+SYMLINK_PRIVILEGE_NOT_HELD = 1314
+
+
+def make_link(test, link, target, *, directory=False):
+    """Create ``link`` -> ``target``; return 'symlink' or 'junction'."""
+    link, target = Path(link), Path(target)
+    try:
+        link.symlink_to(target, target_is_directory=directory)
+        return 'symlink'
+    except OSError as error:
+        if os.name != 'nt' or getattr(error, 'winerror', None) != SYMLINK_PRIVILEGE_NOT_HELD:
+            raise
+    if directory:
+        import _winapi
+        _winapi.CreateJunction(str(target.absolute()), str(link))
+        return 'junction'
+    test.skipTest('file symlink creation unavailable here (WinError 1314: no '
+                  'SeCreateSymbolicLinkPrivilege/Developer Mode); runs where links can be created')
