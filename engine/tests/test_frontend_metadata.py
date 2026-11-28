@@ -139,6 +139,35 @@ class MetadataTests(unittest.TestCase):
         self.assertTrue(self.apply()['conflicts'])
         self.assertEqual(self.path.read_bytes(), before)
 
+    def test_absolute_and_parent_relative_user_paths_survive_export(self):
+        tree = ET.ElementTree(ET.Element('gameList'))
+        for path in ('../user.zip', r'C:\User\Game.zip', r'\\server\share\Game.zip'):
+            game = ET.SubElement(tree.getroot(), 'game')
+            ET.SubElement(game, 'path').text = path
+            ET.SubElement(game, 'name').text = 'User'
+        tree.write(self.path, encoding='utf-8')
+        self.apply()
+        self.assertEqual([g.findtext('path') for g in self.tree().findall('game')][:3],
+                         ['../user.zip', r'C:\User\Game.zip', r'\\server\share\Game.zip'])
+        tree = self.tree()
+        tree.find('game[4]/path').text = str(self.root / 'user-renamed.zip')
+        tree.write(self.path, encoding='utf-8')
+        self.games[0]['fields']['name'] = 'Independent update'
+        self.assertEqual(self.apply()['conflicts'][0]['field'], 'path')
+        self.assertEqual(self.tree().findtext('game[4]/path'), str(self.root / 'user-renamed.zip'))
+        self.assertEqual(self.tree().findtext('game[4]/name'), 'Independent update')
+
+    def test_absolute_unowned_path_collision_is_not_adopted(self):
+        tree = ET.ElementTree(ET.Element('gameList'))
+        game = ET.SubElement(tree.getroot(), 'game')
+        ET.SubElement(game, 'path').text = str(self.root / 'ROMs' / 'Game & one.zip')
+        ET.SubElement(game, 'name').text = 'User'
+        tree.write(self.path, encoding='utf-8')
+        before = self.path.read_bytes()
+        self.assertEqual(self.apply()['conflicts'][0]['reason'], 'path-collision')
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertFalse(self.exporter.ledger.exists())
+
     def test_two_sources_and_two_installations_do_not_leak(self):
         self.apply()
         second = [{'rom_id': 42, 'path': './other.zip', 'fields': {'name': 'Other instance'}}]
@@ -257,20 +286,63 @@ games = [{'rom_id': 42, 'path': './renamed.zip', 'fields': {'name': 'New'}}]
 atomic = M._atomic
 def crash(path, data):
     atomic(path, data)
-    if path == exporter.path:
+    if path == exporter.root / sys.argv[2]:
         os._exit(17)
 M._atomic = crash
 exporter.apply('server', games, exporter.preview('server', games)['token'], frontend_closed=True)
 """
-        child = subprocess.run([sys.executable, '-c', script, str(self.path)],
-                               env={**os.environ, 'PYTHONPATH': str(Path(M.__file__).parents[1])},
-                               capture_output=True, timeout=20)
-        self.assertEqual(child.returncode, 17, child.stderr.decode())
-        with self.assertRaises(M.ExportConflict):
-            self.exporter.preview('server', self.games)
-        self.assertTrue(self.exporter.recover(frontend_closed=True)['recovered'])
+        for destination in (self.path, self.exporter.ledger):
+            with self.subTest(destination=destination.name):
+                child = subprocess.run([sys.executable, '-c', script, str(self.path), destination.name],
+                                       env={**os.environ, 'PYTHONPATH': str(Path(M.__file__).parents[1])},
+                                       capture_output=True, timeout=20)
+                self.assertEqual(child.returncode, 17, child.stderr.decode())
+                with self.assertRaises(M.ExportConflict):
+                    self.exporter.preview('server', self.games)
+                if destination == self.exporter.ledger:
+                    atomic = M._atomic
+                    def busy_ledger(path, data):
+                        if path == self.exporter.ledger:
+                            raise PermissionError('sharing violation during rollback')
+                        atomic(path, data)
+                    with patch.object(M, '_atomic', busy_ledger):
+                        with self.assertRaises(PermissionError):
+                            self.exporter.recover(frontend_closed=True)
+                    self.assertTrue(self.exporter.journal.exists())
+                    self.assertEqual(self.path.read_bytes(), before[0])
+                self.assertTrue(self.exporter.recover(frontend_closed=True)['recovered'])
+                self.assertEqual(before, [self.path.read_bytes(), self.exporter.ledger.read_bytes()])
+                self.assertFalse(self.exporter.recover(frontend_closed=True)['recovered'])
+
+    def test_completed_export_backup_supports_paired_rollback_and_retry(self):
+        first = self.apply()
+        self.assertFalse((Path(first['backup']) / self.path.name).exists())
+        self.assertFalse((Path(first['backup']) / self.exporter.ledger.name).exists())
+        before = [self.path.read_bytes(), self.exporter.ledger.read_bytes()]
+        self.games[0]['fields']['name'] = 'Updated'
+        report = self.apply()
+        backup = Path(report['backup'])
+        for destination, old in zip((self.path, self.exporter.ledger), before):
+            self.assertEqual((backup / destination.name).read_bytes(), old)
+            destination.write_bytes((backup / destination.name).read_bytes())
         self.assertEqual(before, [self.path.read_bytes(), self.exporter.ledger.read_bytes()])
-        self.assertFalse(self.exporter.recover(frontend_closed=True)['recovered'])
+        self.assertTrue(self.apply()['changed'])
+        self.assertEqual(self.tree().findtext('game/name'), 'Updated')
+        self.assertFalse(self.apply()['changed'])
+
+    def test_failed_initial_export_restores_absent_preimages(self):
+        atomic = M._atomic
+        def busy_ledger(path, data):
+            if path == self.exporter.ledger:
+                raise PermissionError('sharing violation')
+            atomic(path, data)
+        with patch.object(M, '_atomic', busy_ledger):
+            with self.assertRaises(PermissionError):
+                self.apply()
+        self.assertFalse(self.path.exists())
+        self.assertFalse(self.exporter.ledger.exists())
+        self.assertFalse(self.exporter.journal.exists())
+        self.assertTrue(self.apply()['changed'])
 
     def test_concurrent_write_before_commit_is_not_overwritten(self):
         self.apply()
@@ -340,6 +412,38 @@ exporter.apply('server', games, exporter.preview('server', games)['token'], fron
         with self.assertRaises(M.ExportConflict):
             self.apply()
 
+    def test_windows_extended_path_aliases_are_detected_as_duplicates(self):
+        for paths in ((r'C:\ROMs\Game.zip', r'\\?\C:\ROMs\Game.zip'),
+                      (r'\\server\share\Game.zip', r'\\?\UNC\SERVER\share\Game.zip')):
+            with self.subTest(paths=paths):
+                tree = ET.ElementTree(ET.Element('gameList'))
+                for path in paths:
+                    game = ET.SubElement(tree.getroot(), 'game')
+                    ET.SubElement(game, 'path').text = path
+                tree.write(self.path, encoding='utf-8')
+                before = self.path.read_bytes()
+                with self.assertRaises(M.ExportConflict):
+                    self.apply()
+                self.assertEqual(self.path.read_bytes(), before)
+
+    def test_long_unicode_target_paths_support_export_backup_and_retry(self):
+        folder = self.root
+        for number in range(4):
+            folder /= str(number) + '-' + 'directory' * 8
+        folder /= '\u6771\u4eac'
+        folder.mkdir(parents=True)
+        exporter = M.MetadataExporter(folder / 'gamelist.xml', case_sensitive=False)
+        image = folder / '\u8868\u7d19 & image.png'
+        image.write_bytes(b'complete')
+        games = [{'rom_id': 42, 'path': './\u6771\u4eac & game.zip',
+                  'fields': {'name': '\u6771\u4eac', 'image': './' + image.name}}]
+        first = self.apply(games, exporter=exporter)
+        self.assertTrue(first['changed'])
+        self.assertTrue((Path(first['backup']) / 'transaction.json').exists())
+        self.assertEqual(ET.parse(exporter.path).findtext('game/name'), '\u6771\u4eac')
+        self.assertEqual(ET.parse(exporter.path).findtext('game/image'), './' + image.name)
+        self.assertFalse(self.apply(games, exporter=exporter)['changed'])
+
     def test_user_attributes_nested_fields_and_mixed_text_survive_removal(self):
         self.apply()
         tree = self.tree()
@@ -354,6 +458,145 @@ exporter.apply('server', games, exporter.preview('server', games)['token'], fron
         self.assertTrue(self.apply([])['conflicts'])
         self.assertEqual(self.path.read_bytes(), before)
 
+    def test_crlf_fields_round_trip_and_do_not_become_user_conflicts(self):
+        self.games[0]['fields']['desc'] = 'First\r\nSecond\rThird\nFourth'
+        self.apply()
+        before = [self.path.read_bytes(), self.exporter.ledger.read_bytes()]
+        self.assertEqual(self.tree().findtext('game/desc'), self.games[0]['fields']['desc'])
+        self.assertFalse(self.apply()['changed'])
+        self.assertEqual(before, [self.path.read_bytes(), self.exporter.ledger.read_bytes()])
+        self.games[0]['fields']['desc'] = 'Updated\r\nDescription'
+        self.assertFalse(self.apply()['conflicts'])
+        self.assertEqual(self.tree().findtext('game/desc'), 'Updated\r\nDescription')
+        self.edit('desc', 'User\r\nDescription')
+        # ElementTree's test writer emits literal CR; use references for the user edit.
+        self.path.write_bytes(self.path.read_bytes().replace(b'\r', b'&#13;'))
+        self.games[0]['fields']['name'] = 'Changed independent field'
+        self.assertEqual(self.apply()['conflicts'][0]['field'], 'desc')
+        self.assertEqual(self.tree().findtext('game/desc'), 'User\r\nDescription')
+
+    def test_document_comments_and_processing_instructions_survive_changes(self):
+        self.path.write_bytes(
+            b'<?xml version="1.0"?>\r\n<?frontend custom?>\r\n<!--before-->\r\n'
+            b'<gameList><!--inside--></gameList>\r\n<!--after--><?last keep?>')
+        self.apply()
+        data = self.path.read_bytes()
+        for content in (b'<?frontend custom?>', b'<!--before-->', b'<!--inside-->',
+                        b'<!--after-->', b'<?last keep?>'):
+            self.assertIn(content, data)
+        self.assertLess(data.index(b'<!--before-->'), data.index(b'<gameList>'))
+        self.assertGreater(data.index(b'<!--after-->'), data.index(b'</gameList>'))
+        self.assertFalse(self.apply()['changed'])
+
+    def test_user_field_tail_survives_update_and_field_removal(self):
+        self.apply()
+        tree = self.tree()
+        tree.find('game/desc').tail = 'User mixed content'
+        tree.write(self.path, encoding='utf-8')
+        self.games[0]['fields']['desc'] = 'Updated description'
+        self.games[0]['fields']['name'] = 'Independent update'
+        self.assertEqual(self.apply()['conflicts'][0]['field'], 'desc')
+        self.assertEqual(self.tree().find('game/desc').tail, 'User mixed content')
+        del self.games[0]['fields']['desc']
+        self.assertTrue(self.apply()['conflicts'])
+        self.assertEqual(self.tree().findtext('game/desc'), 'RomM description')
+        self.assertEqual(self.tree().find('game/desc').tail, 'User mixed content')
+
+    def test_windows_reserved_names_and_invalid_characters_are_rejected(self):
+        for path in ('CON.zip', 'dir/aux', 'NuL.txt', 'COM1.png', 'lpt9.zip',
+                     'CON .zip', 'COM\u00b9.zip', 'CONIN$', 'bad?.zip', 'bad*.zip',
+                     'bad|name.zip', 'bad<name>.zip', 'bad"name.zip',
+                     'bad\nname.zip', 'trailing.zip.', 'trailing.zip '):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self.games[0]['path'] = path
+                self.apply()
+        self.assertFalse(self.path.exists())
+        self.assertFalse(self.exporter.ledger.exists())
+        self.games[0]['path'] = './safe.zip'
+        self.games[0]['fields']['image'] = './NUL.png'
+        with self.assertRaises(ValueError):
+            self.apply()
+        case_sensitive = M.MetadataExporter(self.path, case_sensitive=True)
+        self.games[0]['path'] = './CON.zip'
+        self.games[0]['fields'] = {'name': 'Case-sensitive target'}
+        if os.name == 'nt':
+            with self.assertRaises(ValueError):
+                self.apply(exporter=case_sensitive)
+        else:
+            self.apply(exporter=case_sensitive)
+            self.assertEqual(self.tree().findtext('game/path'), './CON.zip')
+
+    def test_native_windows_default_detects_case_collisions(self):
+        self.path.write_bytes(b'<gameList><game><path>./ROMs/GAME &amp; one.zip</path>'
+                              b'<name>User</name></game></gameList>')
+        # Patch only construction: actual filesystem operations still run on this OS.
+        with patch.object(M, 'os') as platform:
+            platform.name = 'nt'
+            exporter = M.MetadataExporter(str(self.path))
+        before = self.path.read_bytes()
+        self.assertEqual(self.apply(exporter=exporter)['conflicts'][0]['reason'], 'path-collision')
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_stale_media_excludes_other_entries_with_equivalent_paths(self):
+        (self.root / 'cover.png').write_bytes(b'completed')
+        self.games[0]['fields']['image'] = './cover.png'
+        self.apply()
+        tree = self.tree()
+        other = ET.SubElement(tree.getroot(), 'game')
+        ET.SubElement(other, 'path').text = './other.zip'
+        image = ET.SubElement(other, 'image')
+        image.text = r'.\COVER.png'
+        ET.SubElement(other, 'video').text = '../user-media/video.mp4'
+        tree.write(self.path, encoding='utf-8')
+        del self.games[0]['fields']['image']
+        self.assertEqual(self.apply()['stale_media'], [])
+        self.assertEqual(self.tree().findtext('game/image'), r'.\COVER.png')
+        self.games[0]['fields']['image'] = './cover.png'
+        self.apply()
+        tree = self.tree()
+        tree.find('game[2]/image').text = str(self.root / 'cover.png')
+        tree.write(self.path, encoding='utf-8')
+        del self.games[0]['fields']['image']
+        self.assertEqual(self.apply()['stale_media'], [])
+        self.assertEqual(self.tree().findtext('game/video'), '../user-media/video.mp4')
+        self.assertEqual((self.root / 'cover.png').read_bytes(), b'completed')
+
+    def test_edit_after_xml_replace_retains_journal_instead_of_reporting_success(self):
+        self.apply()
+        self.games[0]['fields']['name'] = 'Updated'
+        external = b'<gameList><!--frontend edited the installed XML--></gameList>'
+        atomic = M._atomic
+        def concurrent(path, data):
+            atomic(path, data)
+            if path == self.exporter.ledger:
+                self.path.write_bytes(external)
+        with patch.object(M, '_atomic', concurrent):
+            with self.assertRaises(M.ExportConflict):
+                self.apply()
+        self.assertEqual(self.path.read_bytes(), external)
+        self.assertTrue(self.exporter.journal.exists())
+        with self.assertRaises(M.ExportConflict):
+            self.exporter.recover(frontend_closed=True)
+
+    def test_edit_of_unchanged_file_during_rollback_retains_journal(self):
+        self.apply()
+        before = self.path.read_bytes()
+        self.games[0]['fields']['name'] = 'Updated'
+        external = b'{"frontend-owned-edit": true}'
+        atomic = M._atomic
+        def concurrent(path, data):
+            if path == self.exporter.ledger:
+                raise PermissionError('ledger sharing violation')
+            atomic(path, data)
+            if path == self.path and data == before:
+                self.exporter.ledger.write_bytes(external)
+        with patch.object(M, '_atomic', concurrent):
+            with self.assertRaises(M.ExportConflict):
+                self.apply()
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.exporter.ledger.read_bytes(), external)
+        self.assertTrue(self.exporter.journal.exists())
+
     def test_empty_files_and_invalid_recovery_journal_fail_explicitly(self):
         self.path.write_bytes(b'')
         with self.assertRaises(ET.ParseError):
@@ -363,7 +606,12 @@ exporter.apply('server', games, exporter.preview('server', games)['token'], fron
         with self.assertRaises(ValueError):
             self.apply()
         self.exporter.ledger.unlink()
-        for journal in ('[]', '{"schema": 1, "files": [null]}'):
+        for journal in ('[]', '{"schema": 1, "files": [null]}',
+                        '{"schema": 1, "files": [{"name": "gamelist.xml"},'
+                        '{"name": ".ludo-metadata.json"}]}',
+                        '{"schema": 1, "files": [{"name": "gamelist.xml",'
+                        '"before": null, "after": "invalid", "data": []},'
+                        '{"name": ".ludo-metadata.json"}]}'):
             with self.subTest(journal=journal):
                 self.exporter.journal.write_text(journal, encoding='utf-8')
                 with self.assertRaises(ValueError):
@@ -385,12 +633,16 @@ exporter.apply('server', games, exporter.preview('server', games)['token'], fron
         self.assertEqual(before, [self.path.read_bytes(), self.exporter.ledger.read_bytes()])
         self.assertFalse(self.exporter.journal.exists())
 
-    @unittest.skipIf(os.name == 'nt', 'Creating Windows symlinks requires optional privilege')
     def test_symlink_media_escape_and_symlink_target_are_rejected(self):
         with tempfile.TemporaryDirectory(prefix='outside-metadata-') as outside:
             image = Path(outside) / 'cover.png'
             image.write_bytes(b'not ours')
-            (self.root / 'cover.png').symlink_to(image)
+            try:
+                (self.root / 'cover.png').symlink_to(image)
+            except OSError as error:
+                if os.name == 'nt' and getattr(error, 'winerror', None) == 1314:
+                    self.skipTest('Windows account lacks symlink privilege (error 1314)')
+                raise
             self.games[0]['fields']['image'] = './cover.png'
             with self.assertRaises(ValueError):
                 self.apply()

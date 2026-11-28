@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path, PureWindowsPath
+import posixpath
 import re
 import tempfile
 import uuid
@@ -64,7 +65,7 @@ def _text(value):
     return value
 
 
-def relative_path(value):
+def relative_path(value, *, windows=False):
     """Frontend-relative paths, including Windows separators; never drive/UNC paths."""
     value = _text(value).replace('\\', '/')
     if (not value or PureWindowsPath(value).drive or value.startswith('/')
@@ -73,7 +74,43 @@ def relative_path(value):
     parts = [part for part in value.split('/') if part not in ('', '.')]
     if not parts or any(':' in p or p.endswith((' ', '.')) for p in parts):
         raise ValueError('Invalid frontend path')
+    if windows and any(
+        re.search(r'[<>:"|?*\x00-\x1f]', part)
+        or re.match(r'(?i)^(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9\u00b9\u00b2\u00b3]|'
+                    r'LPT[1-9\u00b9\u00b2\u00b3])(?: *\.|$)', part)
+        for part in parts
+    ):
+        raise ValueError('Invalid Windows frontend path')
     return './' + '/'.join(parts)
+
+
+class _DocumentBuilder(ET.TreeBuilder):
+    def __init__(self):
+        super().__init__(insert_comments=True, insert_pis=True)
+        self.depth = 0
+        self.seen_root = False
+        self.before = []
+        self.after = []
+
+    def start(self, tag, attrs):
+        self.depth += 1
+        self.seen_root = True
+        return super().start(tag, attrs)
+
+    def end(self, tag):
+        element = super().end(tag)
+        self.depth -= 1
+        return element
+
+    def comment(self, text):
+        if self.depth:
+            return super().comment(text)
+        (self.after if self.seen_root else self.before).append(ET.Comment(text))
+
+    def pi(self, target, text):
+        if self.depth:
+            return super().pi(target, text)
+        (self.after if self.seen_root else self.before).append(ET.ProcessingInstruction(target, text))
 
 
 class MetadataExporter:
@@ -84,7 +121,9 @@ class MetadataExporter:
     The versioned sidecar is the authoritative ownership ledger. ludoId is a
     fallback for user path renames, not a frontend scraper's own ID.
     """
-    def __init__(self, gamelist, *, case_sensitive=True):
+    def __init__(self, gamelist, *, case_sensitive=None):
+        if case_sensitive is None:
+            case_sensitive = os.name != 'nt'
         if type(case_sensitive) is not bool:
             raise ValueError('case_sensitive must be a boolean')
         self.path = Path(gamelist)
@@ -98,8 +137,18 @@ class MetadataExporter:
         self.journal = self.root / '.ludo-metadata-transaction.json'
         self.case_sensitive = case_sensitive
 
+    def _relative(self, path):
+        return relative_path(path, windows=os.name == 'nt' or not self.case_sensitive)
+
     def _key(self, path):
-        path = relative_path(path)
+        path = path.replace('\\', '/')
+        if not path.startswith('/') and not PureWindowsPath(path).drive:
+            path = self.root.as_posix() + '/' + path
+        if path.lower().startswith('//?/unc/'):
+            path = '//' + path[8:]
+        elif path.startswith('//?/'):
+            path = path[4:]
+        path = posixpath.normpath(path)
         return path if self.case_sensitive else path.casefold()
 
     @contextmanager
@@ -132,7 +181,7 @@ class MetadataExporter:
             for field, value in entry['fields'].items():
                 _text(value)
                 if field == 'path' or field in MEDIA:
-                    relative_path(value)
+                    self._relative(value)
         return ledger
 
     def _plan(self, source, games):
@@ -144,7 +193,8 @@ class MetadataExporter:
             raise ValueError('games must be a complete list for this source and target')
         before = [_read(self.path), _read(self.ledger)]
         ledger = self._load_ledger(before[1])
-        parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True, insert_pis=True))
+        document = _DocumentBuilder()
+        parser = ET.XMLParser(target=document)
         root = (ET.fromstring(before[0], parser=parser)
                 if before[0] is not None else ET.Element('gameList'))
         if root.tag != 'gameList':
@@ -176,12 +226,12 @@ class MetadataExporter:
                 raise ValueError('Each game needs a positive RomM ID, path and supported fields')
             identity = f'{source}:{row["rom_id"]}'
             fields = {k: _text(v) for k, v in row['fields'].items()}
-            fields.update(path=relative_path(row.get('path')), ludoId=identity)
+            fields.update(path=self._relative(row.get('path')), ludoId=identity)
             if identity in desired or self._key(fields['path']) in wanted_paths:
                 raise ValueError('Duplicate desired RomM identity or path')
             wanted_paths.add(self._key(fields['path']))
             for field in MEDIA & fields.keys():
-                fields[field] = relative_path(fields[field])
+                fields[field] = self._relative(fields[field])
                 local = (self.root / fields[field][2:]).resolve()
                 if not local.is_relative_to(self.root):
                     raise ValueError('Media must remain inside the target directory')
@@ -246,7 +296,8 @@ class MetadataExporter:
                 current = (element.text or '') if element is not None else None
                 if ((field in previous and current != previous[field])
                         or (field not in previous and element is not None)
-                        or (element is not None and (element.attrib or len(element)))):
+                        or (element is not None and (
+                            element.attrib or len(element) or (element.tail or '').strip()))):
                     conflicts.append({'identity': identity, 'field': field, 'reason': 'user-edited-field'})
                     continue
                 wanted = fields.get(field)
@@ -269,10 +320,14 @@ class MetadataExporter:
             paths[self._key(game.findtext('path'))] = game
 
         # Never delete media: another frontend entry or a user can still own it.
-        used_media = {g.findtext(k) for g in root.findall('game') for k in MEDIA}
-        stale_media -= used_media
-        after_xml = (ET.tostring(root, encoding='utf-8', xml_declaration=True)
-                     if changes else before[0])
+        used_media = {self._key(g.findtext(k)) for g in root.findall('game') for k in MEDIA
+                      if g.findtext(k)}
+        stale_media = {p for p in stale_media if self._key(p) not in used_media}
+        # XML parsers normalize literal CRs, so preserve field text with references.
+        after_xml = (b"<?xml version='1.0' encoding='utf-8'?>\n" + b''.join(
+            ET.tostring(node, encoding='utf-8').replace(b'\r', b'&#13;')
+            for node in [*document.before, root, *document.after])
+            if changes else before[0])
         after_ledger = _json(ledger)
         if before[1] is None and not entries:
             after_ledger = None
@@ -320,6 +375,8 @@ class MetadataExporter:
                         raise ExportConflict('Concurrent frontend write detected; re-preview')
                     if new != old:
                         _atomic(path, new)
+                if [_read(self.path), _read(self.ledger)] != after:
+                    raise ExportConflict('Concurrent frontend write detected; backup retained')
                 self.journal.unlink()
             except (OSError, ExportConflict):
                 self._recover()
@@ -339,6 +396,12 @@ class MetadataExporter:
             raise ValueError('Invalid recovery journal; restore the backup manually')
         restores = []
         for item in transaction['files']:
+            if (not {'before', 'after', 'data'} <= item.keys()
+                    or any(value is not None and (
+                        not isinstance(value, str) or not re.fullmatch(r'[0-9a-f]{64}', value))
+                        for value in (item['before'], item['after']))
+                    or (item['data'] is not None and not isinstance(item['data'], str))):
+                raise ValueError('Invalid recovery journal; restore the backup manually')
             old = base64.b64decode(item['data'], validate=True) if item['data'] is not None else None
             if _hash(old) != item['before']:
                 raise ValueError('Corrupt recovery journal')
@@ -355,6 +418,9 @@ class MetadataExporter:
                 path.unlink()
             else:
                 _atomic(path, old)
+        if any(_hash(_read(self.root / item['name'])) != item['before']
+               for item in transaction['files']):
+            raise ExportConflict('Concurrent edit during recovery; backup retained')
         self.journal.unlink()
         return {'recovered': True}
 

@@ -3034,7 +3034,7 @@ class LudoBackend:
         return {'events': []}
 
     async def preview_frontend_metadata(self, gamelist: str, source_id: str,
-                                        games: list, case_sensitive: bool = True):
+                                        games: list, case_sensitive: bool | None = None):
         """Preview a complete, normalized RomM set supplied by a metadata adapter.
 
         Source and destination selection belong to installation profiles, not
@@ -3048,7 +3048,7 @@ class LudoBackend:
     async def apply_frontend_metadata(self, gamelist: str, source_id: str,
                                       games: list, token: str,
                                       frontend_closed: bool = False,
-                                      case_sensitive: bool = True):
+                                      case_sensitive: bool | None = None):
         def apply(work):
             result = {}
             exporter = MetadataExporter(gamelist, case_sensitive=case_sensitive)
