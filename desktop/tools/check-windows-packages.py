@@ -21,7 +21,8 @@ DESKTOP = Path(__file__).resolve().parents[1]
 def clean_env(home):
     env = {k: v for k, v in os.environ.items()
            if not k.upper().startswith(("PYTHON", "LUDO_", "ROMM_"))
-           and k.upper() not in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "__PYVENV_LAUNCHER__")}
+           and k.upper() not in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
+                                "__PYVENV_LAUNCHER__", "ELECTRON_RUN_AS_NODE", "NODE_OPTIONS")}
     env.update(HOME=str(home), USERPROFILE=str(home), LOCALAPPDATA=str(home / "Local"),
                APPDATA=str(home / "Roaming"), PATH=str(Path(os.environ["SystemRoot"]) / "System32"))
     return env
@@ -101,6 +102,14 @@ def smoke_backend(package, env):
         assert child.returncode == 0, f"Backend did not shut down cleanly: {child.returncode}"
 
 
+def smoke_application(package, env):
+    node = shutil.which("node")
+    if not node:
+        raise RuntimeError("Install Node on the builder to run the packaged-executable test harness")
+    subprocess.run([node, str(DESKTOP / "tests" / "windows-app.native.mjs"), str(package / "Ludo.exe")],
+                   env=env, check=True, timeout=120)
+
+
 def main():
     if sys.platform != "win32":
         raise SystemExit("Run artifact checks on Windows x64")
@@ -143,6 +152,7 @@ def main():
             else:
                 raise AssertionError("Read-only ACL did not deny writes")
             smoke_backend(moved, env)
+            smoke_application(moved, env)
             verify_files(moved, version)
         finally:
             subprocess.run(["icacls", str(moved), "/remove:d", f"*{sid}", "/T"], check=True, stdout=subprocess.DEVNULL)
@@ -153,6 +163,8 @@ def main():
             subprocess.run(f'"{installer}" /S /D={install}', env=env, check=True, timeout=180)
             assert verify_files(install, version) == provenance
             settings_roundtrip(install, env, roms)
+            if attempt == 0:
+                smoke_application(install, env)
             print(f"NSIS {'install' if attempt == 0 else 'reinstall'}: OK")
         uninstaller = install / "Uninstall Ludo.exe"
         subprocess.run(f'"{uninstaller}" /S _?={install}', env=env, check=True, timeout=180)

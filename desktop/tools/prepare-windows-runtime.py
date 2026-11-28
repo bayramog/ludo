@@ -159,8 +159,8 @@ def main():
     plugin_version = json.loads((ROOT / "decky_plugin" / "package.json").read_text())["version"]
     if version != plugin_version:
         raise SystemExit("Desktop and Decky versions must agree")
-    if subprocess.run(["git", "diff", "--quiet", "HEAD"], cwd=ROOT).returncode:
-        raise SystemExit("Commit tracked changes before packaging so provenance identifies the shipped source")
+    if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"], cwd=ROOT):
+        raise SystemExit("Use a clean checkout before packaging so provenance identifies the shipped source")
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     runtime = DESKTOP / "runtime"
     archive = verified_python(runtime / "_cache")
@@ -176,9 +176,15 @@ def main():
     subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
                     "--no-compile", "--only-binary=:all:", "--require-hashes",
                     "--target", str(site), "-r", str(DESKTOP / "tools" / "windows-requirements.txt")], check=True)
+    for project in ("engine", "app"):
+        build = ROOT / project / "build"
+        if build.exists():
+            shutil.rmtree(build)
     subprocess.run([sys.executable, "-m", "pip", "install", "--disable-pip-version-check",
                     "--no-compile", "--no-deps", "--target", str(site),
                     str(ROOT / "engine"), str(ROOT / "app")], check=True)
+    if (site / "ludo_app" / "_token.py").exists():
+        raise SystemExit("Refusing to ship an embedded release credential in the runtime")
     # Embedded Python's isolated search path is relative to python.exe, never the CWD.
     (python / "python313._pth").write_text("python313.zip\n.\nLib/site-packages\n", encoding="ascii")
     for library in site.rglob("*.so"):
