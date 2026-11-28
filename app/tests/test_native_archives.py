@@ -404,3 +404,20 @@ def test_7z_worker_uses_the_same_engine_package_as_its_parent(tmp_path, monkeypa
     assert archives.extract(archive, tmp_path / 'output')
     assert (tmp_path / 'output/file').read_bytes() == b'fixture'
     assert not list(tmp_path.glob('.ludo-extract-*'))
+
+
+def test_7z_unreadable_metadata_is_accessible_and_cleaned_up(tmp_path):
+    directory = tmp_path / 'empty'
+    directory.mkdir()
+    archive = tmp_path / 'fixture.7z'
+    with py7zr.SevenZipFile(archive, 'w') as z:
+        z.write(directory, 'nested')
+        z.writestr(b'fixture', 'nested/file')
+        for entry in z.header.files_info.files:
+            is_dir = entry['filename'] == 'nested'
+            entry['attributes'] = 0x8000 | ((stat.S_IFDIR if is_dir else stat.S_IFREG) << 16)
+            if is_dir:
+                entry['attributes'] |= 0x10
+    assert archives.extract(archive, tmp_path / 'output')
+    assert (tmp_path / 'output/nested/file').read_bytes() == b'fixture'
+    assert not list(tmp_path.glob('.ludo-extract-*'))

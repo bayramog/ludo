@@ -36,6 +36,7 @@ def _staging(parent):
         raise
     finally:
         if not preserve:
+            _make_stage_readable(folder, writable=True)
             shutil.rmtree(folder)
 
 
@@ -47,6 +48,23 @@ def _is_link(path):
         return False
     return (stat.S_ISLNK(info.st_mode) or
             bool(getattr(info, 'st_file_attributes', 0) & 0x400))
+
+
+def _make_stage_readable(folder, writable=False):
+    # 7z can store mode 000, including py7zr 1.1.0's in-memory fixtures.
+    # Normalize owner access without following links or granting file execute access.
+    pending = [folder]
+    while pending:
+        for path in pending.pop().iterdir():
+            if _is_link(path):
+                continue
+            mode = path.stat().st_mode
+            if stat.S_ISDIR(mode):
+                path.chmod(stat.S_IMODE(mode) | stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+                pending.append(path)
+            elif stat.S_ISREG(mode):
+                path.chmod(stat.S_IMODE(mode) | stat.S_IRUSR |
+                           (stat.S_IWUSR if writable else 0))
 
 
 def _member_path(name):
@@ -90,6 +108,15 @@ def _python_7z(archive, stage, errors):
         with py7zr.SevenZipFile(archive) as reader:
             _validate((m.filename, m.is_symlink or m.is_junction or m.is_socket,
                        m.is_directory) for m in reader.files)
+            # py7zr applies directory modes before child timestamps. Keep
+            # staged parents traversable even when the archive stores mode 000.
+            for entry in reader.header.files_info.files:
+                attributes = entry.get('attributes')
+                if attributes is not None and attributes & 0x8000:  # Unix-extension flag.
+                    mode = (attributes >> 16) | stat.S_IRUSR
+                    if attributes & 0x10:
+                        mode |= stat.S_IRWXU
+                    entry['attributes'] = (attributes & 0xffff) | (mode << 16)
             reader.extractall(path=stage)
     except BaseException:
         with open(errors, 'w', encoding='utf-8') as output:
@@ -233,6 +260,7 @@ def extract(archive, destination, progress=None, cancelled=None, sevenzip=None):
         else:
             raise ValueError(f'Unsupported archive format: {archive.suffix}')
 
+        _make_stage_readable(stage)
         files = []
         directories = [destination]
         actual_files = set()
