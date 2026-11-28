@@ -1,6 +1,4 @@
 """Linux process ownership: live Eden, an unreaped zombie, and SIGTERM."""
-import os
-import signal
 import subprocess
 import sys
 import tempfile
@@ -13,17 +11,15 @@ from test_emulator_saves import E, check, FAILURES
 
 @contextmanager
 def fake_eden(executable):
-    proc = subprocess.Popen([str(executable)], start_new_session=True,
+    proc = subprocess.Popen([str(executable), '-c', 'import time; time.sleep(30)'],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     every_eden = E.eden_pids
     try:
         with patch.object(E, 'eden_pids', lambda: [p for p in every_eden() if p == proc.pid]):
             yield proc
     finally:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        if proc.poll() is None:
+            proc.kill()
         proc.wait()
 
 
@@ -39,10 +35,10 @@ def main():
         # restart. A real zombie is spawned here because that is the only way
         # to exercise the state that actually shipped.
         fake = d / 'edenfake'
-        # A shell script, not a renamed copy of a binary: the copy exited at
-        # once on GitHub's runners. The process name is the script's name.
-        fake.write_text('#!/bin/sh\nwhile :; do sleep 1; done\n')
-        fake.chmod(0o755)
+        # Linux names the process after the invoked executable. A single
+        # sleeping interpreter leaves no shell children or detached group
+        # behind if the outer runner is interrupted.
+        fake.symlink_to(Path(sys.executable).resolve())
         with fake_eden(fake) as proc:
             time.sleep(0.5)
             check('a live eden* process reads as running',

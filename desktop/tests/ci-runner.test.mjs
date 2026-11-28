@@ -118,7 +118,46 @@ test("interrupting CI also stops its owned test process", async () => {
     assert.equal(report.status, "failed");
     assert.equal(report.failure, "interrupted");
   } finally {
-    if (child?.exitCode === null) child.kill("SIGTERM");
+    if (child?.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+    rmSync(cwd, { recursive: true });
+  }
+});
+
+test("nested CI groups cannot survive abrupt owner exit", async () => {
+  const cwd = mkdtempSync(join(tmpdir(), "ludo-ci-"));
+  const ready = join(cwd, "ready"), survived = join(cwd, "survived");
+  let child;
+  try {
+    const descendant = `require('node:fs').writeFileSync(${JSON.stringify(ready)}, '');
+      setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(survived)}, ''), 4000);`;
+    writeFileSync(join(cwd, "fixture.test.mjs"), `
+      import test from 'node:test';
+      import { spawn } from 'node:child_process';
+      test('hang in a nested group', async () => {
+        spawn(process.execPath, ['-e', ${JSON.stringify(descendant)}], { stdio: 'inherit' });
+        await new Promise(() => {});
+      });`);
+    writeFileSync(join(cwd, "wrapper.mjs"), `
+      import { runTests } from ${JSON.stringify(new URL("../tools/test-ci.mjs", import.meta.url).href)};
+      await runTests(['fixture.test.mjs'], { cwd: ${JSON.stringify(cwd)} });`);
+    const env = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    child = spawn(process.execPath, [join(cwd, "wrapper.mjs")], { env, stdio: "ignore" });
+    const closed = new Promise((done, reject) => {
+      child.once("error", reject);
+      child.once("close", done);
+    });
+    const deadline = Date.now() + 10_000;
+    while (!existsSync(ready)) {
+      assert.ok(Date.now() < deadline, "descendant never started");
+      await new Promise((done) => setTimeout(done, 20));
+    }
+    child.kill("SIGKILL");
+    await closed;
+    await new Promise((done) => setTimeout(done, 4100));
+    assert.equal(existsSync(survived), false, "nested group survived its owner");
+  } finally {
+    if (child?.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     rmSync(cwd, { recursive: true });
   }
 });

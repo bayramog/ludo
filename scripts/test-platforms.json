@@ -126,7 +126,7 @@
         "issue": "https://github.com/bayramog/ludo/issues/8"
       },
       "test_emulator_saves_process.py": {
-        "reason": "Live emulator ownership fixture executes a POSIX shell script and reads /proc PID status; needs native Windows process identity support.",
+        "reason": "Live emulator ownership fixture uses a POSIX interpreter symlink/process name and /proc zombie status; needs native Windows process identity support.",
         "issue": "https://github.com/bayramog/ludo/issues/10"
       },
       "test_launch_core_dir.py": {
