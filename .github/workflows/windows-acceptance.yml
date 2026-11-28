@@ -1,0 +1,44 @@
+name: Windows acceptance evidence audit
+
+on:
+  push:
+    branches: ['**']
+    tags-ignore: ['v*']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      require_complete:
+        description: 'Require real integration evidence for every included case'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  evidence:
+    name: Structural evidence audit (${{ matrix.os }}, Python ${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.11', '3.13']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Record actual commit and native runtime
+        run: |
+          git rev-parse HEAD
+          python -c "import platform, sys; print(platform.platform()); print(sys.version)"
+      - name: Fail-closed checker fixture tests
+        run: python scripts/windows/test_acceptance.py
+      - name: Audit inventory coverage, evidence and generated report freshness
+        run: python scripts/windows/acceptance.py
+      # A green structural audit explicitly reports OPEN, not Windows support.
+      # Live acceptance is an opt-in, failing gate until all evidence is supplied.
+      - name: Require complete integration acceptance
+        if: ${{ inputs.require_complete == true }}
+        run: python scripts/windows/acceptance.py --require-complete

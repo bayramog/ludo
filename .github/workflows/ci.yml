@@ -46,8 +46,15 @@ jobs:
         run: pytest
 
   desktop:
-    name: Desktop (typecheck + host contract + render)
-    runs-on: ubuntu-latest
+    name: Desktop (${{ matrix.os }}, typecheck + host contract + render)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -112,3 +119,7 @@ jobs:
       - name: Typecheck
         working-directory: decky_plugin
         run: pnpm run typecheck
+
+      - name: Build shared UI in the Decky shell
+        working-directory: decky_plugin
+        run: pnpm run build
