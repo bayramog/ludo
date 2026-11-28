@@ -69,7 +69,7 @@ python scripts/test_backend.py --native
 ```
 
 The Windows/Linux CI matrix uses Python 3.11 and 3.13. The inventory and every
-Windows exclusion/remediation are in `scripts/test-platforms.json`; unclassified
+platform exclusion/remediation are in `scripts/test-platforms.json`; unclassified
 files, zero-test runs and unexpected skips fail. See
 [`docs/windows/TESTING.md`](docs/windows/TESTING.md) for isolation and evidence.
 
@@ -87,8 +87,10 @@ Three things to know:
   with that interpreter, from the engine directory, in isolated user profiles.
   It rejects empty selections, silent no-ops and unexpected skips.
   `tests/run.sh` keeps its interpreter selection and builds `engine/.venv-tests`
-  on demand only if no usable interpreter is available. Direct Python execution
-  never installs dependencies. See [the test coverage contract](docs/windows/TESTING.md)
+  on demand only if no usable interpreter is available. It applies `--native`:
+  Linux runs everything; macOS explicitly excludes two unavailable Sigil
+  integration files. Omit `--native` with the Python entrypoint to probe all files.
+  Direct Python execution never installs dependencies. See [the test coverage contract](docs/windows/TESTING.md)
   for filters, platform exclusions and failure evidence.
 - **`routes.render.test.mjs` needs `npm run build` first.** It deliberately drives
   `dist/`, because `dist/` is what ships, and it skips itself loudly if Playwright
