@@ -31,6 +31,8 @@ CORE_SAVE_LAYOUTS = {
     'vice_xpet': (('pet',), None),
     'vice_xplus4': (('c16', 'cplus4'), None),
     'vice_xvic': (('c20',), None),
+    'virtualjaguar': (('jaguar', 'jaguarcd'), ('.srm',)),
+    'x1': (('x1',), None),
 }
 
 _SAVE_REFUSALS = {
