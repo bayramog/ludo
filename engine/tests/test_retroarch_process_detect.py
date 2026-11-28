@@ -9,6 +9,7 @@ stayed local until some other game's save triggered a sync.
 import sys
 import types
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -50,6 +51,13 @@ ARGV = ['/app/retrodeck/components/retroarch/bin/retroarch', '-L',
 
 def main():
     check('plain retroarch process', running([Proc('retroarch', ARGV)]), True)
+    with patch('romm_sync_engine.sync_core.os', types.SimpleNamespace(name='nt', getpid=lambda: 1)):
+        check('Windows executable name', running([Proc('RetroArch.exe', [])]), True)
+        check('renamed Windows emulator thread',
+              running([Proc('EmuThread', [r'C:\Oyun Alanı\RetroArch.exe', '--appendconfig',
+                                         r'C:\Users\player\ludo-launch.cfg'])]), True)
+        check('Windows helper is not the emulator', running([Proc('retroarch-helper.exe', [])]), False)
+        check('missing process name', running([Proc(None, [])]), False)
     check('thread renamed by the core', running([Proc('EmuThread', ARGV)]), True)
     check('our own process is still skipped',
           running([Proc('python3', ['python3', '-m', 'ludo_app', '--retroarch-content'])]),
