@@ -101,7 +101,7 @@ def relative_rom_path(root, path):
     for part in relative.parts:
         stem = part.split(".", 1)[0].rstrip(" ").casefold()
         if (part.endswith((" ", ".")) or any(c in '<>:"|?*' or ord(c) < 32 for c in part)
-                or stem in ("con", "prn", "aux", "nul")
+                or stem in ("con", "prn", "aux", "nul", "conin$", "conout$")
                 or (stem[:3] in ("com", "lpt") and stem[3:] in "123456789\u00b9\u00b2\u00b3"
                     and len(stem) == 4)):
             raise ValueError("ROM entry point contains a Windows-reserved filename")
@@ -302,7 +302,6 @@ class RetroBatExporter:
         new_ledger = _json(ledger)
         if old_ledger is not None and json.loads(old_ledger) == ledger:
             new_ledger = old_ledger
-        # Include desired media and both previous files in the reviewed token.
         token = hashlib.sha256(_json([_encode(old_xml), _encode(old_ledger),
                                      _encode(new_xml), _encode(new_ledger),
                                      {k: hashlib.sha256(v).hexdigest()
@@ -314,17 +313,17 @@ class RetroBatExporter:
     def _path_key(self, path):
         normalized = path.replace("\\", "/")
         if normalized.startswith("~/"):
-            return relative_rom_path(self.root, Path(normalized).expanduser()).casefold()
+            return relative_rom_path(self.root, Path(normalized).expanduser()).lower()
         if normalized.startswith("/") and os.name != "nt":
-            return relative_rom_path(self.root, Path(normalized)).casefold()
+            return relative_rom_path(self.root, Path(normalized)).lower()
         if PureWindowsPath(normalized).is_absolute():
-            return relative_rom_path(_windows_path(self.root), normalized).casefold()
+            return relative_rom_path(_windows_path(self.root), normalized).lower()
         if PureWindowsPath(normalized).drive or PureWindowsPath(normalized).root:
             raise ValueError(f"Ambiguous frontend path: {path}")
         parts = normalized.removeprefix("./").split("/")
         if any(part in ("", ".", "..") for part in parts):
             raise ValueError(f"Unsafe frontend path: {path}")
-        return "./" + "/".join(parts).casefold()
+        return "./" + "/".join(parts).lower()
 
     def preview(self, games):
         plan = self._plan(games)

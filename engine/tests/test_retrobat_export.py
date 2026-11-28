@@ -209,6 +209,19 @@ class RetroBatExportTests(unittest.TestCase):
         self.assertEqual(self.exporter.gamelist.read_bytes(), original)
         self.assertFalse(self.exporter.state.exists())
 
+    def test_distinct_windows_unicode_names_are_not_casefolded_together(self):
+        tree = ET.Element("gameList")
+        for name in ("Straße.cue", "STRASSE.cue"):
+            node = ET.SubElement(tree, "game")
+            ET.SubElement(node, "path").text = "./" + name
+        self.exporter.gamelist.write_bytes(ET.tostring(tree))
+        self.apply()
+        paths = [node.findtext("path") for node in
+                 ET.fromstring(self.exporter.gamelist.read_bytes()).findall("game")]
+        self.assertIn("./Straße.cue", paths)
+        self.assertIn("./STRASSE.cue", paths)
+        self.assertEqual(len(paths), 3)
+
     def test_native_long_launch_path_and_extended_windows_alias(self):
         directory = self.root.joinpath(*(["Long directory for ROM content"] * 12))
         if os.name == "nt":
@@ -519,7 +532,8 @@ class RetroBatExportTests(unittest.TestCase):
                                          PureWindowsPath(outside))
 
     def test_windows_reserved_names_and_ambiguous_drive_relative_paths_fail(self):
-        for name in ("CON.cue", "COM1.zip", "LPT1.cue", "Game. ", "Game:stream.cue"):
+        for name in ("CON.cue", "COM1.zip", "LPT1.cue", "CONIN$.cue", "CONOUT$.cue",
+                     "COM\u00b9.cue", "Game. ", "Game:stream.cue"):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 export.relative_rom_path(PureWindowsPath("D:/ROMs"),
                                          PureWindowsPath("D:/ROMs") / name)
