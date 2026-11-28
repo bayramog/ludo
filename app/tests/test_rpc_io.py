@@ -604,6 +604,42 @@ def load_module(name, path):
     return module
 
 
+def test_desktop_startup_error_is_reported_without_waiting_for_timeout(monkeypatch):
+    root = Path(__file__).resolve().parents[2]
+    server = load_module("ludo_startup_test_desktop", root / "desktop/backend/server.py")
+
+    class BrokenBackend:
+        def __init__(self, **kwargs):
+            pass
+
+        async def _main(self):
+            raise ValueError("fixture startup failure")
+
+    monkeypatch.setattr(server, "LudoBackend", BrokenBackend)
+    engine = server.Engine()
+    with pytest.raises(RuntimeError, match="engine startup failed") as error:
+        engine.start()
+    assert isinstance(error.value.__cause__, ValueError)
+    engine._thread.join(2)
+    assert not engine._thread.is_alive()
+    assert engine.loop.is_closed()
+
+
+def test_desktop_occupied_port_does_not_start_engine(monkeypatch):
+    root = Path(__file__).resolve().parents[2]
+    server = load_module("ludo_bind_test_desktop", root / "desktop/backend/server.py")
+
+    def unexpected_engine():
+        pytest.fail("occupied port must fail before starting workers")
+
+    monkeypatch.setattr(server, "Engine", unexpected_engine)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        with pytest.raises(OSError):
+            server.serve("127.0.0.1", listener.getsockname()[1])
+
+
 def test_decky_discovers_inherited_coroutine_rpcs(monkeypatch):
     import sys
     monkeypatch.setattr(sys, "path", list(sys.path))
