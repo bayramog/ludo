@@ -22,9 +22,9 @@ CORE_FILE_LAYOUTS = {
         hbmame lcdgames mame megaduck model2 neogeo64 odyssey2 oricatmos
         pegasus pv1000 scv segastv supracan ti99 tutor tvgames vc4000 vg5k
         vsmile xegs zinc
-        """.split()), (), None),
-    'mame2000': (('mame',), (), None),
-    'mame2003_midway': (('mame',), (), None),
+        """.split()), (), True),
+    'mame2000': (('mame',), (), False),
+    'mame2003_midway': (('mame',), (), True),
     'mame2010': (('mame', 'segastv'), (), False),
     'mame2014': (('gaelco', 'mame', 'segastv'), (), None),
     'mednafen_gba': (('gba',), ('sav-md5', 'eep-md5', 'srm'), True),
@@ -55,6 +55,8 @@ _SAVE_MODE_OPTIONS = {
     }),
 }
 
+_NO_FRONTEND_SAVE_RAM = {'holani', 'mednafen_lynx', 'mame2000'}
+
 
 def core_artifact_paths(core, system, content_path, config_file, library_name,
                         kind, defaults, *, save_format=None, slot=None,
@@ -83,8 +85,11 @@ def core_artifact_paths(core, system, content_path, config_file, library_name,
     portable_member(content.name)
     if kind == 'save':
         if save_format not in formats:
+            reason = ('source exports no frontend save RAM; native storage unsupported'
+                      if core in _NO_FRONTEND_SAVE_RAM
+                      else 'save layout unknown or shared/container storage')
             raise NotImplementedError(
-                f'{core}/{system}: save layout unknown or shared/container storage; '
+                f'{core}/{system}: {reason}; '
                 'requires a format-aware adapter, never a whole-file fallback')
         if core in _SAVE_MODE_OPTIONS:
             option, modes = _SAVE_MODE_OPTIONS[core]
@@ -101,7 +106,7 @@ def core_artifact_paths(core, system, content_path, config_file, library_name,
         root_key = 'saves'
     elif kind == 'state':
         if states is not True:
-            reason = ('source metadata declares no serialization' if states is False
+            reason = ('source declares no serialization' if states is False
                       else 'driver/version-specific serialization remains unknown')
             raise NotImplementedError(f'{core}/{system}: {reason}')
         suffix = state_suffix(slot)

@@ -19,7 +19,7 @@ from romm_sync_engine.save_adapters import FileSaveAdapter, SaveIdentity
 
 
 LIBRARIES = {
-    'hatari': 'Hatari', 'hatarib': 'hatariB', 'holani': 'Holani',
+    'hatari': 'Hatari', 'hatarib': 'hatariB', 'holani': 'holani',
     'jollycv': 'JollyCV', 'kronos': 'Kronos', 'm2000': 'M2000',
     'mame': 'MAME', 'mame2000': 'MAME 2000',
     'mame2003_midway': 'MAME 2003 Midway', 'mame2010': 'MAME 2010',
@@ -146,16 +146,52 @@ class CoreLayoutTests(unittest.TestCase):
                 self.assertEqual(target.read_bytes(), b'synthetic native bytes')
 
     def test_unknown_native_saves_are_not_sram_fallbacks(self):
-        for core in ('hatari', 'hatarib', 'holani', 'kronos', 'm2000', 'mame',
-                     'mame2000', 'mame2003_midway', 'mame2010', 'mame2014',
-                     'mednafen_lynx', 'mednafen_psx_hw', 'mednafen_saturn'):
-            for system in CORE_FILE_LAYOUTS[core][0]:
+        for core, (systems, formats, _) in CORE_FILE_LAYOUTS.items():
+            if formats:
+                continue
+            for system in systems:
                 with self.subTest(core=core, system=system), self.assertRaises(NotImplementedError):
                     self.paths(core, system, 'save', save_format='srm')
         for fmt in ('dldi_sd_card.bin', 'dsi_sd_card.bin', 'dsi_nand.bin',
                     'public.sav', 'private.sav', 'banner.sav'):
             with self.subTest(format=fmt), self.assertRaises(NotImplementedError):
                 self.paths('melondsds', 'nds', 'save', save_format=fmt)
+
+    def test_source_declared_frontend_absence_is_not_native_absence(self):
+        for core in ('holani', 'mednafen_lynx', 'mame2000'):
+            for system in CORE_FILE_LAYOUTS[core][0]:
+                with self.subTest(core=core, system=system):
+                    with self.assertRaisesRegex(NotImplementedError, 'no frontend save RAM'):
+                        self.paths(core, system, 'save', save_format='srm')
+        for slot in ('0', '1', '42', 'auto'):
+            with self.subTest(slot=slot), self.assertRaisesRegex(
+                    NotImplementedError, 'source declares no serialization'):
+                self.paths('mame2000', 'mame', 'state', slot=slot)
+
+    def test_mame_frontend_states_never_replace_native_driver_storage(self):
+        loaded = self.content.with_name('mk2.zip')
+        for core, relative in (
+                ('mame', 'mame/nvram/unrelated-data.bin'),
+                ('mame2003_midway', 'mame2003/nvram/mk2.nv')):
+            native = self.app / 'saves' / LIBRARIES[core] / relative
+            native.parent.mkdir(parents=True, exist_ok=True)
+            native.write_bytes(b'native driver-owned data')
+            for system in CORE_FILE_LAYOUTS[core][0]:
+                with self.subTest(core=core, system=system):
+                    paths = core_artifact_paths(
+                        core, system, loaded, self.cfg, LIBRARIES[core], 'state', {},
+                        application_dir=self.app, slot='42')
+                    self.assertEqual(paths['payload'].name, 'mk2.state42')
+                    self.assertEqual(paths['thumbnail'].name, 'mk2.state42.png')
+                    replace_artifacts({paths['payload']: b'frontend state',
+                                       paths['thumbnail']: b'frontend PNG'})
+                    for fmt in ('nv', 'nvram', 'memcard', 'diff', 'sta', 'auto.sta'):
+                        with self.subTest(format=fmt), self.assertRaisesRegex(
+                                NotImplementedError, 'format-aware'):
+                            core_artifact_paths(
+                                core, system, loaded, self.cfg, LIBRARIES[core], 'save', {},
+                                application_dir=self.app, save_format=fmt)
+                    self.assertEqual(native.read_bytes(), b'native driver-owned data')
 
     def test_hash_member_roots_and_invalid_inputs_fail_explicitly(self):
         for md5 in (None, 'a' * 31, 'A' * 32, '../other', 'archive-sha256'):
