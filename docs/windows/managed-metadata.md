@@ -44,11 +44,15 @@ by this contract. Unreferenced managed media is returned as `stale_media` for
 inspection, not automatic cleanup. ROM files are not written either.
 
 Relative paths accept Windows separators, emit forward slashes, and reject
-drive/UNC/absolute paths, parent traversal and invalid XML text. Media symlinks
-escaping the platform directory and symlink metadata destinations are rejected.
-Use `case_sensitive=False` for Windows targets (including simulations);
-Linux defaults remain case-sensitive. The installation adapter must additionally
-validate frontend/emulator-specific filenames and media formats.
+drive/UNC/absolute paths, parent traversal and invalid XML text in adapter input.
+Windows targets also reject reserved device names and illegal filename characters.
+Existing frontend-owned absolute/UNC/parent-relative paths are preserved; path
+aliases are compared without adopting their entries. Media symlinks escaping the
+platform directory and symlink metadata destinations are rejected.
+The default path comparison follows the native OS: Windows is case-insensitive,
+Linux is case-sensitive. Use `case_sensitive=False` to simulate a Windows target.
+The installation adapter must additionally validate frontend/emulator-specific
+filenames and media formats.
 
 ## Ownership, preview and concurrent writes
 
@@ -62,7 +66,10 @@ ledger and reports a conflict rather than recreating a duplicate.
 
 Fields only change when they still equal their ledger baseline. User-edited,
 removed, newly added, attributed or nested fields survive. Favorites, play counts,
-scraped IDs, other attributes/elements and XML comments remain frontend-owned.
+scraped IDs, other attributes/elements, mixed field tails, XML comments and
+processing instructions (including outside the root) remain frontend-owned.
+Carriage returns in field text are escaped so CR/CRLF values survive XML parsing
+and do not falsely become user-edit conflicts.
 An edited game is not deleted; unowned path collisions are not adopted.
 Conflicts stay visible on subsequent previews rather than silently relinquishing
 ownership. Reverting a field to its baseline explicitly allows future management.
@@ -79,8 +86,9 @@ conflict-free export.
 **Close the frontend and stop scrapers before apply/recovery.** The required
 `frontend_closed=True` is a caller assertion, not process discovery or a new
 background policy. A native `ProcessLock` excludes cooperating Ludo writers.
-Immediate pre-replace checks detect external writes; rollback checks avoid
-overwriting a detected external edit. Arbitrary frontend processes do not honor
+Immediate pre-replace and final pair checks detect external writes; rollback
+revalidates the restored pair before removing its journal and avoids overwriting
+a detected external edit. Arbitrary frontend processes do not honor
 this lock, and portable filesystems have no compare-and-swap rename. There is
 still a check/replace race against an actively writing frontend; exporting while
 it runs is unsupported. No live concurrent-writer safety claim is made.
@@ -119,10 +127,12 @@ public issue reports.
 
 ## Evidence boundary
 
-The portable fixture tests cover Windows separators/case collisions, XML/Unicode,
+The portable fixture tests cover Windows separators/case collisions/device names,
+long Unicode target directories, absolute/UNC/extended-path aliases, XML/CRLF,
 idempotence, edits/removal/renames, isolated targets/sources, incomplete/stale
 media, token conflicts, native lock ownership, failed replacement, exact backup
-and child-process crash recovery. The dedicated workflow runs the contract on
+and child-process crash recovery after either replacement, sharing-error recovery
+retry and completed-export paired backup rollback. The dedicated workflow runs the contract on
 Ubuntu and Windows with Python 3.11/3.13 without a POSIX test runner.
 Adding that workflow is not evidence it has run. No Windows 11 frontend, emulator
 or RetroBat variant has been validated here; its manifest is inventory, not
