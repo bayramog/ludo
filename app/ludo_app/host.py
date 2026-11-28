@@ -26,16 +26,21 @@ class HostProfile:
                    they want ('-decky.zip' vs '-x86_64.AppImage').
     download_dir:  writable directory for downloaded update artifacts.
     name:          human-readable host, for logs.
+    retrobat_root: explicit desktop installation selection; None preserves the
+                   existing Linux/Decky launcher. No auto-discovery/fallback.
     """
 
     version: str
     asset_suffix: str
     download_dir: Path
     name: str = "unknown"
+    retrobat_root: Path | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "version", str(self.version).lstrip("vV"))
         object.__setattr__(self, "download_dir", Path(self.download_dir))
+        if self.retrobat_root is not None:
+            object.__setattr__(self, "retrobat_root", Path(self.retrobat_root))
 
 
 def read_package_version(package_json: Path, fallback: str = "0.0.0") -> str:

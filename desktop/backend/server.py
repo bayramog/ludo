@@ -66,6 +66,8 @@ DESKTOP_HOST = HostProfile(
     asset_suffix=f"-{DESKTOP_ARCH}.AppImage",
     download_dir=Path.home() / ".config" / "ludo" / "updates",
     name="desktop",
+    retrobat_root=(Path(os.environ["LUDO_RETROBAT_ROOT"])
+                   if os.name == "nt" and os.environ.get("LUDO_RETROBAT_ROOT") else None),
 )
 
 STATIC_ROOT = Path(__file__).resolve().parent.parent / "dist"

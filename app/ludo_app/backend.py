@@ -11995,7 +11995,7 @@ class LudoBackend:
             return None
 
     async def launch_game(self, rom_id: int, disc: str = None, sibling_rom_id: int = None,
-                          resume: bool = False):
+                          resume: bool = False, retrobat_context: dict = None):
         """Launch a downloaded game in RetroArch (A button on a downloaded card).
 
         `disc` optionally names a specific disc file inside a multi-disc folder
@@ -12007,6 +12007,9 @@ class LudoBackend:
         `resume` asks to boot straight into the newest save state (Continue
         playing, when the setting is on); it degrades to a normal launch
         whenever no state can be resolved.
+        A desktop host with an explicit RetroBat root instead requires
+        `retrobat_context`, resolved by its frontend/installation adapter. It
+        never falls back to direct RetroArch or guesses controller assignments.
         """
         try:
             idx = self._games_index()
@@ -12075,6 +12078,11 @@ class LudoBackend:
                     pass
             if not g or not g.get('is_downloaded') or not g.get('local_path'):
                 return {'success': False, 'message': 'Game not downloaded'}
+            if self._host.retrobat_root is not None:
+                return await self._launch_retrobat_game(
+                    g, retrobat_context, disc=disc, resume=resume)
+            if retrobat_context is not None:
+                return {'success': False, 'message': 'No RetroBat installation selected by this host'}
             if not self._retroarch:
                 return {'success': False, 'message': 'RetroArch not available'}
             self._refresh_local_path(g)
@@ -12178,6 +12186,38 @@ class LudoBackend:
         """The RomM platform slug for a game, from wherever it was recorded."""
         return (game.get('platform_slug')
                 or (game.get('romm_data') or {}).get('platform_slug') or '')
+
+    async def _launch_retrobat_game(self, game, data, *, disc=None, resume=False):
+        from romm_sync_engine.retrobat import LaunchContext, RetroBatLauncher
+
+        if self._host.name != 'desktop':
+            return {'success': False, 'message': 'RetroBat launching is a desktop host capability'}
+        if resume:
+            return {'success': False, 'message': 'RetroBat state resume is not implemented; use normal Play'}
+        context = LaunchContext.from_dict(data)
+        local = Path(game['local_path']).resolve(strict=True)
+        rom = Path(context.rom)
+        if not rom.is_absolute():
+            raise ValueError('RetroBat ROM must be an absolute path')
+        rom = rom.resolve(strict=True)
+        if rom != local and (not local.is_dir() or not rom.is_relative_to(local)):
+            raise ValueError('RetroBat context does not target the downloaded game')
+        if disc:
+            picked = self._resolve_launch_path(str(local), disc, game.get('platform_slug'))
+            if not picked or Path(picked).resolve(strict=True) != rom:
+                raise ValueError('RetroBat context does not match the selected disc')
+        # RetroBat owns configuration generation. The RetroArch pre-launch
+        # save/BIOS/core helpers are not valid for this adapter (#13/#146).
+        if not hasattr(self, '_retrobat_launcher'):
+            self._retrobat_launcher = RetroBatLauncher(self._host.retrobat_root)
+        return await asyncio.get_running_loop().run_in_executor(
+            None, lambda: self._retrobat_launcher.launch(context))
+
+    async def get_retrobat_launch_status(self, launch_id: str = None):
+        launcher = getattr(self, '_retrobat_launcher', None)
+        if launcher is None:
+            return {'success': False, 'message': 'No RetroBat launch owned by this backend'}
+        return launcher.status(launch_id)
 
     def _core_labels_for(self, cores) -> dict:
         """{core: display name} for the cores whose .info we can read."""
