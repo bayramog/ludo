@@ -62,12 +62,16 @@ applications and Windows desktop acceptance require separate verification.
 
 - `python engine/tests/test_process_lock.py`: real subprocesses, normal release,
   abrupt exit/forced termination for both shell wrappers and the primitive,
-  duplicate acquire/release and handoff for both wrappers, three-process
-  loser-finalizer race, persistent identity/metadata, actual access denial,
-  injected disk/native/unlock failures, and autosync admission/drain behavior.
-  Mocked Windows API calls also check the byte range/flags and distinguish
-  ERROR_LOCK_VIOLATION from access denial, sharing violations and device errors
-  on every host; these simulations are not native Windows evidence.
+  recovery through the same wrapper, simultaneous three-process contention,
+  duplicate acquire/release and handoff for both wrappers, loser-finalizer race,
+  persistent identity, Unicode paths longer than 300 characters, path aliases
+  (including case aliases on case-insensitive filesystems), binary UTF-8/CRLF
+  metadata and partial/zero writes, actual access denial, injected disk/native/
+  unlock failures, and autosync admission/drain behavior.
+  Mocked Windows API failures exercise the public acquire/release contract and
+  descriptor cleanup, distinguishing ERROR_LOCK_VIOLATION from access denial,
+  sharing violations and device errors on every host; these simulations do not
+  verify the Windows ABI or substitute for native Windows evidence.
 - `python -m pytest -q app/tests/test_device_installs.py`: shared install lock,
   actual download/extraction worker retained after the request watcher exits,
   and existing install-request behavior.
@@ -80,7 +84,9 @@ applications and Windows desktop acceptance require separate verification.
   native Windows/Linux and Python 3.11/3.13. The test entry points isolate HOME,
   USERPROFILE, APPDATA and LOCALAPPDATA before imports. Each matrix job retains
   runtime details, test output and backend JUnit reports in an artifact, including
-  failed runs. See [F1-02 status](windows/status/F1-02.md) for evidence still owed.
+  failed runs. After dependency setup succeeds, all test suites run even if an
+  earlier suite fails; pipeline failures still fail the job. See
+  [F1-02 status](windows/status/F1-02.md) for evidence still owed.
 
 Native API references: [LockFileEx](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex),
 [Windows error codes](https://learn.microsoft.com/en-us/windows/win32/debug/system-error-codes--0-499-),
