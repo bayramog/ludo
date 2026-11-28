@@ -90,7 +90,7 @@ def engine_evidence(output):
         'ok_lines': len(re.findall(r'^ok(?:\s|$)', output, re.M)),
         'completion_markers': len(re.findall(
             r'^all independent Switch key sync checks passed$', output, re.M)),
-        'skipped': (sum(map(int, re.findall(r'OK \([^\n]*skipped=(\d+)', output)))
+        'skipped': (sum(map(int, re.findall(r'(?:OK|FAILED) \([^\n]*skipped=(\d+)', output)))
                     + len(re.findall(r'^(?:skip|SKIP)(?:\s|$)', output, re.M))),
     }
 
@@ -149,6 +149,7 @@ class WindowsJob:
                             ('page_faults', 'total_processes', 'active_processes', 'terminated_processes')]
 
         self.ctypes, self.accounting = ctypes, Accounting
+        self.dword = W.DWORD
         self.kernel = kernel = ctypes.WinDLL('kernel32', use_last_error=True)
         kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, W.LPCWSTR]
         kernel.CreateJobObjectW.restype = W.HANDLE
@@ -167,6 +168,10 @@ class WindowsJob:
         kernel.QueryInformationJobObject.restype = W.BOOL
         kernel.CloseHandle.argtypes = [W.HANDLE]
         kernel.CloseHandle.restype = W.BOOL
+        kernel.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
+        kernel.OpenProcess.restype = W.HANDLE
+        kernel.WaitForSingleObject.argtypes = [W.HANDLE, W.DWORD]
+        kernel.WaitForSingleObject.restype = W.DWORD
         self.name = name or f'Local\\ludo-tests-{uuid.uuid4().hex}'
         self.handle = (kernel.OpenJobObjectW(1, False, name) if name else
                        kernel.CreateJobObjectW(None, self.name))
@@ -186,20 +191,67 @@ class WindowsJob:
             raise self.ctypes.WinError(self.ctypes.get_last_error())
 
     def terminate(self):
-        if not self.kernel.TerminateJobObject(self.handle, 1):
-            raise self.ctypes.WinError(self.ctypes.get_last_error())
-        deadline = time.monotonic() + 10
-        while True:
-            accounting = self.accounting()
-            if not self.kernel.QueryInformationJobObject(
-                    self.handle, 1, self.ctypes.byref(accounting),
-                    self.ctypes.sizeof(accounting), None):
+        handles = self.process_handles()
+        try:
+            if not self.kernel.TerminateJobObject(self.handle, 1):
                 raise self.ctypes.WinError(self.ctypes.get_last_error())
-            if accounting.active_processes == 0:
-                return
-            if time.monotonic() >= deadline:
-                raise TimeoutError('Owned Windows test processes did not terminate')
-            time.sleep(0.01)
+            deadline = time.monotonic() + 10
+            # Job accounting can reach zero before asynchronous termination has
+            # released process resources. Wait on the processes themselves too.
+            for handle in handles:
+                remaining = max(0, int((deadline - time.monotonic()) * 1000))
+                status = self.kernel.WaitForSingleObject(handle, remaining)
+                if status == 258:
+                    raise TimeoutError('Owned Windows test processes did not terminate')
+                if status != 0:
+                    raise self.ctypes.WinError(self.ctypes.get_last_error())
+            while True:
+                accounting = self.accounting()
+                if not self.kernel.QueryInformationJobObject(
+                        self.handle, 1, self.ctypes.byref(accounting),
+                        self.ctypes.sizeof(accounting), None):
+                    raise self.ctypes.WinError(self.ctypes.get_last_error())
+                if accounting.active_processes == 0:
+                    return
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('Owned Windows test processes did not terminate')
+                time.sleep(0.01)
+        finally:
+            for handle in handles:
+                if not self.kernel.CloseHandle(handle):
+                    raise self.ctypes.WinError(self.ctypes.get_last_error())
+
+    def process_handles(self):
+        ctypes = self.ctypes
+        capacity = 64
+        while True:
+            class ProcessList(ctypes.Structure):
+                _fields_ = [('assigned', self.dword), ('count', self.dword),
+                            ('pids', ctypes.c_size_t * capacity)]
+
+            processes = ProcessList()
+            if self.kernel.QueryInformationJobObject(
+                    self.handle, 3, ctypes.byref(processes), ctypes.sizeof(processes), None):
+                break
+            error = ctypes.get_last_error()
+            if error != 234:  # ERROR_MORE_DATA
+                raise ctypes.WinError(error)
+            capacity = max(capacity * 2, processes.assigned)
+        handles = []
+        try:
+            for pid in processes.pids[:processes.count]:
+                handle = self.kernel.OpenProcess(0x100000, False, pid)  # SYNCHRONIZE
+                if not handle:
+                    error = ctypes.get_last_error()
+                    if error == 87:  # Process already exited (ERROR_INVALID_PARAMETER).
+                        continue
+                    raise ctypes.WinError(error)
+                handles.append(handle)
+        except BaseException:
+            for handle in handles:
+                self.kernel.CloseHandle(handle)
+            raise
+        return handles
 
     def close(self):
         if self.handle:
@@ -233,7 +285,13 @@ def run_child(command, cwd, profile, *, kind='engine', timeout=300, junit=None,
         try:
             if os.name == 'nt':
                 job = WindowsJob()
-                invocation = [sys.executable, str(Path(__file__).resolve()),
+                # A venv redirector creates its own silent-breakaway job. Start
+                # the wrapper directly, preserving CPython's venv identity.
+                interpreter = sys.executable
+                if sys.prefix != sys.base_prefix:
+                    interpreter = sys._base_executable
+                    env['__PYVENV_LAUNCHER__'] = sys.executable
+                invocation = [interpreter, str(Path(__file__).resolve()),
                               job.name, str(started), *command]
             else:
                 invocation = command

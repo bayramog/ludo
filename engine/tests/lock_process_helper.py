@@ -33,7 +33,9 @@ class LockProcess:
         self.reader = threading.Thread(target=read, daemon=True)
         self.reader.start()
         try:
-            self.acquired = self.receive()['acquired']
+            ready = self.receive()
+            self.acquired = ready['acquired']
+            self.pid = ready['pid']
         except BaseException:
             self.close()
             raise
@@ -84,7 +86,7 @@ def main():
         lock = ProcessLock(path)
         acquire = lambda: lock.acquire(b'process-test\n')
     print('LOCKTEST ' + json.dumps({'acquired': False if sys.argv[3:] == ['deferred']
-                                  else acquire()}), flush=True)
+                                  else acquire(), 'pid': os.getpid()}), flush=True)
     for command in sys.stdin:
         command = command.strip()
         if command == 'release':

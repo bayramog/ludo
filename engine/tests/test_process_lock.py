@@ -71,7 +71,7 @@ class ProcessLockTests(unittest.TestCase):
         self.assertFalse(third.acquired)
         owner.command('release')
         metadata = self.path.read_bytes()
-        self.assertIn(f'{owner.process.pid}:process-test:'.encode(), metadata)
+        self.assertIn(f'{owner.pid}:process-test:'.encode(), metadata)
         self.assertTrue(third.command('acquire')['acquired'])
 
     def test_shell_wrappers_duplicate_acquire_release_and_handoff(self):

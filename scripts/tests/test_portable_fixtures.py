@@ -29,11 +29,13 @@ class FixtureTests(unittest.TestCase):
                 cls.tick += 1
                 return result
 
-        pcee.FAILURES.clear()
-        with patch.object(pcee.ps2_memcard, 'datetime', types.SimpleNamespace(datetime=TickingClock)), \
-                contextlib.redirect_stdout(io.StringIO()):
-            pcee.main()
-        self.assertEqual(pcee.FAILURES, [])
+        with patch.object(pcee.ps2_memcard, 'datetime', types.SimpleNamespace(datetime=TickingClock)):
+            self.assertNotEqual(pcee.ps2_memcard.format_card(), pcee.ps2_memcard.format_card())
+            # Exercise the fixture's fixed clock without entering its separate
+            # PCEE2 symlink contract, which requires Windows Developer Mode.
+            with patch.object(pcee.ps2_memcard, 'datetime',
+                              types.SimpleNamespace(datetime=pcee.CardClock)):
+                self.assertEqual(pcee.ps2_memcard.format_card(), pcee.ps2_memcard.format_card())
 
     def test_autosync_fixture_reads_metadata_only_after_release(self):
         import test_autosync_lock as locks

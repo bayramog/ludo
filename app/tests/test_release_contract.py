@@ -174,7 +174,11 @@ def test_withdrawing_release_restores_previous_updater_candidate(monkeypatch):
 def test_windows_archive_rejects_unsafe_or_colliding_paths(assets, path):
     archive_path = assets / f"Ludo-v{VERSION}-win-x64-portable.zip"
     with zipfile.ZipFile(archive_path, "a") as archive:
-        archive.writestr(path, b"invalid")
+        entry = zipfile.ZipInfo(path)
+        # ZipInfo normalizes backslashes on Windows; retain the unsafe member
+        # name so this fixture tests the reader, not the writer's normalization.
+        entry.filename = entry.orig_filename = path
+        archive.writestr(entry, b"invalid")
     with pytest.raises(ValueError, match="Windows ZIP"):
         contract.verify_assets(assets, VERSION, COMMIT)
 

@@ -380,11 +380,9 @@ def test_7z_preserves_runtime_import_paths_without_relaunching_frozen_host(tmp_p
     archive = tmp_path / 'fixture.7z'
     with py7zr.SevenZipFile(archive, 'w') as z:
         z.write(source, 'nested/fixture.bin')
-    monkeypatch.setattr(sys, 'executable', '/not-a-python-interpreter')
     # Frozen Decky is POSIX-only; Windows still exercises a fresh interpreter.
-    if os.name == 'nt':
-        monkeypatch.setattr(sys, 'executable', os.fspath(Path(sys.prefix) / 'python.exe'))
-    else:
+    if os.name != 'nt':
+        monkeypatch.setattr(sys, 'executable', '/not-a-python-interpreter')
         monkeypatch.setattr(sys, 'frozen', True, raising=False)
     assert archives.extract(archive, tmp_path / 'output')
     assert (tmp_path / 'output/nested/fixture.bin').read_bytes() == b'fixture'
