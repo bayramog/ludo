@@ -35,6 +35,7 @@ def check(label, got, want):
 def _retroarch(info_dir):
     ra = RetroArchInterface.__new__(RetroArchInterface)
     ra.get_retroarch_config_setting = lambda key, default='': str(info_dir)
+    ra.find_retroarch_config_dir = lambda: None
     ra.emulator_directory_map = {}
     return ra
 
