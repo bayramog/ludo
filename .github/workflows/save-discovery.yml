@@ -1,0 +1,43 @@
+name: Save discovery and restore
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  save-contracts:
+    name: Save contracts (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.11', '3.13']
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Record native runtime
+        run: python -c "import platform, sys; print(platform.platform()); print(sys.version)"
+      - name: Install shared engine
+        run: python -m pip install -e engine
+      - name: Identity, compatibility, native locks and failed-write rollback
+        run: python engine/tests/test_save_adapters.py
+      - name: Existing RomM conflicts and snapshot decisions
+        run: python engine/tests/test_save_channels.py
+      - name: Shared memory card preservation
+        run: |
+          python engine/tests/test_ps2_memcard.py
+          python engine/tests/test_ps2_sync.py
+          python engine/tests/test_foreign_saves.py
+      - name: Snapshot state bank restore and isolation
+        run: python engine/tests/test_snapshot_states.py
+      - name: Folder save round trips
+        run: python engine/tests/test_folder_saves.py
+      - name: Wii U account and common userdata isolation
+        run: python engine/tests/test_cemu_saves.py
