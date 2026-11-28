@@ -6135,9 +6135,6 @@ class LudoBackend:
 
     async def download_update(self, url: str, asset_name: str = None):
         """Download a release zip into the plugin runtime dir. Returns its path."""
-        restriction = self._update_restriction()
-        if restriction is not None:
-            return restriction
         try:
             import requests
             if not url:
@@ -6241,7 +6238,9 @@ class LudoBackend:
                     })
                     work.check()
                     def handoff():
-                        subprocess.Popen([str(src)], shell=False)
+                        # CREATE_BREAKAWAY_FROM_JOB: the installer must outlive
+                        # the Electron-owned backend's kill-on-close job.
+                        subprocess.Popen([str(src)], shell=False, creationflags=0x01000000)
                         del self._verified_updates[str(src)]
                     work.commit(handoff)
                     return {'success': True, 'installer_started': True,
@@ -6261,6 +6260,9 @@ class LudoBackend:
         Returns {'success', 'restart_required'}. The caller is responsible for
         relaunching: the swap only takes effect on the next start.
         """
+        if self._host.update_strategy != "appimage":
+            return {'success': False, 'available': False,
+                    'message': 'This build does not use AppImage updates; update manually'}
         return await self._run_rpc_io(lambda work: self._apply_appimage_update(path, work))
 
     def _apply_appimage_update(self, path: str, work):

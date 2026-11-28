@@ -84,7 +84,7 @@ jobs:
       - uses: actions/setup-python@v6
         with: { python-version: '3.13' }
       - uses: actions/setup-node@v5
-        with: { node-version: '22' }
+        with: { node-version: '26' }
       - name: Native runtime and focused foundation contracts
         shell: bash
         run: |
@@ -116,7 +116,9 @@ jobs:
             exit 1
           fi
           # Deliberately no fallback: absent packaging blocks publication.
-          npm run dist:win
+          python -m pip install setuptools wheel
+          npm run dist:windows
+          python tools/check-windows-packages.py
       - name: Verify Windows embedded versions and portable x64 executable
         working-directory: desktop
         env:
@@ -124,11 +126,11 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $installer = Get-Item "release/Ludo-v$env:VERSION-windows-x64-setup.exe"
+          $installer = Get-Item "release/Ludo-v$env:VERSION-win-x64-setup.exe"
           if ($installer.VersionInfo.ProductVersion -ne $env:VERSION) {
             throw "Installer embedded product version disagrees with the tag"
           }
-          Expand-Archive "release/Ludo-v$env:VERSION-windows-x64.zip" -DestinationPath ".artifact-check"
+          Expand-Archive "release/Ludo-v$env:VERSION-win-x64-portable.zip" -DestinationPath ".artifact-check"
           $executables = @(Get-ChildItem ".artifact-check" -Recurse -Filter "Ludo.exe")
           if ($executables.Count -ne 1) { throw "Portable ZIP must contain exactly one Ludo.exe" }
           $exe = $executables[0]
@@ -154,8 +156,8 @@ jobs:
         with:
           name: windows
           path: |
-            desktop/release/Ludo-v${{ needs.version.outputs.version }}-windows-x64-setup.exe
-            desktop/release/Ludo-v${{ needs.version.outputs.version }}-windows-x64.zip
+            desktop/release/Ludo-v${{ needs.version.outputs.version }}-win-x64-setup.exe
+            desktop/release/Ludo-v${{ needs.version.outputs.version }}-win-x64-portable.zip
           if-no-files-found: error
 
   decky:

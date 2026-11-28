@@ -20,7 +20,7 @@ def pe(machine=0x14C, magic=0x10B):
     return bytes(header) + b"PE\0\0" + struct.pack("<H", machine) + bytes(18) + struct.pack("<H", magic)
 
 
-def release(version="1.1.0", suffix="-windows-x64-setup.exe", body=None,
+def release(version="1.1.0", suffix="-win-x64-setup.exe", body=None,
             repository="bayramog/ludo"):
     name = f"Ludo-v{version}{suffix}"
     return {"tag_name": f"v{version}", "prerelease": "-" in version, "assets": [{
@@ -36,8 +36,8 @@ async def hosts(tmp_path):
     instances = []
 
     def make(strategy="windows-installer", version="1.0.0"):
-        suffix = {"windows-installer": "-windows-x64-setup.exe",
-                  "manual": "-windows-x64-portable.zip", "decky": "-decky.zip",
+        suffix = {"windows-installer": "-win-x64-setup.exe",
+                  "manual": "-win-x64-portable.zip", "decky": "-decky.zip",
                   "appimage": "-x86_64.AppImage"}[strategy]
         instance = mod.LudoBackend(host=HostProfile(
             version, suffix, tmp_path / "updates", "test", update_strategy=strategy))
@@ -80,8 +80,8 @@ def github(monkeypatch):
 
 
 @pytest.mark.parametrize("system,machine,distribution,strategy,suffix", [
-    ("Windows", "AMD64", "nsis", "windows-installer", "-windows-x64-setup.exe"),
-    ("Windows", "x86_64", "portable", "manual", "-windows-x64-portable.zip"),
+    ("Windows", "AMD64", "nsis", "windows-installer", "-win-x64-setup.exe"),
+    ("Windows", "x86_64", "portable", "manual", "-win-x64-portable.zip"),
     ("Windows", "AMD64", None, "disabled", ""),
     ("Windows", "AMD64", "unknown", "disabled", ""),
     ("Windows", "ARM64", "nsis", "disabled", ""),
@@ -135,7 +135,7 @@ async def test_invalid_provenance_never_becomes_downloadable(hosts, github, muta
     elif mutation == "query":
         artifact["browser_download_url"] += "?redirect=upstream"
     elif mutation == "wrong-version":
-        artifact["name"] = "Ludo-v9.0.0-windows-x64-setup.exe"
+        artifact["name"] = "Ludo-v9.0.0-win-x64-setup.exe"
         artifact["browser_download_url"] = "https://github.com/bayramog/ludo/releases/download/v1.1.0/" + artifact["name"]
     else:
         artifact.pop("digest")
@@ -257,9 +257,9 @@ async def test_installer_handoff_backs_up_state_without_claiming_installed_versi
     assert (provenance["current"], provenance["target"], provenance["repository"]) == (
         "1.0.0", "1.1.0", "bayramog/ludo")
     assert provenance["sha256"] == download["sha256"]
-    assert calls == ["stop", ([download["path"]], {"shell": False})]
+    assert calls == ["stop", ([download["path"]], {"shell": False, "creationflags": 0x01000000})]
     assert not (await instance.apply_update(download["path"]))["success"]
-    assert calls == ["stop", ([download["path"]], {"shell": False})]
+    assert calls == ["stop", ([download["path"]], {"shell": False, "creationflags": 0x01000000})]
     assert settings.read_text() == "roms=D:\\Games\nsaves=E:\\Saves"
 
 
@@ -295,7 +295,7 @@ async def test_installer_failure_never_changes_data_or_version(hosts, github, tm
 
 
 async def test_manual_portable_never_downloads_or_applies(hosts, github):
-    github["releases"] = [release(suffix="-windows-x64-portable.zip")]
+    github["releases"] = [release(suffix="-win-x64-portable.zip")]
     instance = hosts("manual")
     offer = await instance.check_for_update("stable")
     assert offer["success"] and offer["available"] and offer["strategy"] == "manual"
