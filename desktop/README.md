@@ -1,15 +1,16 @@
 # Ludo — desktop client
 
 A generic build of the sync app, for people running RetroArch **without** a
-Steam Deck / Decky. Only Linux is built and shipped (an AppImage); the shell
-source is Windows-portable but no Windows artifact is produced or tested.
+Steam Deck / Decky. Only Linux is built and shipped (an AppImage). Windows
+backend lifecycle has a native CI gate, not a shipped Windows artifact or
+Windows 11 device acceptance; see [F1-03 status](../docs/windows/status/F1-03.md).
 
 It shares the UI, the backend and the sync engine with the Decky plugin, and
 differs only in the shell around them — see [CONTRIBUTING.md](../CONTRIBUTING.md).
 This shell replaces Decky's `callable` IPC with HTTP: `callable` POSTs to
 `/api/<method>`, and `backend/server.py` dispatches to `backend.<method>(*args)`.
 
-`npm test` runs both suites in `tests/`:
+`npm test` runs the shell and built-UI suites in `tests/`:
 
 - **`host-shell.test.mjs`** — the seam. Exercises both shells' adapters in one
   process against `ui/host/contract.ts`.
@@ -72,7 +73,36 @@ npm run electron:dev   # launch against the Vite dev server (hot reload)
 ```
 
 The interpreter is `desktop/.venv/bin/python` (or `.venv/Scripts/python.exe` on
-Windows) if present, else `python3`/`python`; override with `ROMM_PYTHON`.
+Windows) if present, then the repository-root `.venv` from CONTRIBUTING.md,
+else `python3`/`python`; override with `ROMM_PYTHON`.
+Packaged Windows launches always use `resources/python/python.exe`, without
+that override or a system-Python fallback. The Windows child is hidden, receives
+an isolated Python startup environment, and joins a kill-on-close Job Object
+before importing the engine.
+
+Windows shutdown requests the existing bounded RPC drain over a private stdin
+pipe. Shell crash/owner-pipe loss follows the same shutdown path; a ten-second
+watchdog bounds stuck finalization, and Electron forces the still-owned child
+after eleven seconds (with a further two-second exit deadline). Job membership
+contains descendants, not externally launched emulator processes. External
+Eden must be closed by the player on Windows: `SIGTERM` there is not a graceful
+emulator quit. POSIX keeps SIGINT and its three-second force timer.
+
+Closing all desktop windows still quits Ludo and stops its owned backend.
+Profile reload waits for shutdown before rebinding. This is not a tray,
+service, startup task or background-lifetime decision; #4 remains deferred.
+Decky panel visibility continues to be separate from plugin load/unload.
+
+`node --test tests/backend-lifecycle.test.mjs` runs OS-boundary simulations.
+With Python dependencies installed and `python` on PATH,
+`node --test tests/backend.native.mjs` exercises real POSIX subprocesses and,
+on Windows, requires `LUDO_TEST_EMBEDDED_PYTHON` pointing to a staged embedded
+CPython with the engine/backend dependencies in its `._pth` search path.
+It covers both dev venv locations, packaged layout, occupied ports, native
+import errors and sustained Unicode output on both child pipes.
+The [lifecycle workflow](../.github/workflows/backend-lifecycle.yml) stages that
+fixture and additionally runs `python desktop/tests/windows_process_tree.py`
+from the repository root on Windows. It does not build a release package.
 
 ### Launch from the host, not from a container (NVIDIA)
 

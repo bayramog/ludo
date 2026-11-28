@@ -900,8 +900,7 @@ def install_keys_file(path, extra_data_dir=None, dry_run=False,
 def eden_pids():
     """PIDs of the Eden processes that are really running (zombies excluded).
 
-    Cheap /proc scan rather than a dependency -- a false negative only costs
-    the caller its guard, and a false positive only defers what it guards.
+    Windows uses psutil; Linux keeps its /proc scan.
     """
     return _pids_named('eden')
 
@@ -914,6 +913,11 @@ def cemu_is_running():
 
 def _pids_named(prefix):
     """PIDs whose process name starts with `prefix`, zombies excluded."""
+    if os.name == 'nt':
+        import psutil
+        return [proc.info['pid'] for proc in psutil.process_iter(['pid', 'name', 'status'])
+                if (proc.info['name'] or '').casefold() == prefix.casefold() + '.exe'
+                and proc.info['status'] not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)]
     pids = []
     try:
         for entry in Path('/proc').iterdir():
@@ -967,6 +971,10 @@ def close_eden(timeout=10.0):
     menu. Whatever game it was running loses unsaved progress either way,
     which is why callers ask the user first.
     """
+    if os.name == 'nt':
+        # SIGTERM on Windows is TerminateProcess, not an emulator save/quit
+        # request. Let the player close Eden before changing its settings.
+        return not eden_is_running()
     for pid in eden_pids():
         try:
             os.kill(pid, signal.SIGTERM)

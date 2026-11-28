@@ -13,7 +13,7 @@ import time
 import logging
 import copy
 from functools import wraps
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from .paths import app_id, cache_dir, client_name, config_dir, library_dir, machine_cache_dir, profile_id
 from .settings_file import read_settings, write_settings
@@ -13776,7 +13776,7 @@ class AutoSyncManager:
                     if proc.info['pid'] == current_pid:  # Skip our own process
                         continue
                         
-                    name = proc.info['name'].lower()
+                    name = (proc.info['name'] or '').lower()
                     cmdline = proc.info['cmdline'] if proc.info['cmdline'] else []
                     status = proc.info['status']
                     
@@ -13785,14 +13785,17 @@ class AutoSyncManager:
                         continue
                     
                     # More specific detection - exclude our own AppImage
-                    if name == 'retroarch':  # Exact binary name match
+                    if name == 'retroarch' or (os.name == 'nt' and name == 'retroarch.exe'):
                         return True
                     # The process name is the main thread's, and a core may
                     # rename that thread (PPSSPP does), so check the program
                     # too. The app_id test below can't catch this one: our
                     # launches pass --appendconfig <app>-launch.cfg, which puts
                     # the app's own name on RetroArch's command line.
-                    if cmdline and Path(cmdline[0]).name.lower() == 'retroarch':
+                    executable = (PureWindowsPath(cmdline[0]) if os.name == 'nt'
+                                  else Path(cmdline[0])) if cmdline else None
+                    if executable and executable.name.lower() in (
+                            ('retroarch', 'retroarch.exe') if os.name == 'nt' else ('retroarch',)):
                         return True
                     elif len(cmdline) > 0:
                         cmd_str = ' '.join(cmdline).lower()
