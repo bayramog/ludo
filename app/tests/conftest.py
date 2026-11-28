@@ -5,13 +5,23 @@ there. Isolate all home/app-data roots before any test module imports it,
 including on Windows. Tests that need their own HOME still set one per test.
 """
 import os
+import atexit
+import logging
 import tempfile
 
-_test_home = tempfile.mkdtemp(prefix="ludo-tests-home-")
+_test_profile = tempfile.TemporaryDirectory(prefix="ludo-tests-home-")
+_test_home = _test_profile.name
 os.environ.update(HOME=_test_home, USERPROFILE=_test_home,
                   LOCALAPPDATA=os.path.join(_test_home, 'AppData', 'Local'),
                   APPDATA=os.path.join(_test_home, 'AppData', 'Roaming'))
 
+
+def _cleanup_profile():
+    logging.shutdown()
+    _test_profile.cleanup()
+
+
+atexit.register(_cleanup_profile)
 
 import pytest
 

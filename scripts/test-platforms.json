@@ -80,6 +80,16 @@
       "test_windows_paths.py",
       "test_zip_bad_extra.py"
     ],
+    "macos_exclusions": {
+      "test_save_convert.py": {
+        "reason": "The bundled ELF Sigil library cannot load on macOS. Native conversion must run on Linux; selection, naming and unavailable-library recovery execute in test_save_convert_contracts.py.",
+        "issue": "https://github.com/bayramog/ludo/issues/8"
+      },
+      "test_sigil_saves.py": {
+        "reason": "Native Sigil collect/restore requires a macOS library, not the bundled Linux ELF binary. Keep the full Linux round-trip and header-layout test; do not accept its no-library skip as execution.",
+        "issue": "https://github.com/bayramog/ludo/issues/8"
+      }
+    },
     "windows_exclusions": {
       "test_save_convert.py": {
         "reason": "Real save-unit conversion requires Sigil collect/restore, not yet bundled on Windows. Conversion selection, naming and unavailable-library behavior run separately.",

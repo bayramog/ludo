@@ -8,6 +8,7 @@ import shlex
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -97,6 +98,15 @@ print('ok isolated')
     def test_printed_failure_cannot_be_green(self):
         self.assertEqual(self.child("print('ok one')\nprint('FAIL two')")['failure'], 'test_failure')
 
+    def test_swallowed_unittest_failure_cannot_be_green(self):
+        result = self.child('''import unittest
+class Tests(unittest.TestCase):
+    def test_failure(self): self.fail('fixture')
+unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromTestCase(Tests))
+print('ok other check')
+''')
+        self.assertEqual(result['failure'], 'test_failure')
+
     def test_spawn_failure_is_reported(self):
         result = run_child([str(self.root / 'missing-python')], self.root, self.root / 'profile')
         self.assertEqual(result['failure'], 'spawn_error')
@@ -104,6 +114,45 @@ print('ok isolated')
     def test_timeout_is_failure(self):
         result = self.child('import time\ntime.sleep(10)', timeout=0.1)
         self.assertEqual(result['failure'], 'timeout')
+
+    def test_descendants_cannot_outlive_timeout_or_success(self):
+        for timeout in (False, True):
+            with self.subTest(timeout=timeout):
+                ready = self.root / f'ready-{timeout}'
+                survived = self.root / f'survived-{timeout}'
+                descendant = (f"from pathlib import Path; import time; "
+                              f"Path({str(ready)!r}).touch(); time.sleep(3); "
+                              f"Path({str(survived)!r}).touch()")
+                result = self.child(f'''import subprocess, sys, time
+from pathlib import Path
+subprocess.Popen([sys.executable, '-c', {descendant!r}])
+deadline = time.monotonic() + 3
+while not Path({str(ready)!r}).exists():
+    assert time.monotonic() < deadline
+    time.sleep(0.01)
+print('ok descendant started')
+{'time.sleep(10)' if timeout else ''}
+''', timeout=2 if timeout else 5)
+                self.assertTrue(ready.exists(), 'descendant never started')
+                self.assertEqual(result['failure'], 'timeout' if timeout else None)
+                time.sleep(3.1)
+                self.assertFalse(survived.exists(), 'descendant escaped runner cleanup')
+
+    def test_unicode_space_and_shell_metacharacter_paths_execute_without_a_shell(self):
+        script = self.root / 'caf\u00e9 & quoted test.py'
+        script.write_text("print('ok native path')", encoding='utf-8')
+        result = run_child([sys.executable, str(script)], self.root,
+                           self.root / 'profile with spaces')
+        self.assertEqual(result['status'], 'passed')
+
+    def test_nonfinite_timeouts_are_configuration_errors(self):
+        for entrypoint in ('engine/tests/run.py', 'scripts/test_backend.py'):
+            for value in ('nan', 'inf', '-inf'):
+                with self.subTest(entrypoint=entrypoint, value=value):
+                    child = subprocess.run([sys.executable, str(ROOT / entrypoint),
+                                            f'--timeout={value}'], capture_output=True, text=True)
+                    self.assertEqual(child.returncode, 2)
+                    self.assertIn('--timeout must be positive', child.stderr)
 
     def test_script_skip_cannot_be_hidden_by_passing_checks(self):
         result = self.child("print('ok first check')\nprint('skip  .7z case: no binary')")
@@ -164,6 +213,25 @@ unittest.main()
         manifest.write_text(json.dumps(data))
         with self.assertRaisesRegex(ValueError, 'reason and a fork issue'):
             select_tests('engine', root=self.root, manifest=manifest)
+
+    def test_macos_exclusions_are_explicit_and_do_not_reduce_linux_coverage(self):
+        why = {'reason': 'bundled ELF is not a macOS library',
+               'issue': 'https://github.com/bayramog/ludo/issues/8'}
+        manifest = self.inventory(('test_one.py', 'test_native.py'))
+        data = json.loads(manifest.read_text())
+        data['engine']['macos_exclusions'] = {'test_native.py': why}
+        manifest.write_text(json.dumps(data))
+        with patch('sys.platform', 'darwin'):
+            selected, excluded = select_tests('engine', native=True, root=self.root, manifest=manifest)
+            self.assertEqual([p.name for p in selected], ['test_one.py'])
+            self.assertEqual(excluded, {'test_native.py': why})
+            all_files, excluded = select_tests('engine', root=self.root, manifest=manifest)
+            self.assertEqual(len(all_files), 2)
+            self.assertFalse(excluded)
+        with patch('sys.platform', 'linux'):
+            selected, excluded = select_tests('engine', native=True, root=self.root, manifest=manifest)
+            self.assertEqual(len(selected), 2)
+            self.assertFalse(excluded)
 
     def test_backend_empty_skipped_and_missing_reports_fail(self):
         for xml, expected in [(None, 'missing_test_report'),
@@ -259,7 +327,8 @@ unittest.main()
         # Mock only printing to keep this negative test's console concise; the
         # child, bounded capture and actual JSON artifact are real.
         with patch('builtins.print'):
-            result = self.child(f"print({marker!r} * 10000)\nraise RuntimeError({marker!r})")
+            result = self.child(f"print({marker!r} * 10000)\n"
+                                f"exec(compile('raise RuntimeError()', {marker + '.py'!r}, 'exec'))")
         report = {'results': [result]}
         destination = self.root / 'evidence'
         save_report(report, destination)
@@ -268,7 +337,7 @@ unittest.main()
         self.assertLess(len(data.encode()), REPORT_LIMIT)
         self.assertNotIn(marker, data)
         self.assertNotIn('RuntimeError', data)
-        self.assertEqual(result['traceback_locations'][-1], {'file': 'fixture.py', 'line': 2})
+        self.assertNotIn('traceback_locations', result)
         self.assertEqual(list(destination.iterdir()), [destination / 'summary.json'])
         with self.assertRaises(FileExistsError):
             save_report(report, destination)
@@ -296,7 +365,7 @@ unittest.main()
         p = subprocess.run(['bash', str(tests / 'run.sh'), 'keys', 'eden'], env=env,
                            capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
-        self.assertIn("offline fixture ['keys', 'eden']", p.stdout)
+        self.assertIn("offline fixture ['--native', 'keys', 'eden']", p.stdout)
         self.assertNotIn('building', p.stderr)
 
     @unittest.skipIf(os.name == 'nt', 'POSIX Bash bootstrap only; Windows invokes its selected Python (#11)')

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -25,21 +26,26 @@ def select_tests(suite, patterns=(), native=False, *, root=ROOT, manifest=MANIFE
     spec = json.loads(manifest.read_text(encoding='utf-8'))[suite]
     portable = spec['portable']
     excluded = spec['windows_exclusions']
+    macos_excluded = spec.get('macos_exclusions', {})
     classified = set(portable) | set(excluded)
     if len(portable) != len(set(portable)) or set(portable) & set(excluded):
         raise ValueError(f'{suite}: duplicate test classification')
     if actual != classified:
         raise ValueError(f'{suite}: unclassified={sorted(actual - classified)}; '
                          f'missing={sorted(classified - actual)}')
-    for name, why in excluded.items():
+    if set(macos_excluded) - classified:
+        raise ValueError(f'{suite}: unclassified macOS exclusions')
+    for name, why in [*excluded.items(), *macos_excluded.items()]:
         if not why.get('reason') or not re.fullmatch(
                 r'https://github.com/bayramog/ludo/issues/[1-9][0-9]*', why.get('issue', '')):
             raise ValueError(f'{name}: exclusion needs a reason and a fork issue')
     matching = sorted(n for n in actual if not patterns or any(p in n for p in patterns))
     if not matching:
         raise ValueError(f'No test files matched: {list(patterns)}')
-    omitted = {n: excluded[n] for n in matching
-               if native and sys.platform == 'win32' and n in excluded}
+    platform_excluded = (excluded if sys.platform == 'win32' else
+                         macos_excluded if sys.platform == 'darwin' else {})
+    omitted = {n: platform_excluded[n] for n in matching
+               if native and n in platform_excluded}
     selected = [folder / n for n in matching if n not in omitted]
     for name, why in omitted.items():
         print(f'EXCLUDED {suite}/{name}: {why["reason"]} ({why["issue"]})', flush=True)
@@ -63,6 +69,7 @@ def fixture_environment(profile: Path, *, root=ROOT):
                TMPDIR=str(profile / 'tmp'), TMP=str(profile / 'tmp'), TEMP=str(profile / 'tmp'),
                XDG_CONFIG_HOME=str(profile / 'home' / '.config'),
                XDG_CACHE_HOME=str(profile / 'home' / '.cache'),
+               XDG_DATA_HOME=str(profile / 'home' / '.local' / 'share'),
                PYTHONPATH=os.pathsep.join(str(root / p) for p in ('engine', 'app', 'scripts')),
                PYTHONUTF8='1', PYTHONIOENCODING='utf-8', PYTHONUNBUFFERED='1',
                PYTHONDONTWRITEBYTECODE='1', PYTEST_DISABLE_PLUGIN_AUTOLOAD='1')
@@ -98,7 +105,7 @@ def scan_engine_output(stream):
             text = chunk.decode('utf-8', errors='replace')
             for key, value in engine_evidence(text).items():
                 counts[key] += value
-            explicit_failure |= bool(re.match(r'^FAIL(?:\s|$)', text))
+            explicit_failure |= bool(re.match(r'^(?:FAIL|FAILED)(?:\s|\(|$)', text))
         start_of_line = chunk.endswith(b'\n')
     return counts, explicit_failure
 
@@ -111,6 +118,51 @@ def configure_output():
             stream.reconfigure(encoding='utf-8', errors='backslashreplace')
 
 
+def windows_child(command, started):
+    """Put the wrapper and all its descendants in a kill-on-close job."""
+    import ctypes
+    from ctypes import wintypes as W
+
+    class BasicLimits(ctypes.Structure):
+        _fields_ = [('process_time', ctypes.c_int64), ('job_time', ctypes.c_int64),
+                    ('flags', W.DWORD), ('min_working_set', ctypes.c_size_t),
+                    ('max_working_set', ctypes.c_size_t), ('active_processes', W.DWORD),
+                    ('affinity', ctypes.c_size_t), ('priority', W.DWORD),
+                    ('scheduling', W.DWORD)]
+
+    class IOCounters(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_uint64) for name in
+                    ('read_ops', 'write_ops', 'other_ops', 'read_bytes', 'write_bytes', 'other_bytes')]
+
+    class ExtendedLimits(ctypes.Structure):
+        _fields_ = [('basic', BasicLimits), ('io', IOCounters),
+                    ('process_memory', ctypes.c_size_t), ('job_memory', ctypes.c_size_t),
+                    ('peak_process_memory', ctypes.c_size_t), ('peak_job_memory', ctypes.c_size_t)]
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, W.LPCWSTR]
+    kernel.CreateJobObjectW.restype = W.HANDLE
+    kernel.SetInformationJobObject.argtypes = [W.HANDLE, ctypes.c_int, ctypes.c_void_p, W.DWORD]
+    kernel.SetInformationJobObject.restype = W.BOOL
+    kernel.GetCurrentProcess.restype = W.HANDLE
+    kernel.AssignProcessToJobObject.argtypes = [W.HANDLE, W.HANDLE]
+    kernel.AssignProcessToJobObject.restype = W.BOOL
+    job = kernel.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    limits = ExtendedLimits()
+    limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not kernel.AssignProcessToJobObject(job, kernel.GetCurrentProcess()):
+        raise ctypes.WinError(ctypes.get_last_error())
+    # Assignment happens before spawning, so even a fast/orphaned grandchild
+    # belongs to the job. The handle is not inherited; wrapper exit closes it.
+    child = subprocess.Popen(command)
+    started.touch()
+    raise SystemExit(child.wait())
+
+
 def run_child(command, cwd, profile, *, kind='engine', timeout=300, junit=None,
               file_report=None, expected_files=()):
     configure_output()
@@ -118,14 +170,34 @@ def run_child(command, cwd, profile, *, kind='engine', timeout=300, junit=None,
     result = {'status': 'failed', 'exit_code': None, 'failure': None}
     file_failure = None
     with tempfile.TemporaryFile() as stream:
+        env = fixture_environment(profile)
+        started = profile / 'process-started'
+        started.unlink(missing_ok=True)
+        invocation = ([sys.executable, str(Path(__file__).resolve()), str(started), *command]
+                      if os.name == 'nt' else command)
+        child = None
         try:
-            child = subprocess.run(command, cwd=cwd, env=fixture_environment(profile),
-                                   stdout=stream, stderr=subprocess.STDOUT, timeout=timeout)
-            result['exit_code'] = child.returncode
+            child = subprocess.Popen(invocation, cwd=cwd, env=env, stdout=stream,
+                                     stderr=subprocess.STDOUT, start_new_session=os.name != 'nt')
+            result['exit_code'] = child.wait(timeout=timeout)
+            if os.name == 'nt' and not started.exists():
+                result['failure'] = 'spawn_error'
         except subprocess.TimeoutExpired:
             result['failure'] = 'timeout'
         except OSError:
             result['failure'] = 'spawn_error'
+        finally:
+            if child is not None:
+                if os.name == 'nt':
+                    if child.poll() is None:
+                        child.kill()
+                else:
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                child.wait()
+            started.unlink(missing_ok=True)
         if kind == 'engine':
             evidence, explicit_failure = scan_engine_output(stream)
         stream.seek(0, 2)
@@ -194,13 +266,8 @@ def run_child(command, cwd, profile, *, kind='engine', timeout=300, junit=None,
             result['failure'] = file_failure
         else:
             result['status'] = 'passed'
-    # Artifacts intentionally exclude stdout/stderr, exception messages, test
-    # values, environment, profile files and raw JUnit (which embeds output).
-    # A few traceback locations still make a failed file actionable.
-    result['traceback_locations'] = [
-        {'file': Path(path.replace('\\', '/')).name, 'line': int(line)}
-        for path, line in re.findall(r'File "([^"]+\.py)", line (\d+)', output)[-12:]
-    ]
+    # Traceback filenames can themselves contain fixture/account values.
+    # Selected repository files and sanitized pytest identities suffice.
     if result['status'] != 'passed':
         print(output, end='' if output.endswith('\n') else '\n', flush=True)
     return result
@@ -280,3 +347,7 @@ def run_suite(suite, patterns=(), native=False, report_dir=None, timeout=300):
         return 2
     finally:
         save_report(report, report_dir)
+
+
+if __name__ == '__main__':
+    windows_child(sys.argv[2:], Path(sys.argv[1]))
