@@ -91,23 +91,6 @@ def test_exact_frontend_argv_and_working_directory(installation):
     ]
 
 
-@pytest.mark.parametrize("kind", ["playlist", "disc", "directory"])
-def test_multidisc_and_directory_are_one_argument(installation, kind):
-    root, context = installation
-    folder = Path(context.rom).parent / "Game multi öğ"
-    folder.mkdir()
-    target = folder if kind == "directory" else folder / (
-        "Game.m3u" if kind == "playlist" else "Disc 2.cue")
-    if target != folder:
-        target.write_text("fixture", encoding="utf-8")
-    context = replace(context, system="ps3" if kind == "directory" else "psx",
-                      emulator="rpcs3" if kind == "directory" else "duckstation",
-                      core="", rom=str(target))
-    command = retrobat.build_launch_command(root, context)
-    assert command.argv[-1] == str(target)
-    assert command.argv[-3] == ""
-
-
 @pytest.mark.parametrize("change", [
     {"core": "not-a-core"}, {"emulator": "windows"},
     {"system": "pico8", "core": "fake08"}, {"system": "unknown"},
@@ -188,8 +171,20 @@ def test_external_systems_file_rejected(installation, tmp_path):
         retrobat.build_launch_command(root, replace(context, systems_file=str(external)))
 
 
-def test_portable_child_receives_literal_argv_without_output_backpressure(installation, portable_spawn):
+@pytest.mark.parametrize("kind", ["file", "playlist", "disc", "directory"])
+def test_portable_child_receives_literal_argv_without_output_backpressure(
+        installation, portable_spawn, kind):
     root, context = installation
+    if kind != "file":
+        folder = Path(context.rom).parent / "Game multi öğ"
+        folder.mkdir()
+        target = folder if kind == "directory" else folder / (
+            "Game.m3u" if kind == "playlist" else "Disc 2.cue")
+        if target != folder:
+            target.write_text("fixture", encoding="utf-8")
+        context = replace(context, system="ps3" if kind == "directory" else "psx",
+                          emulator="rpcs3" if kind == "directory" else "duckstation",
+                          core="", rom=str(target))
     _, probe = portable_spawn
     before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
     launcher = retrobat.RetroBatLauncher(root)
@@ -327,6 +322,26 @@ async def test_backend_rejects_wrong_explicit_disc(backend, installation):
     result = await backend.launch_game(16, disc="Disc 2.cue",
                                        retrobat_context=context_dict(context))
     assert not result["success"] and "selected disc" in result["message"]
+
+
+async def test_backend_launches_selected_disc_without_flattening_context(
+        backend, installation, portable_spawn):
+    root, context = installation
+    folder = root / "roms" / "psx" / "Multi disc öğ"
+    folder.mkdir(parents=True)
+    for name in ("Disc 1.cue", "Disc 2.cue"):
+        (folder / name).write_text("FILE fixture.bin BINARY\n", encoding="utf-8")
+    backend._available_games[0].update(local_path=str(folder), platform_slug="psx")
+    target = folder / "Disc 2.cue"
+    context = replace(context, rom=str(target), system="psx", emulator="duckstation", core="")
+    result = await backend.launch_game(
+        16, disc=target.name, retrobat_context=context_dict(context))
+    assert wait_for_exit(backend._retrobat_launcher, result["launch_id"])["success"]
+    _, probe = portable_spawn
+    received = json.loads(probe.read_text(encoding="utf-8"))
+    assert received["argv"][-8:] == [
+        "-system", "psx", "-emulator", "duckstation", "-core", "", "-rom", str(target),
+    ]
 
 
 def test_owned_exit_history_is_not_overwritten(installation, portable_spawn):
