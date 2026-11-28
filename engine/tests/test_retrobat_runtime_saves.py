@@ -1,6 +1,7 @@
 """Evidence fixtures, not emulator execution or a Windows support declaration."""
 from dataclasses import replace
 import gzip
+import hashlib
 from pathlib import Path
 import sys
 import tempfile
@@ -59,7 +60,7 @@ class RuntimeTests(unittest.TestCase):
                     with self.subTest(emulator=emulator, system=system, core=core, kind=kind):
                         capability = R.artifact_capability(system, emulator, core, kind)
                         if emulator not in ('desmume', 'jgenesis') and not (
-                                emulator == 'hatari' and kind == 'state'):
+                                emulator in ('hatari', 'gopher64') and kind == 'state'):
                             self.assertEqual(capability.state, 'unknown')
                             identity = SaveIdentity(1, 'Game.zip', self.profile.id, emulator,
                                                     'unknown', core or emulator, 'unknown',
@@ -76,6 +77,12 @@ class RuntimeTests(unittest.TestCase):
                             with self.assertRaisesRegex(ValueError, 'ownership'):
                                 self.adapter('atarist', 'hatari', member='Game.st', slot='manual',
                                              format='hatari-snapshot', runtime_version='2.5.0')
+                        elif emulator == 'gopher64':
+                            self.assertEqual(capability.state, 'available')
+                            self.config.write_text('{}')
+                            with self.assertRaisesRegex(NotImplementedError, 'nonportable'):
+                                self.adapter('n64', 'gopher64', member='Game.z64', slot='0',
+                                             format='gopher64-state', runtime_version='1.1.42')
         with self.assertRaises(ValueError):
             R.artifact_capability('dos', 'libretro', 'dosbox_pure', 'state')
 
@@ -290,6 +297,91 @@ class RuntimeTests(unittest.TestCase):
         with patch.object(R, '_ini', side_effect=changed):
             with self.assertRaisesRegex(ValueError, 'changed'):
                 self.adapter('nds', 'desmume')
+
+    def gopher_fixture(self, title=b'GAME: TITLE!', game_id=b'NGM'):
+        marker = self.exe.parent / 'portable.txt'
+        marker.touch()
+        self.config = self.exe.parent / 'portable_data' / 'config' / 'config.json'
+        self.config.parent.mkdir(parents=True, exist_ok=True)
+        self.config.write_text('{}')
+        rom = bytearray(0x1000)
+        rom[:4] = b'\x80\x37\x12\x40'
+        rom[0x20:0x34] = title.ljust(20, b'\0')
+        rom[0x3B:0x3E] = game_id
+        content = self.root / 'roms' / 'Game.z64'
+        content.parent.mkdir(exist_ok=True)
+        content.write_bytes(rom)
+        return marker, content, bytes(rom)
+
+    def test_gopher64_portable_header_hash_slots_and_exact_state_roundtrip(self):
+        marker, content, rom = self.gopher_fixture()
+        for slot in range(10):
+            adapter = self.adapter('n64', 'gopher64', member='Game.z64', slot=str(slot),
+                                   format='gopher64-state', runtime_version='1.1.42')
+            expected = (self.exe.parent / 'portable_data' / 'data' / 'states'
+                        / f'GAME TITLE-{hashlib.sha256(rom).hexdigest().upper()}.state{slot}')
+            self.assertEqual(adapter.path, expected)
+        adapter.path.parent.mkdir(parents=True)
+        adapter.path.write_bytes(b'opaque native ZIP/Zstd state fixture')
+        unrelated = adapter.path.parent / 'Other.state9'
+        unrelated.write_bytes(b'keep')
+        pack = self.root / 'gopher-state.zip'
+        adapter.pack(pack)
+        adapter.path.write_bytes(b'local progress')
+        adapter.restore(pack)
+        self.assertEqual(adapter.path.read_bytes(), b'opaque native ZIP/Zstd state fixture')
+        self.assertEqual(unrelated.read_bytes(), b'keep')
+        marker.unlink()
+        with self.assertRaises(FileNotFoundError):
+            adapter.restore(pack)
+        self.assertEqual(unrelated.read_bytes(), b'keep')
+
+    def test_gopher64_duplicate_roms_invalid_headers_and_fallback_names(self):
+        marker, content, rom = self.gopher_fixture(title=b'\xff' * 20)
+        self.assertTrue(R._gopher64_stem(content).startswith('NGM-'))
+        other = content.with_name('Other.z64')
+        other.write_bytes(rom)
+        with self.assertRaisesRegex(ValueError, 'collides'):
+            self.adapter('n64', 'gopher64', member='Game.z64', slot='0',
+                         format='gopher64-state', runtime_version='1.1.42',
+                         members=('Game.z64', 'Other.z64'))
+        with self.assertRaisesRegex(NotImplementedError, 'Z64'):
+            self.adapter('n64', 'gopher64', member='Game.v64', slot='0',
+                         format='gopher64-state', runtime_version='1.1.42')
+        broken = bytearray(rom)
+        broken[:4] = b'\x37\x80\x40\x12'
+        content.write_bytes(broken)
+        with self.assertRaisesRegex(NotImplementedError, 'byte order'):
+            self.adapter('n64', 'gopher64', member='Game.z64', slot='0',
+                         format='gopher64-state', runtime_version='1.1.42')
+        content.write_bytes(b'not a ROM')
+        with self.assertRaises(NotImplementedError):
+            self.adapter('n64', 'gopher64', member='Game.z64', slot='0',
+                         format='gopher64-state', runtime_version='1.1.42')
+        _, content, _ = self.gopher_fixture(title=b'\0' * 20, game_id=b'\0\0\0')
+        self.assertTrue(R._gopher64_stem(content).startswith('UNK-'))
+
+    def test_gopher64_invalid_config_version_and_rom_changed_during_hash_refuse(self):
+        _, content, rom = self.gopher_fixture()
+        with self.assertRaisesRegex(NotImplementedError, '1.1.42'):
+            self.adapter('n64', 'gopher64', member='Game.z64', slot='0',
+                         format='gopher64-state', runtime_version='future')
+        self.config.write_text('[]')
+        with self.assertRaisesRegex(ValueError, 'JSON object'):
+            self.adapter('n64', 'gopher64', member='Game.z64', slot='0',
+                         format='gopher64-state', runtime_version='1.1.42')
+        self.config.write_text('{}')
+        original = R._gopher64_stem
+
+        def changed(path):
+            stem = original(path)
+            path.write_bytes(rom + b'changed')
+            return stem
+
+        with patch.object(R, '_gopher64_stem', side_effect=changed):
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                self.adapter('n64', 'gopher64', member='Game.z64', slot='0',
+                             format='gopher64-state', runtime_version='1.1.42')
 
     def test_missing_config_bad_versions_slots_formats_and_archives_refuse(self):
         self.config.write_text('[PathSettings]\nStateSlots=states\n')

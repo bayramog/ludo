@@ -6,7 +6,10 @@ the complete set of resolved launch members; templates are not defaults here.
 """
 
 import configparser
+import hashlib
+import json
 from pathlib import Path, PureWindowsPath
+import re
 import tomllib
 
 from .frontend_installations import checked_path, decode_text
@@ -79,6 +82,9 @@ def artifact_capability(system, emulator, core, kind):
     if emulator == 'hatari' and kind == 'state':
         return Capability('available', 'automated',
                           'Hatari 2.5.0 effective snapshot filenames and complete per-title path ownership required.')
+    if emulator == 'gopher64' and kind == 'state':
+        return Capability('available', 'automated',
+                          'Gopher64 1.1.42 portable native states for direct big-endian Z64 content only; no mirror sync.')
     if emulator in _UNRESOLVED:
         return Capability('unknown', 'automated', _UNRESOLVED[emulator])
     if emulator == 'jgenesis' and kind == 'save' and system not in _SINGLE_SAVE_SYSTEMS:
@@ -126,26 +132,51 @@ def _snapshot_path(value, working_dir):
     return path
 
 
-def _guarded_adapter(identity, target, writing, executable, config, content, config_bytes):
-    paths = (executable, config, content)
+def _revision(paths):
+    stats = (path.stat() for path in paths)
+    return tuple((s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_dev, s.st_ino) for s in stats)
+
+
+def _guarded_adapter(identity, target, writing, executable, config, content, config_bytes,
+                     extra_inputs=(), expected_revision=None):
+    paths = (executable, config, content, *extra_inputs)
     if target in paths:
         raise ValueError('Artifact destination overlaps runtime inputs')
 
-    def revision():
-        stats = (path.stat() for path in paths)
-        return tuple((s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_dev, s.st_ino) for s in stats)
-
-    initial_revision = revision()
+    initial_revision = _revision(paths) if expected_revision is None else expected_revision
 
     def guarded_writing():
         for path in (target, *paths):
             _unlinked(path)
-        if revision() != initial_revision or config.read_bytes() != config_bytes:
+        if _revision(paths) != initial_revision or config.read_bytes() != config_bytes:
             raise ValueError('Runtime configuration/content changed; resolve the launch again')
         return writing()
 
     guarded_writing()
     return FileSaveAdapter(identity, target, guarded_writing, exclusive=True)
+
+
+def _gopher64_stem(content):
+    _unlinked(content)
+    if content.suffix.lower() != '.z64' or content.stat().st_size < 0x1000:
+        raise NotImplementedError('Only direct big-endian Gopher64 Z64 members are evidenced')
+    with content.open('rb') as file:
+        header = file.read(64)
+        if header[:4] != b'\x80\x37\x12\x40':
+            raise NotImplementedError('Gopher64 alternate ROM byte order is unresolved')
+        file.seek(0)
+        digest = hashlib.file_digest(file, 'sha256').hexdigest().upper()
+    game_id = header[0x3B:0x3E].decode('utf-8')
+    if '\0' in game_id:
+        game_id = 'UNK'
+    try:
+        name = header[0x20:0x34].decode('utf-8')
+    except UnicodeDecodeError:
+        name = ''
+    name = re.sub(r'[^a-zA-Z0-9_ -]', '', name).strip().replace('\0', '')
+    stem = f'{name or game_id}-{digest}'
+    portable_member(stem)
+    return stem
 
 
 def artifact_adapter(profile, system, emulator, core, identity, *,
@@ -187,6 +218,31 @@ def artifact_adapter(profile, system, emulator, core, identity, *,
     _unlinked(content)
     if not content.is_file() or not content.resolve().is_relative_to(roms):
         raise ValueError('Resolved launch member is missing or outside the installation ROM root')
+
+    if emulator == 'gopher64':
+        if identity.runtime_version != '1.1.42':
+            raise NotImplementedError('Only Gopher64 1.1.42 native portable state layout has been reviewed')
+        if identity.format != 'gopher64-state':
+            raise ValueError('Expected Gopher64 native state identity')
+        slot = _slot(identity.slot)
+        marker = application / 'portable.txt'
+        _unlinked(marker)
+        if not marker.is_file():
+            raise NotImplementedError('Gopher64 nonportable data roots are unresolved')
+        if effective_config != application / 'portable_data' / 'config' / 'config.json':
+            raise ValueError('Expected the selected portable Gopher64 configuration')
+        if not isinstance(json.loads(config_bytes), dict):
+            raise ValueError('Gopher64 effective configuration must be a JSON object')
+        launch_paths = tuple(roms.joinpath(*portable_member(member).parts) for member in members)
+        revision = _revision((executable, effective_config, content, marker, *launch_paths))
+        stems = tuple(_gopher64_stem(path) for path in launch_paths)
+        stem = stems[members.index(identity.member)]
+        if stems.count(stem) != 1:
+            raise ValueError('Gopher64 native state identity collides with another launch member')
+        directory = _directory(str(application / 'portable_data' / 'data' / 'states'), working_dir)
+        return _guarded_adapter(identity, directory / f'{stem}.state{slot}', writing,
+                                executable, effective_config, content, config_bytes,
+                                extra_inputs=(marker, *launch_paths), expected_revision=revision)
 
     if emulator == 'hatari':
         if identity.runtime_version != '2.5.0':

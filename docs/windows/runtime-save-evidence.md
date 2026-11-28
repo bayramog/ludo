@@ -77,6 +77,10 @@ active-writer refusal and incompatible envelope-version refusal.
 Second-pass fixtures also cover Hatari's configured manual/auto snapshots,
 opaque raw/gzip round trips, disabled/global/shared/empty-path refusal and
 retargeted-parent/config-change protection.
+Gopher64 fixtures cover native portable header/hash naming, resolver slots
+0-9, opaque state round trips, duplicate ROM identity, title/ID fallbacks,
+alternate-byte-order and removed-marker refusal. Its multi-component saves
+and frontend mirrors remain refused/open, respectively.
 The fixture executable/content are synthetic, not real emulators or ROMs.
 The manifest test verifies selection and refusals, not native save layouts.
 
