@@ -161,22 +161,25 @@ jobs:
           import os, logging
           logging.basicConfig(level=logging.INFO)
           from ludo_app import backend
+          from ludo_app.updates import validate_asset
 
           # A prerelease is only visible on the beta channel — the stable
           # channel filters prereleases out, which is correct behaviour and
           # not something to assert against.
           version = os.environ['VERSION']
+          repository = '${{ github.repository }}'
           channel = 'beta' if '-' in version else 'stable'
           print(f'verifying {version} on the {channel} channel')
 
           failures = []
           for suffix in ('-decky.zip', '-x86_64.AppImage', '-aarch64.AppImage'):
-              rel = backend.select_release(channel, suffix)
+              rel = backend.select_release(channel, suffix, repository)
               if not rel:
                   failures.append(suffix)
                   print(f'FAIL {suffix}: updater cannot resolve a release')
                   continue
               asset = backend._release_asset(rel, suffix)
+              validate_asset(rel, asset, repository, backend._release_api(repository))
               print(f'OK   {suffix} -> {rel["tag_name"]} / {asset["name"]}')
               if rel['tag_name'].lstrip('v') != version:
                   failures.append(f'{suffix} (resolved {rel["tag_name"]}, expected v{version})')
@@ -197,9 +200,10 @@ jobs:
           from ludo_app import backend
 
           version = os.environ['VERSION']
+          repository = '${{ github.repository }}'
           channel = 'beta' if '-' in version else 'stable'
           missing = [s for s in ('-decky.zip', '-x86_64.AppImage', '-aarch64.AppImage')
-                     if not backend.select_release(channel, s)]
+                     if not backend.select_release(channel, s, repository)]
           if missing:
               print(f"::warning::anonymous readers (every shipped install) "
                     f"cannot resolve {', '.join(missing)} for v{version} — "
