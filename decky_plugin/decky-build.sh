@@ -32,7 +32,7 @@ OUT_ZIP="${SCRIPT_DIR}/../${PLUGIN_NAME}.zip"
 # typing_extensions is named because pip judges a dependency's Python-version
 # marker by the Python running pip, not by --python-version: qrcode needs it on
 # 3.11 and a newer build machine would leave it out.
-DEPS=(requests watchdog psutil qrcode Pillow cryptography typing_extensions "python-socketio[client]")
+DEPS=(requests watchdog psutil qrcode Pillow cryptography py7zr typing_extensions "python-socketio[client]")
 
 PY_VERSIONS=(3.14 3.11)
 # Decky Loader ships for x86_64 (Steam Deck) and aarch64 (ARM handhelds running
@@ -139,7 +139,7 @@ native_here = os.path.isdir(os.environ["NATIVE_HOST"])
 if native_here:
     mods.append("watchdog.observers")
 if native_here and sys.version_info[:2] in ((3, 11), (3, 14)):
-    mods += ["PIL.Image", "psutil", "cryptography.fernet"]
+    mods += ["PIL.Image", "psutil", "cryptography.fernet", "py7zr"]
 for mod in mods:
     try:
         __import__(mod)
@@ -163,6 +163,22 @@ if missing:
     sys.exit(1)
 print("    vendored deps import OK")
 PYCHECK
+
+# Preserve redistribution notices before packaging strips dist-info.
+LICENSE_DIR="${SCRIPT_DIR}/py_modules/_dependency_licenses"
+mkdir -p "$LICENSE_DIR"
+shopt -s nullglob
+for info in "${SCRIPT_DIR}/py_modules/"*.dist-info "$NATIVE_DIR/"*/*.dist-info; do
+    for notice in "$info/"*; do
+        case "$(basename "$notice")" in
+            [Ll][Ii][Cc][Ee][Nn][Ss][Ee]*|[Cc][Oo][Pp][Yy][Ii][Nn][Gg]*|[Nn][Oo][Tt][Ii][Cc][Ee]*)
+                mkdir -p "$LICENSE_DIR/$(basename "$info")"
+                cp -r "$notice" "$LICENSE_DIR/$(basename "$info")/"
+                ;;
+        esac
+    done
+done
+shopt -u nullglob
 
 echo "==> Building frontend..."
 cd "$SCRIPT_DIR"

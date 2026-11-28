@@ -80,6 +80,7 @@ except ImportError as e:
 try:
     from romm_sync_engine.sync_core import (
         SettingsManager, RomMClient, RetroArchInterface, DEVICE_CAPABILITIES,
+        DownloadCancelledException,
         AutoSyncManager, CollectionSyncManager, filename_region_rank, ALL_REGION_NAMES,
         BiosTrackingManager, ROM_TRIM_FIELDS, LIBRARY_PAGE_SIZE,
         SteamShortcutManager, CoverArtManager,
@@ -5413,6 +5414,8 @@ class LudoBackend:
             # 100% while a large disc archive unpacks (can take many seconds). The
             # extractor streams a real percentage via this callback.
             def _on_extract(pct):
+                if rom_id in self._download_cancels:
+                    raise DownloadCancelledException('Archive extraction cancelled')
                 if rom_id is not None:
                     self._download_progress[rom_id] = {
                         'percent': pct, 'downloaded': 0, 'total': 0, 'speed': 0,
@@ -5438,6 +5441,8 @@ class LudoBackend:
             # or multi-file content — see _archive_needs_extract — so the folder
             # always resolves to something launchable.)
             return folder
+        except DownloadCancelledException:
+            raise
         except Exception as e:
             logging.warning(f"_maybe_unzip_download error (keeping archive): {e}")
             return dest
@@ -5471,6 +5476,8 @@ class LudoBackend:
                 return path
 
             def _on_pct(pct):
+                if pct < 100 and rom_id in self._download_cancels:
+                    raise DownloadCancelledException('NSZ decompression cancelled')
                 if rom_id is not None:
                     self._download_progress[rom_id] = {
                         'percent': pct, 'downloaded': 0, 'total': 0, 'speed': 0,
@@ -5482,6 +5489,8 @@ class LudoBackend:
                 _on_pct(0)
                 try:
                     converted = switch_nsz.decompress(target, _on_pct)
+                except DownloadCancelledException:
+                    raise
                 except Exception as e:
                     logging.warning(f"could not decompress {target.name}: {e}")
                     if rom_id is not None:
@@ -5490,6 +5499,8 @@ class LudoBackend:
                 if target == path:
                     result = converted
             return result
+        except DownloadCancelledException:
+            raise
         except Exception as e:
             logging.warning(f"_maybe_decompress_switch error: {e}")
             return path
@@ -6472,15 +6483,14 @@ class LudoBackend:
                 state = (self._download_progress.get(rom_id) or {}).get('state')
                 if state in ('done', 'error', 'cancelled'):
                     break
-                # A cancel that landed before the transfer began.
-                if rid in self._install_cancelled and state == 'downloading':
+                if rid in self._install_cancelled and state in ('downloading', 'extracting'):
                     self._download_cancels.add(rom_id)
             else:
                 return  # shutting down: the request goes back on the next claim
             prog = self._download_progress.get(rom_id) or {}
             if rid in self._install_cancelled:
                 # RomM ended the request when it was cancelled; there is
-                # nothing to report. Past the transfer the game is kept.
+                # nothing to report. A completed extraction keeps the game.
                 if prog.get('state') == 'cancelled':
                     _record_activity('delete', 'Install cancelled from RomM', name,
                                      rom_id=rom_id)
@@ -6540,7 +6550,7 @@ class LudoBackend:
         if rom_id is None:
             return  # not ours, or already finished
         self._install_cancelled.add(rid)
-        if (self._download_progress.get(rom_id) or {}).get('state') == 'downloading':
+        if (self._download_progress.get(rom_id) or {}).get('state') in ('downloading', 'extracting'):
             self._download_cancels.add(rom_id)
 
     def _install_platform_off(self, rom_id, g):
@@ -11375,14 +11385,12 @@ class LudoBackend:
                             'speed': 0, 'eta': 0, 'state': 'cancelled', 'message': '',
                         }
                         return
-                    # Past the transfer, a cancel is too late: unpacking runs to
-                    # the end and the game lands as downloaded.
-                    self._download_cancels.discard(rom_id)
                     # grout-style: unpack a single-file .zip/.7z on arrival so
                     # disc cores get a real .cue/.m3u (no-op if disabled/plain ROM).
                     final = self._maybe_unzip_download(dest, rom_id, platform_slug) if ok else dest
                     if ok:
                         final = self._maybe_decompress_switch(final, rom_id)
+                    self._download_cancels.discard(rom_id)
                     # Switch add-on content is the one thing here that is not
                     # finished on arrival: Eden applies an update or DLC only
                     # from its registered cache, so the file has to be installed
@@ -11541,6 +11549,13 @@ class LudoBackend:
                                      (base_note or display_name or name
                                       or file_name or f'ROM {rom_id}'),
                                      rom_id=rom_id)
+                except DownloadCancelledException:
+                    self._download_cancels.discard(rom_id)
+                    logging.info("Extraction cancelled; original archive retained: rom_id=%s", rom_id)
+                    self._download_progress[rom_id] = {
+                        'percent': 0, 'downloaded': 0, 'total': 0,
+                        'speed': 0, 'eta': 0, 'state': 'cancelled', 'message': '',
+                    }
                 except Exception as e:
                     logging.error(f"download_game worker error: {e}", exc_info=True)
                     self._download_progress[rom_id] = {
@@ -11564,15 +11579,13 @@ class LudoBackend:
             return {'success': False, 'message': str(e)}
 
     async def cancel_download(self, rom_id: int):
-        """Stop an in-flight download and delete what it wrote so far.
+        """Stop a transfer or staged extraction.
 
-        Only the transfer can be stopped. Once unpacking has begun the game is
-        all here, and stopping would only leave a half-extracted folder behind.
-        The outcome reaches the frontend through get_download_progress: state
-        'cancelled', or 'done' when the cancel arrived too late.
+        Extraction cancellation retains the complete source archive and rolls
+        back partial output. A completed commit wins a late cancellation.
         """
         cur = self._download_progress.get(rom_id) or {}
-        if cur.get('state') != 'downloading':
+        if cur.get('state') not in ('downloading', 'extracting'):
             return {'success': False, 'message': 'Not downloading'}
         self._download_cancels.add(rom_id)
         return {'success': True}

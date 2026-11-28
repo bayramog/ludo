@@ -2468,6 +2468,9 @@ def _find_7z():
     if env and os.path.isfile(env) and os.access(env, os.X_OK):
         return env
     here = Path(__file__).resolve().parent
+    if os.name == 'nt':
+        # Windows uses packaged py7zr; never pick up a global 7z executable.
+        return None
     for cand in (here / 'bin' / '7zz', here.parent / 'bin' / '7zz'):
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)
@@ -2511,63 +2514,24 @@ def _archive_member_names(archive_path):
     return []
 
 
-def _extract_archive(archive_path, dest_dir, on_progress=None):
-    """Extract a .zip or .7z archive to dest_dir. Returns True on success.
+def _extract_archive(archive_path, dest_dir, on_progress=None, cancellation_checker=None):
+    """Validate and transactionally extract zip/7z; retain originals on failure.
 
-    .7z uses the system 7z/7za/7zr CLI (streaming its own percentage) when
-    available, else py7zr if installed. Returns False (without raising) when .7z
-    support is unavailable, so the caller can leave the archive in place
-    (RetroArch reads .zip/.7z natively for most cores anyway).
-
-    on_progress(percent) — when given, called with an integer 0..100 as the
-    extraction advances (best-effort: 7z reports real percent via -bsp1; the zip
-    path reports per-file progress). Lets the UI show a live "Extracting… N%"
-    instead of a silent pause after the download hits 100%.
+    Linux prefers its CLI after py7zr metadata validation; Windows uses packaged
+    py7zr in a cancellable child. Progress reports staged bytes, then commit.
+    Cancellation raises DownloadCancelledException after cleanup.
     """
-    archive_path = Path(archive_path)
-    dest_dir = Path(dest_dir)
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    ext = archive_path.suffix.lower()
-
-    def _emit(pct):
-        if on_progress:
-            try:
-                on_progress(max(0, min(100, int(pct))))
-            except Exception:
-                pass
-
+    from .archives import ArchiveCancelled, extract
     try:
-        if ext == '.zip':
-            import zipfile
-            with zipfile.ZipFile(archive_path, 'r') as zf:
-                members = zf.infolist()
-                total = sum(m.file_size for m in members) or 1
-                done = 0
-                _emit(0)
-                for m in members:
-                    zf.extract(m, dest_dir)
-                    done += m.file_size
-                    _emit(done * 100 / total)
-            _emit(100)
-            return True
-        if ext == '.7z':
-            # Prefer the CLI: it runs in a child process (releasing the GIL, so
-            # the async engine keeps serving progress polls) and streams a real
-            # percentage via -bsp1. py7zr is the in-process fallback.
-            exe = _find_7z()
-            if exe:
-                return _extract_7z_cli(exe, archive_path, dest_dir, _emit)
-            try:
-                import py7zr
-                _emit(0)
-                with py7zr.SevenZipFile(archive_path, 'r') as z:
-                    z.extractall(path=dest_dir)
-                _emit(100)
-                return True
-            except ImportError:
-                logging.warning("No .7z extractor available (install p7zip or py7zr); "
-                                "leaving archive as-is for RetroArch to load")
-                return False
+        return extract(archive_path, dest_dir, on_progress, cancellation_checker,
+                       _find_7z() if Path(archive_path).suffix.lower() == '.7z' else None)
+    except DownloadCancelledException:
+        raise
+    except ArchiveCancelled as e:
+        raise DownloadCancelledException(str(e)) from e
+    except ImportError as e:
+        logging.warning("Archive support is missing: reinstall Ludo with bundled "
+                        "py7zr dependencies (%s)", e)
     except Exception as e:
         logging.warning(f"Failed to extract {archive_path}: {e}")
     return False
@@ -2604,7 +2568,7 @@ _ARCHIVE_COMPANION_SUFFIXES = ('.m3u', '.nfo', '.sfv', '.md5', '.sha1',
                                '.diz', '.url', '.jpg', '.jpeg')
 
 
-def _extract_wiiu_archive(archive_path, on_progress=None):
+def _extract_wiiu_archive(archive_path, on_progress=None, cancellation_checker=None):
     """Unpack a Wii U .zip/.7z into a folder named after it. (ok, message).
 
     The folder is <archive stem> next to the archive; the archive is removed
@@ -2613,7 +2577,7 @@ def _extract_wiiu_archive(archive_path, on_progress=None):
     """
     archive_path = Path(archive_path)
     dest = archive_path.parent / archive_path.stem
-    if not _extract_archive(archive_path, dest, on_progress):
+    if not _extract_archive(archive_path, dest, on_progress, cancellation_checker):
         return False, (f"Downloaded {archive_path.name} but could not unpack it "
                        "(a .7z needs 7z or py7zr); Cemu cannot open an archive")
     for f in dest.rglob('*'):
@@ -5905,7 +5869,8 @@ class RomMClient:
                     def _unpack_pct(pct):
                         if progress_callback:
                             progress_callback({'extracting': pct})
-                    unpacked, why = _extract_wiiu_archive(download_path, _unpack_pct)
+                    unpacked, why = _extract_wiiu_archive(
+                        download_path, _unpack_pct, cancellation_checker)
                     if not unpacked:
                         return False, why
                 elif download_path.suffix.lower() in ('.zip', '.7z') and actual_downloaded > 0:
@@ -5920,7 +5885,8 @@ class RomMClient:
 
                     if should_extract:
                         extract_dir = download_path.parent / download_path.stem
-                        if _extract_archive(download_path, extract_dir):
+                        if _extract_archive(download_path, extract_dir,
+                                            cancellation_checker=cancellation_checker):
                             download_path.unlink()
 
             # Verify the download

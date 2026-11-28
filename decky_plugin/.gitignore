@@ -94,3 +94,7 @@ py_modules/simple_websocket/
 py_modules/wsproto/
 py_modules/h11/
 py_modules/bidict/
+py_modules/py7zr/
+py_modules/multivolumefile/
+py_modules/texttable.py
+py_modules/_dependency_licenses/

@@ -10,6 +10,7 @@ Run with:  pytest app/tests
 """
 import asyncio
 import threading
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -96,3 +97,38 @@ async def test_a_new_download_is_not_born_cancelled(backend):
 async def test_cancel_when_nothing_is_downloading(backend):
     assert (await backend.cancel_download(ROM))['success'] is False
     assert ROM not in backend._download_cancels
+
+
+async def test_cancel_during_archive_extraction_preserves_original(backend, monkeypatch):
+    monkeypatch.setattr(backend, '_games_index', lambda: {ROM: {
+        'name': 'Fixture', 'platform_slug': 'gc', 'file_name': 'fixture.zip'}})
+    monkeypatch.setattr(backend, '_archive_stays_zipped', lambda *args: False)
+    started = threading.Event()
+    release = threading.Event()
+    original = backend_mod._extract_archive
+    destinations = []
+
+    def download(rom_id, name, dest, *args, **kwargs):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(dest, 'w') as z:
+            z.writestr('disc.iso', b'synthetic disc')
+        destinations.append(dest)
+        return True, 'ok'
+
+    def extract(*args, **kwargs):
+        started.set()
+        assert release.wait(5)
+        return original(*args, **kwargs)
+
+    backend._romm_client.download_rom = download
+    monkeypatch.setattr(backend_mod, '_extract_archive', extract)
+    assert (await backend.download_game(ROM))['success']
+    assert started.wait(5)
+    assert (await backend.cancel_download(ROM))['success']
+    release.set()
+    assert await _settle(backend) == 'cancelled'
+    assert destinations[0].is_file()
+    assert not destinations[0].with_suffix('').exists()
+    assert not list(destinations[0].parent.glob('.ludo-extract-*'))
+    assert backend._activity == []
+    assert backend._asked_server == []
