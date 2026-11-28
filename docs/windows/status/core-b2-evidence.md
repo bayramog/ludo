@@ -190,3 +190,41 @@ verification blockers and all outstanding Windows/core/version evidence.
 [fbneo]: https://github.com/libretro/FBNeo/blob/85c89235d5358aa3282d78d837e7682f77dee82f/src/burner/libretro/libretro.cpp
 [genesis]: https://github.com/libretro/Genesis-Plus-GX/blob/51348f65738b0c75f4b8b4488fbc67645e3769af/libretro/libretro.c
 [wide]: https://github.com/libretro/Genesis-Plus-GX-Wide/blob/b7ad005431f5f0b55e559f6d598d1ed2479bf13b/libretro/libretro.c
+
+## Second-pass verification
+
+The integration snapshot actually merged was `1dddcd499ccdaca13fd20c63c0a273b09cdebaff`
+in merge `250c24a`. Its one conflict retained both the batch factory/policies and
+the integration's shared `save_adapters.replace_artifacts` transaction owner;
+the superseded local writer and unused imports were not restored.
+The integration branch subsequently advanced externally. Baseline comparisons
+are pinned to the merged parent, not attributed to this batch from a diff
+against that moving branch.
+
+Fresh final verification at code commit `6bb7c1d`, CPython 3.13.16/macOS arm64:
+
+| Command/check | Result |
+| --- | --- |
+| `cd app && ../.venv/bin/pytest -q` | Passed: 717 tests, zero failures/skips, 135.03 seconds |
+| `cd engine && PATH=$PWD/../.venv/bin:$PATH tests/run.sh` | Exit 1: 99 selected files, 93 passed, six inherited macOS failure groups, two documented native-library exclusions |
+| `.venv/bin/python engine/tests/test_retroarch_roundtrips.py CoreFileTests` | Passed: ten methods, all 25 issues / 72 variants, including reserved BRAM, native filename bounds, linked-session and container refusal cases |
+| Full RetroArch script through the canonical engine runner | Passed: 38 methods, zero failures/errors/skips |
+| Ordered brief/fixture/status audit | Passed: every exact manifest list matches; 25 receipts with five acceptance rows each |
+| `git diff --check` | Passed |
+
+The six failed files are `test_bios_readiness_sigil.py`,
+`test_dreamcast_sync.py`, `test_emulator_saves_process.py`,
+`test_play_sessions_linux_boot.py`, `test_switch_content_sigil.py`, and
+`test_title_ids_sigil.py`. They are unchanged from the merged integration parent
+and match its documented final six groups. Neither the failed scripts nor
+their native/process boundaries belong to this batch. **Own failures: zero.**
+No inherited failure remains in a batch-owned file. The two exclusions are
+`test_save_convert.py` and `test_sigil_saves.py`, not executed passes.
+
+Compared with the first-pass historical results, integration resolved the
+application failures, runner inventory blockage, original RetroArch failures
+and other non-baseline engine failures. They were not bypassed or counted as
+passing without execution. Final logs are ignored local artifacts in
+`.venv/verification-second/app-final.log` and `engine-final.log`.
+No desktop/UI code was changed by this second pass, and no desktop validation
+or native Windows/live emulator execution is claimed.
