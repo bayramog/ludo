@@ -1,4 +1,25 @@
 import { resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+
+const lostOwner = () => {
+  if (process.platform === "win32") {
+    const killed = spawnSync("taskkill", ["/PID", String(process.pid), "/T", "/F"],
+      { timeout: 10_000, stdio: "ignore", windowsHide: true });
+    if (killed.error || killed.status !== 0) {
+      console.error("[test-ci] owned tree cleanup failed after owner exit");
+    }
+    process.kill(process.pid, "SIGKILL");
+  } else {
+    process.kill(-process.pid, "SIGKILL");
+  }
+};
+if (process.send && process.env.LUDO_TEST_OWNER_PID && !process.env.NODE_TEST_CONTEXT) {
+  // Nested fixture runners have their own groups. EOF from their owner must
+  // tear those groups down even if the owner was killed without running hooks.
+  if (!process.connected || process.env.LUDO_TEST_OWNER_PID !== String(process.ppid)) lostOwner();
+  process.once("disconnect", lostOwner);
+  process.channel?.unref();
+}
 
 export default async function* fileEvidence(events) {
   const files = {};
@@ -13,5 +34,6 @@ export default async function* fileEvidence(events) {
     else if (data.todo) counts.todo++;
     else counts[type === "test:pass" ? "pass" : "fail"]++;
   }
+  process.off("disconnect", lostOwner);
   yield JSON.stringify(files);
 }

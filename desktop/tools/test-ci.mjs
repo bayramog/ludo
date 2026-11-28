@@ -33,11 +33,12 @@ export async function runTests(files, { cwd = resolve(HERE, ".."), timeout = 15 
   try {
     const env = { ...process.env };
     delete env.NODE_TEST_CONTEXT;
+    env.LUDO_TEST_OWNER_PID = String(process.pid);
     const child = spawn(process.execPath, [
       "--test", "--test-reporter=tap", "--test-reporter-destination=stdout",
       `--test-reporter=${pathToFileURL(join(HERE, "test-file-evidence.mjs"))}`,
       `--test-reporter-destination=${evidence}`, ...files,
-    ], { cwd, env, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] });
+    ], { cwd, env, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe", "ipc"] });
     let stopping = false;
     const stop = () => {
       if (stopping || !child.pid) return;
