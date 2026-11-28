@@ -67,6 +67,7 @@
       "test_save_convert_contracts.py",
       "test_settings_key.py",
       "test_standalone_download_guard.py",
+      "test_standalone_saves.py",
       "test_snapshot_states.py",
       "test_state_folder_names.py",
       "test_switch_content.py",
