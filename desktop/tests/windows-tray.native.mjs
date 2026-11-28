@@ -18,7 +18,18 @@ const executablePath = require("electron");
 const repo = fileURLToPath(new URL("../../", import.meta.url));
 const python = process.env.ROMM_PYTHON || "python";
 const probe = path.join(repo, "desktop/tests/windows_tray_probe.py");
-const py = (...args) => JSON.parse(execFileSync(python, [probe, ...args], { encoding: "utf8" }));
+const py = (...args) => JSON.parse(execFileSync(python, [probe, ...args], { encoding: "utf8", timeout: 5000 }));
+const mergeTrees = (tree, latest) => [
+  ...tree, ...latest.filter(p => !tree.some(old => old.pid === p.pid && old.created === p.created)),
+];
+function hardKill(identity) {
+  if (!py("gone", JSON.stringify([identity])).length) return;
+  try {
+    execFileSync("taskkill.exe", ["/F", "/PID", String(identity.pid)], { stdio: "pipe", timeout: 5000 });
+  } catch (error) {
+    if (py("gone", JSON.stringify([identity])).length) throw error;
+  }
+}
 async function until(check, bound = 15000) {
   const end = Date.now() + bound;
   while (!(await check())) {
@@ -30,7 +41,7 @@ async function until(check, bound = 15000) {
 for (const mode of ["ON Quit", "ON kill Electron", "OFF close"]) {
   test(mode + ": live close policy and bounded owned-tree cleanup", { timeout: 120000 }, async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "Ludo tray İzmir "));
-    let application, owner, second, tree = [];
+    let application, owner, second, mainProcess, bodyError, tree = [];
     const desktop = path.join(root, "desktop");
     try {
       for (const directory of ["electron", "backend", "dist"]) {
@@ -66,6 +77,10 @@ for (const mode of ["ON Quit", "ON kill Electron", "OFF close"]) {
       const args = [desktop, `--user-data-dir=${path.join(root, "user-data")}`];
       application = await electron.launch({ executablePath, args, env, timeout: 75000 });
       owner = application.process();
+      const mainPid = await application.evaluate(() => process.pid);
+      tree = py("tree", String(mainPid));
+      mainProcess = tree.find(p => p.pid === mainPid);
+      assert.ok(mainProcess, "real Electron main must be alive");
       await until(() => application.windows().some(p => p.url().startsWith("ludo:")), 75000);
       const page = application.windows().find(p => p.url().startsWith("ludo:"));
       await page.waitForURL("ludo://app/**", { timeout: 75000 });
@@ -78,8 +93,8 @@ for (const mode of ["ON Quit", "ON kill Electron", "OFF close"]) {
       };
       await rpc();
       await until(() => fs.existsSync(path.join(root, "middle-ready")));
-      tree = py("tree", String(owner.pid));
-      assert.equal(tree.filter(p => p.backend).length, 1);
+      tree = mergeTrees(tree, py("tree", String(mainProcess.pid)));
+      assert.equal(tree.filter(p => p.backendRoot).length, 1);
       assert.deepEqual(py("locks", root), [false, false]);
       assert.equal(await page.evaluate(() => window.__rommDesktop.getKeepRunningInTray()), true);
       if (mode === "OFF close") {
@@ -94,20 +109,19 @@ for (const mode of ["ON Quit", "ON kill Electron", "OFF close"]) {
         await until(() => application.evaluate(({ BrowserWindow }) =>
           BrowserWindow.getAllWindows().every(w => !w.webContents.getURL().startsWith("ludo:"))));
         await rpc();
-        assert.equal(owner.exitCode, null, "ON: close must not exit Electron");
+        assert.deepEqual(py("gone", JSON.stringify([mainProcess])), [mainProcess.pid],
+          "ON: close must not exit Electron");
         second = spawn(executablePath, args, { env, stdio: "ignore" });
         await once(second, "exit", { signal: AbortSignal.timeout(15000) });
         assert.equal(second.exitCode, 0);
         await until(() => application.evaluate(({ BrowserWindow }) =>
           BrowserWindow.getAllWindows().some(w => w.isVisible() && w.webContents.getURL().startsWith("ludo:"))));
-        assert.deepEqual(py("tree", String(owner.pid)).filter(p => p.backend),
-          tree.filter(p => p.backend), "second launch must reuse the same backend");
+        assert.deepEqual(py("tree", String(mainProcess.pid)).filter(p => p.backendRoot),
+          tree.filter(p => p.backendRoot), "second launch must reuse the same backend");
         await rpc();
       }
-      const latest = py("tree", String(owner.pid));
-      tree = [...tree, ...latest.filter(p => !tree.some(old => old.pid === p.pid && old.created === p.created))];
+      tree = mergeTrees(tree, py("tree", String(mainProcess.pid)));
       const start = Date.now();
-      const exited = once(owner, "exit", { signal: AbortSignal.timeout(15000) });
       if (mode === "OFF close") {
         await application.evaluate(({ BrowserWindow }) => {
           BrowserWindow.getAllWindows().find(w => w.webContents.getURL().startsWith("ludo:")).close();
@@ -115,26 +129,61 @@ for (const mode of ["ON Quit", "ON kill Electron", "OFF close"]) {
       } else if (mode === "ON Quit") {
         await application.evaluate(() => global.__ludoTestTrayMenu.items.find(item => item.label === "Quit").click());
       } else {
-        owner.kill("SIGKILL");
+        // No /T: production ownership, not taskkill, must reap the backend tree.
+        hardKill(mainProcess);
       }
-      await exited;
+      await until(() => py("gone", JSON.stringify([mainProcess])).length === 0,
+        15000 - (Date.now() - start));
       await until(() => py("gone", JSON.stringify(tree)).length === 0, 15000 - (Date.now() - start));
       assert.ok(Date.now() - start < 15000);
       assert.deepEqual(py("locks", root), [true, true], "kernel releases contained worker locks");
       await assert.rejects(rpc(), /fetch failed|ECONNREFUSED/);
       console.log(`${mode}: real owned tree and locks released in ${Date.now() - start}ms`);
+    } catch (error) {
+      bodyError = error;
+      throw error;
     } finally {
-      if (second?.exitCode === null && second.signalCode === null) {
-        const exited = once(second, "exit"); second.kill("SIGKILL"); await exited;
+      const errors = [];
+      const attempt = async action => {
+        try { await action(); } catch (error) { errors.push(error); }
+      };
+      // Include cmd wrappers and all launcher chains, even after a body failure.
+      for (const child of [owner, second]) {
+        if (child?.pid && child.exitCode === null && child.signalCode === null) {
+          await attempt(() => { tree = mergeTrees(tree, py("tree", String(child.pid))); });
+        }
       }
-      if (owner?.exitCode === null && owner.signalCode === null) {
-        const latest = py("tree", String(owner.pid));
-        tree = [...tree, ...latest.filter(p => !tree.some(old => old.pid === p.pid && old.created === p.created))];
-        const exited = once(owner, "exit"); owner.kill("SIGKILL"); await exited;
+      if (mainProcess) {
+        await attempt(() => {
+          if (py("gone", JSON.stringify([mainProcess])).length) {
+            tree = mergeTrees(tree, py("tree", String(mainProcess.pid)));
+          }
+        });
+        await attempt(() => hardKill(mainProcess));
       }
-      // Do not remove fixture files until the Job Object has reaped its children.
-      if (tree.length) await until(() => py("gone", JSON.stringify(tree)).length === 0);
-      fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+      for (const child of [second, owner]) {
+        if (child?.exitCode === null && child.signalCode === null) {
+          await attempt(async () => {
+            const exited = once(child, "exit", { signal: AbortSignal.timeout(5000) });
+            child.kill("SIGKILL");
+            await exited;
+          });
+        }
+      }
+      await attempt(() => until(() => py("gone", JSON.stringify(tree)).length === 0));
+      // Emergency cleanup is outside acceptance and never hides its failure.
+      let remaining = tree;
+      await attempt(() => {
+        const pids = py("gone", JSON.stringify(tree));
+        remaining = tree.filter(identity => pids.includes(identity.pid));
+      });
+      for (const identity of remaining) await attempt(() => hardKill(identity));
+      await attempt(() => until(() => py("gone", JSON.stringify(tree)).length === 0, 5000));
+      await attempt(() => {
+        assert.deepEqual(py("gone", JSON.stringify(tree)), [], "cleanup must leave no captured processes");
+        fs.rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+      });
+      if (errors.length) throw new AggregateError(bodyError ? [bodyError, ...errors] : errors, "Native probe cleanup failed");
     }
   });
 }
