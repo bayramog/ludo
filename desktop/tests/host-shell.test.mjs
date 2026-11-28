@@ -83,6 +83,63 @@ async function loadShell(entry, { deckyUi } = {}) {
 const DESKTOP = "desktop/src/host/shell.ts";
 const DECKY = "decky_plugin/src/host/shell.ts";
 
+for (const failure of [false, true]) {
+  test(`decky: loader ${failure ? "rejection" : "completion"} releases listeners without duplicate installs`, async () => {
+    const events = new Map();
+    const calls = [], prompts = [], progress = [];
+    const original = (...args) => prompts.push(args);
+    const prompt = "loader/add_plugin_install_prompt";
+    events.set(prompt, new Set([original]));
+    const emit = (event, ...args) => {
+      for (const fn of Array.from(events.get(event) ?? [])) fn(...args);
+    };
+    globalThis.window = { DeckyBackend: {
+      eventListeners: events,
+      addEventListener: (event, fn) => {
+        if (!events.has(event)) events.set(event, new Set());
+        events.get(event).add(fn);
+      },
+      removeEventListener: (event, fn) => events.get(event)?.delete(fn),
+      call: async (route, ...args) => {
+        calls.push([route, ...args]);
+        if (failure) throw new Error("loader rejected");
+        if (route === "utilities/install_plugin") {
+          emit(prompt, "Other", "1.0.0", "other-id");
+          emit(prompt, "Ludo", "1.1.0", "request-id");
+        } else {
+          emit("loader/plugin_download_info", 57);
+          emit("loader/plugin_download_finish", "Ludo");
+        }
+      },
+    } };
+    const { host } = await loadShell(DECKY, { deckyUi: true });
+    let beforeReload = 0;
+    const install = host.updates.installPlugin("https://fixture.invalid/plugin.zip", "1.1.0", {
+      beforeReload: () => beforeReload++,
+      progress: (percent) => progress.push(percent),
+    });
+    if (failure) await assert.rejects(install, /loader rejected/);
+    else {
+      assert.equal(await install, true);
+      assert.deepEqual(progress, [57]);
+      assert.deepEqual(prompts, [["Other", "1.0.0", "other-id"]]);
+    }
+    assert.equal(beforeReload, 1);
+    assert.equal(calls.filter(([route]) => route === "utilities/install_plugin").length, 1);
+    assert.deepEqual(Array.from(events.get(prompt)), [original]);
+    assert.equal(events.get("loader/plugin_download_info").size, 0);
+    assert.equal(events.get("loader/plugin_download_finish").size, 0);
+  });
+}
+
+test("decky: authenticated assets use the manual path without contacting the loader", async () => {
+  globalThis.window = {};
+  const { host } = await loadShell(DECKY, { deckyUi: true });
+  assert.equal(await host.updates.installPlugin(null, "1.1.0", {
+    beforeReload: () => assert.fail("no handoff"), progress: () => assert.fail("no download"),
+  }), false);
+});
+
 // ── The PC shell ────────────────────────────────────────────────────────────
 
 test("desktop: with no preload bridge, it claims nothing it cannot do", async () => {
