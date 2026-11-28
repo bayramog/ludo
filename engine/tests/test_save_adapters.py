@@ -12,7 +12,9 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from romm_sync_engine import emulator_saves, folder_saves, save_adapters as A
+from romm_sync_engine import emulator_saves, folder_saves, save_adapters as A, retrobat_saves
+from romm_sync_engine.retrobat import RetroBatInstallation
+from romm_sync_engine.retrobat_launcher import LaunchContext
 from romm_sync_engine.save_channels import rom_file_for_save
 from romm_sync_engine import sync_core
 from romm_sync_engine.sync_core import AutoSyncManager, RetroArchInterface, SaveFileHandler
@@ -32,6 +34,150 @@ def archive(files):
             z.writestr(name, data)
     stream.seek(0)
     return zipfile.ZipFile(stream)
+
+
+class RetroBatEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.emulators = self.root / 'emulators'
+        self.emulator = self.emulators / 'snes9x'
+        self.emulator.mkdir(parents=True)
+        self.installation = RetroBatInstallation(
+            'retrobat-a', str(self.root), '8.3.1', '', '',
+            {'emulators': str(self.emulators), 'saves': str(self.root / 'saves')})
+
+    def context(self, emulator='snes9x', system='snes', core=''):
+        return LaunchContext(system, emulator, core,
+                             str(self.root / 'Game (USA).sfc'), '', '', ())
+
+    def config(self, save='../../saves/snes', state='../../saves/snes/snes9x/sstates'):
+        (self.emulator / 'snes9x.conf').write_text(
+            '\ufeff[Settings\\Win\\Files]\r\n'
+            f'Dir:SRAM = "{save}"\r\nDir:Savestates = "{state}"\r\n',
+            encoding='utf-8')
+
+    def adapter(self, context=None, kind='state', slot='0', **kwargs):
+        context = context or self.context()
+        ident = identity(member='Game (USA).sfc', runtime='snes9x',
+                         runtime_version='1.63', core_version='1.63',
+                         kind=kind, slot=slot,
+                         format='snes9x-state' if kind == 'state' else 'snes9x-sram')
+        return retrobat_saves.file_adapter(
+            self.installation, context, ident, kwargs.pop('writing', lambda: False),
+            exclusive=kwargs.pop('exclusive', True), **kwargs)
+
+    def test_every_manifest_variant_has_an_explicit_gate_and_unknown_cannot_write(self):
+        import xml.etree.ElementTree as ET
+        manifest = Path(__file__).resolve().parents[2] / 'docs/windows/sources/es_systems-8.3.1.cfg'
+        systems = ET.parse(manifest).getroot()
+        sentinel = self.root / 'shared-card'
+        sentinel.write_bytes(b'unrelated game')
+        for emulator, variants in retrobat_saves.VARIANTS.items():
+            actual = set()
+            for system in systems.findall('system'):
+                for runtime in system.findall('emulators/emulator'):
+                    if runtime.get('name') == emulator:
+                        cores = runtime.findall('cores/core')
+                        actual.update((system.findtext('name'), core.text or '') for core in cores)
+                        if not cores:
+                            actual.add((system.findtext('name'), ''))
+            self.assertEqual(set(variants), actual, emulator)
+            for system, core in variants:
+                for kind in ('save', 'state'):
+                    with self.subTest(emulator=emulator, system=system, core=core, kind=kind):
+                        context = self.context(emulator, system, core)
+                        gate = retrobat_saves.capability(context, kind)
+                        if emulator == 'snes9x':
+                            self.assertEqual(gate.evidence, 'automated')
+                            continue
+                        self.assertEqual(gate.state, 'unknown')
+                        ident = identity(runtime=emulator, core=core or emulator, kind=kind)
+                        with self.assertRaisesRegex(NotImplementedError, gate.reason):
+                            retrobat_saves.file_adapter(
+                                self.installation, context, ident, lambda: False, exclusive=True)
+                        self.assertEqual(sentinel.read_bytes(), b'unrelated game')
+        with self.assertRaises(ValueError):
+            retrobat_saves.capability(self.context('ppsspp', 'snes'), 'save')
+
+    def test_both_snes_variants_preserve_all_slots_and_sram_and_other_game(self):
+        for system in ('snes', 'snes-msu1'):
+            self.config(f'../../saves/{system}', f'../../saves/{system}/snes9x/sstates')
+            for kind, slots in (('save', ('battery',)), ('state', ('0', '9', '10', '99'))):
+                for slot in slots:
+                    with self.subTest(system=system, kind=kind, slot=slot):
+                        adapter = self.adapter(self.context(system=system), kind, slot)
+                        expected = '.srm' if kind == 'save' else f'.{int(slot):03d}'
+                        self.assertEqual(adapter.path.name, 'Game (USA)' + expected)
+                        adapter.path.parent.mkdir(parents=True, exist_ok=True)
+                        adapter.path.write_bytes(b'\x1f\x8bopaque compressed or raw payload')
+                        other = adapter.path.parent / ('Other' + expected)
+                        other.write_bytes(b'unrelated')
+                        pack = self.root / 'artifact.zip'
+                        adapter.pack(pack)
+                        adapter.path.write_bytes(b'local progress')
+                        adapter.restore(pack)
+                        self.assertEqual(adapter.path.read_bytes(), b'\x1f\x8bopaque compressed or raw payload')
+                        self.assertEqual(other.read_bytes(), b'unrelated')
+                        self.assertTrue(any(p.read_bytes() == b'local progress'
+                                            for p in adapter.path.parent.glob('*.backup-*')))
+
+    def test_effective_overrides_win_and_missing_or_empty_config_has_no_fallback(self):
+        override = self.root / 'override'
+        self.config(str(override), str(override / 'states'))
+        self.assertEqual(self.adapter(kind='save', slot='battery').path.parent, override)
+        self.assertEqual(self.adapter().path.parent, override / 'states')
+        self.config(state='')
+        with self.assertRaisesRegex(NotImplementedError, 'Empty'):
+            self.adapter()
+        (self.emulator / 'snes9x.conf').write_text('[Settings]\nUnrelated=1\n')
+        with self.assertRaisesRegex(NotImplementedError, 'unknown'):
+            self.adapter()
+        (self.emulator / 'snes9x.conf').unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.adapter()
+
+    def test_invalid_identity_slots_and_shared_ownership_are_refused(self):
+        self.config()
+        for slot in ('100', '-1', 'auto', '00', '../escape'):
+            with self.subTest(slot=slot), self.assertRaises(ValueError):
+                self.adapter(slot=slot)
+        with self.assertRaisesRegex(ValueError, 'ownership'):
+            self.adapter(exclusive=False)
+        for field, value in (('installation_id', 'other'), ('runtime', 'retroarch'),
+                             ('core', 'other'), ('os', 'linux'),
+                             ('runtime_version', 'unknown'), ('member', 'Other.sfc')):
+            ident = identity(member='Game (USA).sfc', runtime='snes9x',
+                             runtime_version='1.63', core_version='1.63',
+                             format='snes9x-state', slot='0')
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                retrobat_saves.file_adapter(self.installation, self.context(),
+                                            replace(ident, **{field: value}), lambda: False,
+                                            exclusive=True)
+        self.installation = replace(self.installation, version='8.4')
+        with self.assertRaisesRegex(NotImplementedError, '8.3.1'):
+            self.adapter()
+
+    def test_writer_and_failed_restore_preserve_snes_payload_and_versions(self):
+        self.config()
+        adapter = self.adapter()
+        adapter.path.parent.mkdir(parents=True)
+        adapter.path.write_bytes(b'old')
+        pack = self.root / 'artifact.zip'
+        adapter.pack(pack)
+        adapter.path.write_bytes(b'local')
+        with self.assertRaises(RuntimeError):
+            self.adapter(writing=lambda: True).restore(pack)
+        with patch.object(A.os, 'replace', side_effect=OSError('failed write')):
+            with self.assertRaisesRegex(OSError, 'failed write'):
+                adapter.restore(pack)
+        self.assertEqual(adapter.path.read_bytes(), b'local')
+        for field, value in (('runtime_version', '1.64'), ('core_version', '1.64'), ('os', 'linux')):
+            target = A.FileSaveAdapter(replace(adapter.identity, **{field: value}),
+                                       adapter.path, lambda: False, exclusive=True)
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                target.restore(pack)
 
 
 class AdapterTests(unittest.TestCase):
