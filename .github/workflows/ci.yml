@@ -67,7 +67,7 @@ jobs:
         with:
           # Node's test glob expansion is required by npm test on Windows,
           # where cmd.exe does not expand tests/*.test.mjs.
-          node-version: '26'
+          node-version: ${{ matrix.os == 'windows-latest' && '26' || '20' }}
           cache: npm
           cache-dependency-path: desktop/package-lock.json
 
