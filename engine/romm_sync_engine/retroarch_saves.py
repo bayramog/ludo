@@ -46,7 +46,10 @@ CORE_FILE_POLICIES = {
                              ('megacd', 'megadrive', 'megadrive-msu'),
                              {'megacd': ('brm',), 'megadrive': ('srm',),
                               'megadrive-msu': ('srm',)}, True),
+    'geolith': ('Geolith', ('neogeo',), (), True),
     'gpsp': ('gpSP', ('gba',), ('srm',), True),
+    'gw': ('GW', ('gw', 'lcdgames'), (), False),
+    'handy': ('Handy', ('lynx',), (), True),
 }
 
 CORE_FILE_OPTION_REQUIREMENTS = {

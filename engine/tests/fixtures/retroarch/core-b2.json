@@ -20,5 +20,8 @@
   "63": {"core": "genesis_plus_gx", "systems": ["gamegear", "mastersystem", "megacd", "megadrive", "megadrive-msu", "sg1000"], "saves": ["srm"], "save_overrides": {"megacd": []}, "states": true},
   "64": {"core": "genesis_plus_gx_expanded", "systems": ["megadrive-msu"], "saves": [], "states": null},
   "65": {"core": "genesis_plus_gx_wide", "systems": ["megacd", "megadrive", "megadrive-msu"], "saves": ["srm"], "save_overrides": {"megacd": []}, "states": true},
-  "67": {"core": "gpsp", "systems": ["gba"], "saves": ["srm"], "states": true}
+  "66": {"core": "geolith", "systems": ["neogeo"], "saves": [], "states": true},
+  "67": {"core": "gpsp", "systems": ["gba"], "saves": ["srm"], "states": true},
+  "68": {"core": "gw", "systems": ["gw", "lcdgames"], "saves": [], "states": false},
+  "69": {"core": "handy", "systems": ["lynx"], "saves": [], "states": true}
 }
