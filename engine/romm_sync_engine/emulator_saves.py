@@ -27,6 +27,7 @@ import os
 import re
 import shutil
 import signal
+import sys
 import time
 import zipfile
 from pathlib import Path
@@ -914,6 +915,17 @@ def cemu_is_running():
 
 def _pids_named(prefix):
     """PIDs whose process name starts with `prefix`, zombies excluded."""
+    if sys.platform == 'win32':
+        import psutil
+        pids = []
+        for proc in psutil.process_iter(['pid', 'name', 'status']):
+            try:
+                if ((proc.info['name'] or '').casefold() == prefix + '.exe'
+                        and proc.info['status'] not in ('zombie', 'dead')):
+                    pids.append(proc.info['pid'])
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+        return pids
     pids = []
     try:
         for entry in Path('/proc').iterdir():
@@ -967,6 +979,9 @@ def close_eden(timeout=10.0):
     menu. Whatever game it was running loses unsaved progress either way,
     which is why callers ask the user first.
     """
+    if sys.platform == 'win32':
+        # SIGTERM is TerminateProcess on Windows, not a save/quit request.
+        return not eden_is_running()
     for pid in eden_pids():
         try:
             os.kill(pid, signal.SIGTERM)
