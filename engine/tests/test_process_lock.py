@@ -2,6 +2,7 @@
 """Native process ownership contracts. Run directly (not through pytest)."""
 import errno
 import gc
+import importlib.util
 import os
 from pathlib import Path
 import stat
@@ -9,8 +10,9 @@ import sys
 import tempfile
 import threading
 import time
+from types import ModuleType
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ENGINE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ENGINE))
@@ -72,6 +74,28 @@ class ProcessLockTests(unittest.TestCase):
         self.assertIn(f'{owner.process.pid}:process-test:'.encode(), metadata)
         self.assertTrue(third.command('acquire')['acquired'])
 
+    def test_shell_wrappers_duplicate_acquire_release_and_handoff(self):
+        for kind, filename in (('auto', 'autosync.lock'), ('install', 'installs.lock')):
+            with self.subTest(kind=kind):
+                self.path = Path(self.temp.name) / filename
+                owner = self.child(kind)
+                self.assertTrue(owner.acquired)
+                identity = self.path.stat().st_ino
+                self.assertTrue(owner.command('acquire')['acquired'])
+                contender = self.child(kind)
+                self.assertFalse(contender.acquired)
+                contender.command('release')
+                contender.command('release')
+                self.assertFalse(contender.command('acquire')['acquired'])
+                owner.command('release')
+                owner.command('release')
+                self.assertTrue(contender.command('acquire')['acquired'])
+                self.assertFalse(owner.command('acquire')['acquired'])
+                contender.command('release')
+                self.assertTrue(owner.command('acquire')['acquired'])
+                owner.command('release')
+                self.assertEqual(self.path.stat().st_ino, identity)
+
     def test_repeated_acquire_does_not_drop_lock_or_rewrite_metadata(self):
         lock = self.lock()
         self.assertTrue(lock.acquire(b'first\n'))
@@ -102,25 +126,31 @@ class ProcessLockTests(unittest.TestCase):
         self.assertFalse(self.child().acquired)
 
     def test_crash_and_forced_termination_release_ownership(self):
-        for crash in ('exit', 'kill'):
-            with self.subTest(crash=crash):
-                owner = self.child()
-                self.assertTrue(owner.acquired)
-                identity = self.path.stat().st_ino
-                if crash == 'exit':
-                    owner.process.stdin.write('crash\n')
-                    owner.process.stdin.flush()
-                else:
-                    owner.process.kill()
-                owner.process.wait(timeout=TIMEOUT)
-                lock = self.lock()
-                deadline = time.monotonic() + TIMEOUT
-                # Windows documents that kernel cleanup may lag process exit.
-                while not lock.acquire():
-                    self.assertLess(time.monotonic(), deadline)
-                    threading.Event().wait(.02)
-                self.assertEqual(self.path.stat().st_ino, identity)
-                lock.release()
+        for kind, filename in (('plain', 'plain.lock'), ('auto', 'autosync.lock'),
+                               ('install', 'installs.lock')):
+            for crash in ('exit', 'kill'):
+                with self.subTest(kind=kind, crash=crash):
+                    self.path = Path(self.temp.name) / filename
+                    self.check_crash_releases(kind, crash)
+
+    def check_crash_releases(self, kind, crash):
+        owner = self.child(kind)
+        self.assertTrue(owner.acquired)
+        identity = self.path.stat().st_ino
+        if crash == 'exit':
+            owner.process.stdin.write('crash\n')
+            owner.process.stdin.flush()
+        else:
+            owner.process.kill()
+        owner.process.wait(timeout=TIMEOUT)
+        lock = self.lock()
+        deadline = time.monotonic() + TIMEOUT
+        # Windows documents that kernel cleanup may lag process exit.
+        while not lock.acquire():
+            self.assertLess(time.monotonic(), deadline)
+            threading.Event().wait(.02)
+        self.assertEqual(self.path.stat().st_ino, identity)
+        lock.release()
 
     def test_distinct_paths_do_not_serialize_sync_and_installs(self):
         owner = self.child()
@@ -158,6 +188,15 @@ class ProcessLockTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 self.lock().acquire(b'new')
         self.assertEqual(self.path.read_bytes(), b'previous')
+        self.assertTrue(self.child().acquired)
+
+    def test_unlock_failure_is_visible_but_descriptor_still_closes(self):
+        lock = self.lock()
+        self.assertTrue(lock.acquire())
+        with patch.object(process_lock, '_unlock', side_effect=OSError(errno.EIO, 'unlock failed')):
+            with self.assertRaisesRegex(OSError, 'unlock failed'):
+                lock.release()
+        lock.release()
         self.assertTrue(self.child().acquired)
 
     def test_auto_wrapper_reports_permission_error(self):
@@ -210,6 +249,56 @@ class ProcessLockTests(unittest.TestCase):
         owner.close()
         self.assertTrue(owner.done.is_set())
         self.assertTrue(self.child().acquired)
+
+
+class WindowsApiTests(unittest.TestCase):
+    """Exercise Windows error classification on every host, not a native proof."""
+    def test_windows_lock_flags_and_errors(self):
+        import ctypes
+        fake_os = ModuleType('os')
+        fake_os.__dict__.update(os.__dict__, name='nt')
+        kernel = Mock()
+        self.lock_file = kernel.LockFileEx
+        self.unlock_file = kernel.UnlockFileEx
+        self.last_error = Mock(return_value=33)
+        def win_error(code):
+            error = OSError(f'Windows error {code}')
+            error.winerror = code
+            return error
+        spec = importlib.util.spec_from_file_location('windows_lock_probe', process_lock.__file__)
+        self.module = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {'os': fake_os, 'msvcrt': Mock(get_osfhandle=lambda fd: fd + 100)}), \
+                patch.object(ctypes, 'WinDLL', return_value=kernel, create=True), \
+                patch.object(ctypes, 'get_last_error', self.last_error, create=True), \
+                patch.object(ctypes, 'WinError', side_effect=win_error, create=True):
+            spec.loader.exec_module(self.module)
+            # The native helpers resolve ctypes attributes at call time.
+            self.try_lock = self.module._try_lock
+            self.unlock = self.module._unlock
+            self.check_native_calls()
+
+    def check_native_calls(self):
+        self.lock_file.return_value = 1
+        self.assertTrue(self.try_lock(7))
+        args = self.lock_file.call_args.args
+        self.assertEqual(args[:5], (107, 3, 0, 1, 0))
+        self.assertEqual(args[5]._obj.Offset, 0)
+        self.assertEqual(args[5]._obj.OffsetHigh, 0)
+        self.assertEqual(args[5]._obj.Internal, 0)
+        self.unlock_file.return_value = 1
+        self.unlock(7)
+        self.assertEqual(self.unlock_file.call_args.args[:4], (107, 0, 1, 0))
+        self.lock_file.return_value = 0
+        self.assertFalse(self.try_lock(7))
+        for code in (5, 32, 1117):
+            self.last_error.return_value = code
+            with self.subTest(code=code), self.assertRaises(OSError) as caught:
+                self.try_lock(7)
+            self.assertEqual(caught.exception.winerror, code)
+        self.unlock_file.return_value = 0
+        with self.assertRaises(OSError) as caught:
+            self.unlock(7)
+        self.assertEqual(caught.exception.winerror, 1117)
 
 
 class AutoSyncOwnershipTests(unittest.TestCase):

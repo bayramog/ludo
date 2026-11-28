@@ -72,8 +72,13 @@ def main():
     elif kind == 'install':
         from ludo_app import backend
         backend.CONFIG_DIR = path.parent
-        lock = backend.LudoBackend._take_install_lock()
-        acquire = lambda: lock is not None
+        lock = None
+        def acquire():
+            nonlocal lock
+            if lock is None:
+                lock = backend.LudoBackend._take_install_lock()
+                return lock is not None
+            return lock.acquire()
     else:
         lock = ProcessLock(path)
         acquire = lambda: lock.acquire(b'process-test\n')
@@ -83,6 +88,8 @@ def main():
         if command == 'release':
             if lock:
                 lock.release()
+            if kind == 'install':
+                lock = None
             result = {'released': True}
         elif command == 'acquire':
             result = {'acquired': acquire()}
