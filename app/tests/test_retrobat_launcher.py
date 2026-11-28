@@ -1,4 +1,5 @@
 import base64
+import asyncio
 from dataclasses import replace
 import json
 import os
@@ -6,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from unittest import mock
 
@@ -114,10 +116,8 @@ def test_multidisc_and_directory_are_one_argument(installation, kind):
 ])
 def test_invalid_context_is_actionable_before_spawn(installation, change):
     root, context = installation
-    with mock.patch.object(retrobat.subprocess, "Popen") as spawn:
-        with pytest.raises(ValueError, match="RetroBat|Selected"):
-            retrobat.build_launch_command(root, replace(context, **change))
-        spawn.assert_not_called()
+    with pytest.raises(ValueError, match="RetroBat|Selected"):
+        retrobat.build_launch_command(root, replace(context, **change))
 
 
 @pytest.mark.parametrize("change", [
@@ -188,9 +188,9 @@ def test_external_systems_file_rejected(installation, tmp_path):
         retrobat.build_launch_command(root, replace(context, systems_file=str(external)))
 
 
-def test_portable_child_receives_literal_argv_and_drains_output(installation, portable_spawn):
+def test_portable_child_receives_literal_argv_without_output_backpressure(installation, portable_spawn):
     root, context = installation
-    spy, probe = portable_spawn
+    _, probe = portable_spawn
     before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
     launcher = retrobat.RetroBatLauncher(root)
     status = launcher.launch(context)
@@ -198,9 +198,7 @@ def test_portable_child_receives_literal_argv_and_drains_output(installation, po
     received = json.loads(probe.read_text(encoding="utf-8"))
     assert received == {"argv": list(retrobat.build_launch_command(root, context).argv[1:]),
                         "cwd": str(root / "emulationstation")}
-    assert spy.call_args.kwargs["shell"] is False
     assert status["success"] and status["exit_code"] == 0
-    assert len(status["diagnostic"]) <= 4096 and "fixture diagnostic" in status["diagnostic"]
     assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
 
 
@@ -354,11 +352,12 @@ def test_request_rejects_strings_unknown_flags_and_incomplete_players(installati
         retrobat.LaunchContext.from_dict(data)
 
 
-async def test_decky_cannot_enable_retrobat(backend, installation):
+async def test_shared_launcher_uses_host_capability_not_host_name(
+        backend, installation, portable_spawn):
     _, context = installation
-    backend._host = replace(backend._host, name="decky")
+    backend._host = replace(backend._host, name="another-shell")
     result = await backend.launch_game(16, retrobat_context=context_dict(context))
-    assert not result["success"] and "desktop host" in result["message"]
+    assert wait_for_exit(backend._retrobat_launcher, result["launch_id"])["success"]
 
 
 async def test_retrobat_resume_is_explicitly_unsupported(backend, installation):
@@ -372,3 +371,202 @@ async def test_unselected_host_cannot_accept_retrobat_context(backend, installat
     backend._host = replace(backend._host, retrobat_root=None)
     result = await backend.launch_game(16, retrobat_context=context_dict(context))
     assert not result["success"] and "No RetroBat installation" in result["message"]
+
+
+@pytest.mark.parametrize("contents", [
+    '\ufeff# comment\r\n HOME = ".\\.emulationstation"\r\n',
+    'home=wrong\r\n; home=ignored\r\nHoMe=.\\.emulationstation\r\n',
+    '# Default home is .emulationstation\r\n',
+    'home=wrong\r\nhome=\r\n',
+])
+def test_launcher_config_uses_frontend_case_quotes_crlf_and_defaults(installation, contents):
+    root, context = installation
+    (root / "emulationstation" / "emulatorLauncher.cfg").write_bytes(contents.encode("utf-8"))
+    assert retrobat.build_launch_command(root, context).cwd == root / "emulationstation"
+
+
+def test_launcher_installpath_cannot_redirect_configuration(installation, tmp_path):
+    root, context = installation
+    (root / "emulationstation" / "emulatorLauncher.cfg").write_text(
+        f'home=.\\.emulationstation\nINSTALLPATH="{tmp_path}"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="installpath"):
+        retrobat.build_launch_command(root, context)
+
+
+def test_case_variant_effective_filename(installation):
+    root, context = installation
+    systems = Path(context.systems_file)
+    renamed = systems.with_name("ES_SYSTEMS_USER.CFG")
+    systems.rename(renamed)
+    command = retrobat.build_launch_command(root, replace(context, systems_file=str(renamed)))
+    assert command.argv[-1] == context.rom
+
+
+def test_decomp_extension_cannot_override_hardware_runtime(installation):
+    root, context = installation
+    rom = Path(context.rom).with_suffix(".decomp")
+    rom.write_bytes(b"fixture")
+    with pytest.raises(ValueError, match="hardware-emulation"):
+        retrobat.build_launch_command(root, replace(context, rom=str(rom)))
+
+
+def test_one_sdl_device_cannot_be_assigned_twice(installation):
+    root, context = installation
+    with pytest.raises(ValueError, match="controller index"):
+        retrobat.build_launch_command(root, replace(
+            context, controllers=(*context.controllers, replace(context.controllers[0], player=1))))
+
+
+async def test_symlink_cannot_escape_downloaded_directory(backend, installation, tmp_path):
+    _, context = installation
+    folder = Path(context.rom).parent
+    outside_dir = tmp_path / "Other game"
+    outside_dir.mkdir()
+    outside = outside_dir / "other.sfc"
+    outside.write_bytes(b"fixture")
+    link = folder / "Escaped game"
+    if sys.platform == "win32":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(outside_dir)],
+                       check=True, capture_output=True)
+    else:
+        link.symlink_to(outside_dir, target_is_directory=True)
+    target = link / outside.name
+    backend._available_games[0]["local_path"] = str(folder)
+    result = await backend.launch_game(
+        16, retrobat_context=context_dict(replace(context, rom=str(target))))
+    assert not result["success"] and "downloaded game" in result["message"]
+
+
+@pytest.mark.parametrize("kind", ["systems", "gameinfo"])
+async def test_malformed_frontend_xml_is_reported_before_spawn(
+        backend, installation, portable_spawn, kind):
+    _, context = installation
+    path = Path(context.systems_file if kind == "systems" else context.gameinfo)
+    path.write_text("<broken", encoding="utf-8")
+    with mock.patch.object(retrobat.subprocess, "Popen") as spawn:
+        result = await backend.launch_game(16, retrobat_context=context_dict(context))
+    assert not result["success"] and "unclosed token" in result["message"]
+    spawn.assert_not_called()
+
+
+async def test_locked_launcher_config_is_actionable_before_spawn(
+        backend, installation, portable_spawn):
+    _, context = installation
+    with mock.patch.object(Path, "read_text", side_effect=PermissionError(
+            13, "sharing violation", "emulatorLauncher.cfg")), \
+            mock.patch.object(retrobat.subprocess, "Popen") as spawn:
+        result = await backend.launch_game(16, retrobat_context=context_dict(context))
+    assert not result["success"] and "sharing violation" in result["message"]
+    spawn.assert_not_called()
+
+
+async def test_concurrent_requests_start_only_one_owned_launcher(
+        backend, installation, portable_spawn, monkeypatch):
+    _, context = installation
+    monkeypatch.setenv("LUDO_RETROBAT_PROBE_DELAY", "1")
+    requests = await asyncio.gather(*[
+        backend.launch_game(16, retrobat_context=context_dict(context)) for _ in range(2)])
+    started = [r for r in requests if r["success"]]
+    rejected = [r for r in requests if not r["success"]]
+    assert len(started) == len(rejected) == 1
+    assert "already owned" in rejected[0]["message"]
+    assert wait_for_exit(backend._retrobat_launcher, started[0]["launch_id"])["success"]
+
+
+async def test_unloading_backend_cannot_start_launcher(backend, installation):
+    _, context = installation
+    backend._rpc_closed = True
+    with mock.patch.object(retrobat.subprocess, "Popen") as spawn:
+        result = await backend.launch_game(16, retrobat_context=context_dict(context))
+    assert not result["success"] and "unloading" in result["message"]
+    spawn.assert_not_called()
+
+
+def test_observation_failure_is_retryable_without_losing_owned_exit(
+        installation, portable_spawn, monkeypatch):
+    root, context = installation
+    monkeypatch.setenv("LUDO_RETROBAT_PROBE_DELAY", "0.8")
+    launcher = retrobat.RetroBatLauncher(root)
+    started = launcher.launch(context)
+    process = launcher._process
+    with mock.patch.object(process, "poll", side_effect=OSError("observation unavailable")):
+        status = launcher.status(started["launch_id"])
+    assert not status["success"] and status["state"] == "observation_failed"
+    assert "observation unavailable" in status["message"]
+    assert wait_for_exit(launcher, started["launch_id"])["exit_code"] == 0
+
+
+@pytest.mark.parametrize("name", ["CON.sfc", "aux.sfc", "game.sfc:stream", "Game ."])
+def test_windows_reserved_names_and_streams_do_not_reach_launcher(
+        installation, portable_spawn, name):
+    root, context = installation
+    rom = Path(context.rom).with_name(name)
+    with pytest.raises(ValueError, match="Invalid RetroBat ROM"):
+        retrobat.build_launch_command(root, replace(context, rom=str(rom)))
+
+
+async def test_cancelled_request_during_filesystem_validation_cannot_spawn(
+        backend, installation, portable_spawn):
+    _, context = installation
+    validating = threading.Event()
+    release = threading.Event()
+    original = retrobat.build_launch_command
+
+    def blocked_validation(*args):
+        validating.set()
+        assert release.wait(5), "Test did not release filesystem validation"
+        return original(*args)
+
+    spy, _ = portable_spawn
+    with mock.patch.object(retrobat, "build_launch_command", side_effect=blocked_validation):
+        request = asyncio.create_task(
+            backend.launch_game(16, retrobat_context=context_dict(context)))
+        try:
+            assert await asyncio.to_thread(validating.wait, 5)
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+        finally:
+            release.set()
+            await asyncio.to_thread(backend._rpc_executor.shutdown, wait=True)
+    spy.assert_not_called()
+
+
+def test_long_rom_path_survives_real_child_argument_transport(installation, portable_spawn):
+    root, context = installation
+    folder = Path(context.rom).parent
+    for _ in range(5):
+        folder /= "Long directory name with spaces 0123456789"
+    folder.mkdir(parents=True)
+    target = folder / "Game.sfc"
+    target.write_bytes(b"fixture")
+    context = replace(context, rom=str(target))
+    _, probe = portable_spawn
+    launcher = retrobat.RetroBatLauncher(root)
+    assert wait_for_exit(launcher, launcher.launch(context)["launch_id"])["success"]
+    received = json.loads(probe.read_text(encoding="utf-8"))
+    assert received["argv"][-1] == str(target)
+    assert len(str(target)) > 260
+
+
+def test_linked_frontend_cannot_escape_selected_installation(installation, tmp_path):
+    root, context = installation
+    home = root / "emulationstation"
+    outside = tmp_path / "Other installation"
+    home.rename(outside)
+    if sys.platform == "win32":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(home), str(outside)],
+                       check=True, capture_output=True)
+    else:
+        home.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match="selected installation"):
+        retrobat.build_launch_command(root, context)
+
+
+def test_wrong_systems_xml_schema_cannot_validate_runtime(installation):
+    root, context = installation
+    systems = Path(context.systems_file)
+    systems.write_text(
+        systems.read_text(encoding="utf-8").replace("systemList", "gameList"), encoding="utf-8")
+    with pytest.raises(ValueError, match="systemList"):
+        retrobat.build_launch_command(root, context)

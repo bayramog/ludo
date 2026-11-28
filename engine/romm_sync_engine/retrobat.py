@@ -6,14 +6,16 @@ Nothing here guesses a RomM mapping or rewrites RetroBat configuration.
 """
 from dataclasses import dataclass
 import logging
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import platform
 import re
 import subprocess
-import tempfile
 import threading
+from typing import Callable
 import uuid
 import xml.etree.ElementTree as ET
+
+from .paths import _validate_directory_name
 
 
 # Hardware-emulation inventory from RetroBat 8.3.1, not a support claim.
@@ -68,7 +70,33 @@ def _absolute(value, label):
     path = Path(_text(value, label))
     if not path.is_absolute():
         raise ValueError(f"RetroBat {label} must be an absolute path")
+    if platform.system() == "Windows":
+        windows = PureWindowsPath(value)
+        if str(windows).startswith("\\\\.\\"):
+            raise ValueError(f"RetroBat {label} must not be a Windows device path")
+        for component in windows.parts[1:]:
+            if component not in (".", ".."):
+                try:
+                    _validate_directory_name(component)
+                except ValueError as exc:
+                    raise ValueError(f"Invalid RetroBat {label}: {exc}") from exc
     return path.resolve(strict=True)
+
+
+def _launcher_settings(config):
+    settings = {}
+    for line in config.read_text(encoding="utf-8-sig").splitlines():
+        if line.lstrip().startswith(("#", ";")):
+            continue
+        key, separator, value = line.partition("=")
+        if separator:
+            key = key.strip().lower()
+            value = value.strip().removeprefix('"').removesuffix('"')
+            if value:
+                settings[key] = value
+            else:
+                settings.pop(key, None)
+    return settings
 
 
 @dataclass(frozen=True)
@@ -149,22 +177,25 @@ def build_launch_command(root: Path, context: LaunchContext) -> LaunchCommand:
     settings_home = home / ".emulationstation"
     if settings_home.resolve(strict=True) != settings_home:
         raise ValueError("RetroBat frontend configuration must belong to the selected installation")
-    settings_path = None
-    for line in config.read_text(encoding="utf-8-sig").splitlines():
-        key, separator, value = line.partition("=")
-        if separator and key.strip() == "home":
-            settings_path = Path(value.strip().replace("\\", "/"))
-    if settings_path is None or (home / settings_path).resolve(strict=True) != settings_home:
+    settings = _launcher_settings(config)
+    install_path = settings.get("installpath")
+    if install_path and (home / install_path.replace("\\", "/")).resolve(strict=True) != home:
+        raise ValueError("RetroBat launcher installpath must identify the selected installation")
+    settings_path = Path(settings.get("home", ".emulationstation").replace("\\", "/"))
+    if (home / settings_path).resolve(strict=True) != settings_home:
         raise ValueError("RetroBat launcher home must identify this installation's frontend configuration")
     systems = _absolute(context.systems_file, "effective systems file")
     if (systems.parent != settings_home
-            or not re.fullmatch(r"es_systems(?:_[^/\\]+)?\.cfg", systems.name)):
+            or not re.fullmatch(r"es_systems(?:_[^/\\]+)?\.cfg", systems.name, re.IGNORECASE)):
         raise ValueError("RetroBat systems file must belong to the selected installation")
     for key in ("system", "emulator", "core"):
         _text(getattr(context, key), key, empty=key == "core")
     if context.system not in HARDWARE_SYSTEMS or context.emulator not in HARDWARE_EMULATORS:
         raise ValueError("This RetroBat runtime is outside the hardware-emulation scope")
-    system = next((s for s in ET.parse(systems).getroot().findall("system")
+    systems_xml = ET.parse(systems).getroot()
+    if systems_xml.tag != "systemList":
+        raise ValueError("RetroBat systems XML must contain a systemList")
+    system = next((s for s in systems_xml.findall("system")
                    if s.findtext("name") == context.system), None)
     if system is None or system.findtext("hardware") not in {
             None, "console", "portable", "arcade", "computer", "extension"}:
@@ -179,6 +210,8 @@ def build_launch_command(root: Path, context: LaunchContext) -> LaunchCommand:
     rom = _absolute(context.rom, "ROM")
     if not rom.is_file() and not rom.is_dir():
         raise ValueError("RetroBat ROM must be a file or directory")
+    if rom.suffix.lower() == ".decomp":
+        raise ValueError("RetroBat decomp titles are outside the hardware-emulation scope")
     gameinfo = _absolute(context.gameinfo, "game-info XML")
     xml = ET.parse(gameinfo).getroot()
     if xml.tag != "gameList" or len(xml.findall("game")) != 1:
@@ -186,6 +219,9 @@ def build_launch_command(root: Path, context: LaunchContext) -> LaunchCommand:
     players = [c.player for c in context.controllers]
     if len(set(players)) != len(players):
         raise ValueError("Duplicate RetroBat controller player assignment")
+    indexes = [c.index for c in context.controllers]
+    if len(set(indexes)) != len(indexes):
+        raise ValueError("Duplicate RetroBat SDL controller index")
     args = [str(executable), "-gameinfo", str(gameinfo)]
     for controller in context.controllers:
         args.extend(controller.argv())
@@ -198,7 +234,7 @@ class RetroBatLauncher:
     """Own only children launched by this instance; never scan or kill by name.
 
     A started launcher is not proof of a playable emulator. Status remains
-    observable after the startup probe, including late non-zero exits. This
+    observable on status polling, including late non-zero exits. This
     does not define what happens to games when the shell/backend closes.
     """
 
@@ -211,29 +247,55 @@ class RetroBatLauncher:
 
     def status(self, launch_id=None):
         with self._lock:
+            self._observe_exit()
             status = self._records.get(launch_id) if launch_id else self._status
             if not status:
                 return {"success": False, "message": "RetroBat launch is not owned by this backend"}
             return dict(status)
 
-    def launch(self, context: LaunchContext):
+    def _observe_exit(self):
+        if self._process is None:
+            return
+        try:
+            code = self._process.poll()
+        except OSError as exc:
+            self._status.update(
+                success=False, state="observation_failed",
+                message=f"Could not observe the owned RetroBat launcher: {exc}")
+            logging.error("RetroBat pid=%s observation failed: %s", self._process.pid, exc)
+            return
+        if code is None:
+            return
+        message = ("RetroBat launcher exited successfully; emulator readiness is not verified"
+                   if code == 0 else
+                   f"RetroBat launcher failed (exit code {code}). "
+                   "Check emulationstation/emulatorLauncher.log, the selected "
+                   "runtime/core, BIOS and frontend controller configuration.")
+        self._status.update(success=code == 0, state="exited", exit_code=code, message=message)
+        logging.log(logging.INFO if code == 0 else logging.ERROR,
+                    "RetroBat pid=%s exited with code %s", self._process.pid, code)
+        self._process = None
+
+    def launch(self, context: LaunchContext, *, before_spawn: Callable[[], None] | None = None):
         if platform.system() != "Windows":
             raise RuntimeError("RetroBat launching requires Windows; Linux and Decky use their existing launcher")
         command = build_launch_command(self.root, context)
         with self._lock:
-            if self._process is not None and (
-                    self._process.poll() is None or self._status["state"] == "running"):
+            self._observe_exit()
+            if self._process is not None:
                 raise RuntimeError("A RetroBat launch is already owned by this backend")
-            output = tempfile.TemporaryFile()
+            if before_spawn is not None:
+                before_spawn()
             try:
                 process = subprocess.Popen(
                     list(command.argv), cwd=command.cwd, shell=False,
-                    stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, close_fds=True)
             except OSError as exc:
-                output.close()
                 logging.error("RetroBat could not start the selected launcher: %s", exc)
                 raise RuntimeError(f"Could not start RetroBat: {exc}. "
-                                   "Check the selected installation and executable permissions.") from exc
+                                   "Check the selected installation, executable permissions, "
+                                   "file sharing locks and path/command length.") from exc
             self._process = process
             self._status = {
                 "success": True, "launch_id": uuid.uuid4().hex,
@@ -248,32 +310,10 @@ class RetroBatLauncher:
                 del self._records[next(iter(self._records))]
             logging.info("RetroBat launcher started: pid=%s system=%s emulator=%s core=%s",
                          process.pid, context.system, context.emulator, context.core)
-        finished = threading.Event()
-
-        def reap():
-            try:
-                code = process.wait()
-                output.seek(0, 2)
-                output.seek(max(0, output.tell() - 4096))
-                diagnostic = output.read().decode("utf-8", errors="replace")
-                message = ("RetroBat launcher exited successfully" if code == 0 else
-                           f"RetroBat launcher failed (exit code {code}). "
-                           "Check emulationstation/emulatorLauncher.log, the selected "
-                           "runtime/core, BIOS and frontend controller configuration.")
-                with self._lock:
-                    status.update(success=code == 0, state="exited",
-                                  exit_code=code, message=message, diagnostic=diagnostic)
-                logging.log(logging.INFO if code == 0 else logging.ERROR,
-                            "RetroBat pid=%s exited with code %s", process.pid, code)
-            except OSError as exc:
-                with self._lock:
-                    status.update(success=False, state="observation_failed",
-                                  message=f"Could not observe the owned RetroBat launcher: {exc}")
-                logging.error("RetroBat pid=%s observation failed: %s", process.pid, exc)
-            finally:
-                output.close()
-                finished.set()
-
-        threading.Thread(target=reap, name="ludo-retrobat-reaper", daemon=True).start()
-        finished.wait(0.5)
+        try:
+            process.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            pass
+        except OSError as exc:
+            logging.error("RetroBat pid=%s startup observation failed: %s", process.pid, exc)
         return self.status(status["launch_id"])

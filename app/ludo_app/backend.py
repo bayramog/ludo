@@ -1085,6 +1085,9 @@ class LudoBackend:
         # site. The desktop backend passes one directly.
         if host is not None:
             self._host = host
+        from romm_sync_engine.retrobat import RetroBatLauncher
+        self._retrobat_launcher = (RetroBatLauncher(self._host.retrobat_root)
+                                   if self._host.retrobat_root is not None else None)
         self._rpc_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix='ludo-rpc')
         self._rpc_jobs = {}
         self._rpc_jobs_lock = threading.RLock()
@@ -12007,7 +12010,7 @@ class LudoBackend:
         `resume` asks to boot straight into the newest save state (Continue
         playing, when the setting is on); it degrades to a normal launch
         whenever no state can be resolved.
-        A desktop host with an explicit RetroBat root instead requires
+        A host with an explicit RetroBat root instead requires
         `retrobat_context`, resolved by its frontend/installation adapter. It
         never falls back to direct RetroArch or guesses controller assignments.
         """
@@ -12188,30 +12191,30 @@ class LudoBackend:
                 or (game.get('romm_data') or {}).get('platform_slug') or '')
 
     async def _launch_retrobat_game(self, game, data, *, disc=None, resume=False):
-        from romm_sync_engine.retrobat import LaunchContext, RetroBatLauncher
+        from romm_sync_engine.retrobat import LaunchContext
 
-        if self._host.name != 'desktop':
-            return {'success': False, 'message': 'RetroBat launching is a desktop host capability'}
         if resume:
             return {'success': False, 'message': 'RetroBat state resume is not implemented; use normal Play'}
-        context = LaunchContext.from_dict(data)
-        local = Path(game['local_path']).resolve(strict=True)
-        rom = Path(context.rom)
-        if not rom.is_absolute():
-            raise ValueError('RetroBat ROM must be an absolute path')
-        rom = rom.resolve(strict=True)
-        if rom != local and (not local.is_dir() or not rom.is_relative_to(local)):
-            raise ValueError('RetroBat context does not target the downloaded game')
-        if disc:
-            picked = self._resolve_launch_path(str(local), disc, game.get('platform_slug'))
-            if not picked or Path(picked).resolve(strict=True) != rom:
-                raise ValueError('RetroBat context does not match the selected disc')
-        # RetroBat owns configuration generation. The RetroArch pre-launch
-        # save/BIOS/core helpers are not valid for this adapter (#13/#146).
-        if not hasattr(self, '_retrobat_launcher'):
-            self._retrobat_launcher = RetroBatLauncher(self._host.retrobat_root)
-        return await asyncio.get_running_loop().run_in_executor(
-            None, lambda: self._retrobat_launcher.launch(context))
+        def launch(work):
+            context = LaunchContext.from_dict(data)
+            local = Path(game['local_path']).resolve(strict=True)
+            rom = Path(context.rom)
+            if not rom.is_absolute():
+                raise ValueError('RetroBat ROM must be an absolute path')
+            rom = rom.resolve(strict=True)
+            if rom != local and (not local.is_dir() or not rom.is_relative_to(local)):
+                raise ValueError('RetroBat context does not target the downloaded game')
+            if disc:
+                picked = self._resolve_launch_path(str(local), disc, game.get('platform_slug'))
+                if not picked or Path(picked).resolve(strict=True) != rom:
+                    raise ValueError('RetroBat context does not match the selected disc')
+            work.check()
+            # RetroBat owns config generation; direct RetroArch save/BIOS/core
+            # helpers would target the wrong installation (#13/#146).
+            # Accept the irreversible spawn atomically against RPC cancellation.
+            return self._retrobat_launcher.launch(
+                context, before_spawn=lambda: work.commit(lambda: None))
+        return await self._run_rpc_io(launch)
 
     async def get_retrobat_launch_status(self, launch_id: str = None):
         launcher = getattr(self, '_retrobat_launcher', None)

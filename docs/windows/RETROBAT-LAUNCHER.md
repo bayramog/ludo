@@ -2,11 +2,9 @@
 
 ## Boundary and activation
 
-The base (`6c316a6`, upstream `879a0b5`) launches RetroArch/standalone
-emulators directly; it has no RetroBat resolver or launcher. Earlier
-`feat/windows-backend-lifecycle` commits manage the desktop Python child, not
-RetroBat. They were inspected, not cherry-picked: #10 and #12 are separate
-dependencies and no background/tray/service lifetime decision is introduced here.
+The reviewed base (`6c316a6`) launches RetroArch/standalone emulators directly;
+it has no RetroBat resolver or launcher. #10 and #12 remain separate
+dependencies; no background/tray/service lifetime decision is introduced here.
 
 `romm_sync_engine.retrobat` accepts **already resolved frontend context**. It
 does not resolve RomM slugs, merge installation overrides, enumerate SDL devices,
@@ -16,6 +14,7 @@ Do not substitute browser Gamepad indexes for frontend SDL indexes.
 
 The desktop shell reads an explicit `LUDO_RETROBAT_ROOT` only on Windows and
 passes it as `HostProfile.retrobat_root`. Other hosts keep the existing launcher.
+Shared code uses that capability, not the host's name.
 This is an opt-in **RPC/adapter integration seam**, not a new setup UI or a
 claim that ordinary Play currently supplies RetroBat context. Without context,
 an activated RetroBat host reports an error instead of silently launching
@@ -49,6 +48,8 @@ and existing Linux/Decky behavior are unchanged.
 
 Use the frontend's final emulator/core values after per-game/system selection,
 not a generic Ludo core guess. A standalone runtime without a core uses `""`.
+This preserves the frontend argument convention, not a guarantee that the
+launcher retains an empty core: its parser/default settings may resolve one.
 `controllers` is a list of current frontend assignments (players 1-8);
 `path` is an optional Windows SDL device-path string. `[]` means deliberately
 no gamepads, not an enumeration failure. GUID/name/button mappings are still
@@ -73,7 +74,12 @@ literal argument. Symlink escapes from a game's directory are rejected.
 
 `emulatorLauncher.exe` and its configuration are validated against the selected
 installation at launch, not searched on PATH. Its `home` setting must identify
-this installation's `.emulationstation`. No signature/authenticity guarantee
+this installation's `.emulationstation`, including its default when omitted.
+Configuration keys are case-insensitive; BOM, CRLF, quoted values and empty
+overrides follow the referenced launcher parser. An `installpath` redirect
+outside the selected frontend is rejected. Windows reserved components,
+alternate data streams and `.decomp` runtime redirection are rejected.
+No signature/authenticity guarantee
 is implied by filesystem ownership checks.
 
 The child receives an argument **array**, `shell=False`, and working directory
@@ -87,15 +93,23 @@ RetroBat retains responsibility for config generation and per-game settings.
 The response includes `launch_id`, owned launcher `pid`, `state`, `exit_code`,
 system/emulator/core and `cwd`. A running launcher explicitly does **not**
 prove emulator readiness. `get_retrobat_launch_status(launch_id)` observes
-immediate and late exits; the backend retains its latest 20 launch records.
+immediate and late exits on polling; the backend retains its latest 20 records.
 It never reports an unrelated process as owned, scans by name, or terminates
 an emulator. This tracks the launcher only, not detached descendant ownership
 or a Windows Job Object (#10). Exit codes are the launcher's codes, not an
 assumption that every emulator propagates its own.
 
-Output goes to a temporary file, not undrained pipes; an exited launcher exposes
-at most its last 4 KiB for diagnostics. Non-zero exits direct the user to
-`emulationstation/emulatorLauncher.log`, runtime/core, BIOS and controller config.
+Standard output/error go to the null device: no undrained pipe, unbounded
+temporary log, or descendant-held capture handle is created. Diagnostics
+remain in RetroBat's `emulationstation/emulatorLauncher.log`; non-zero exits
+direct the user there and to runtime/core, BIOS and controller configuration.
+No reaper/monitor thread is started. Transient process-observation errors are
+reported and retried on subsequent status calls.
+
+Filesystem validation and spawning use the backend's tracked RPC workers.
+Cancellation or unload before spawn acceptance prevents a launch; accepting
+the irreversible spawn wins concurrent cancellation. This is not a policy
+for an already-started game at shell close, nor for detached descendants.
 
 Direct RetroArch save-sync, BIOS generation, core download and resume logic
 are deliberately **not** run on a RetroBat launch: they can target the wrong

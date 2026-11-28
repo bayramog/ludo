@@ -26,7 +26,7 @@ class HostProfile:
                    they want ('-decky.zip' vs '-x86_64.AppImage').
     download_dir:  writable directory for downloaded update artifacts.
     name:          human-readable host, for logs.
-    retrobat_root: explicit desktop installation selection; None preserves the
+    retrobat_root: explicit installation/launcher capability; None preserves the
                    existing Linux/Decky launcher. No auto-discovery/fallback.
     """
 
