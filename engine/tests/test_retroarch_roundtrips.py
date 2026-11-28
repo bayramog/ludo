@@ -1,6 +1,7 @@
 """Synthetic RetroArch contracts, not evidence of a playable core/version."""
 
 import gzip
+from dataclasses import replace
 import os
 from pathlib import Path, PureWindowsPath
 import struct
@@ -9,6 +10,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import xml.etree.ElementTree as ET
 import zlib
 
 ENGINE = Path(__file__).resolve().parents[1]
@@ -21,6 +23,9 @@ os.environ.update(HOME=_home.name, USERPROFILE=_home.name,
 from romm_sync_engine import retroarch_saves
 from romm_sync_engine.sync_core import AutoSyncManager, RetroArchInterface, RomMClient, SaveFileHandler
 from romm_sync_engine import save_channels, save_convert, sigil_saves
+from romm_sync_engine.installations import InstallationProfile
+from romm_sync_engine.retrobat_launcher import LaunchContext
+from romm_sync_engine.save_adapters import FileSaveAdapter, SaveIdentity
 
 
 class RoundtripTests(unittest.TestCase):
@@ -46,6 +51,8 @@ class RoundtripTests(unittest.TestCase):
         self.ra.emulator_process_running = lambda: False
         self.manager = AutoSyncManager.__new__(AutoSyncManager)
         self.manager.retroarch = self.ra
+        self.manager.is_retroarch_running = lambda: self.ra.emulator_process_running()
+        self.manager._save_restore_writing = lambda: self.ra.emulator_process_running()
         self.manager._launch_stems = {}
         self.manager.log = lambda *args: None
         self.game = {'rom_id': 1, 'local_path': str(self.content), 'platform_slug': 'psx'}
@@ -474,6 +481,151 @@ class RoundtripTests(unittest.TestCase):
         self.assertEqual([p.read_bytes() for p in backups], [b'old'])
         retroarch_saves.replace_artifacts({dest: backups[0].read_bytes()})
         self.assertEqual(dest.read_bytes(), b'old')
+
+
+class CoreEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(dir=_home.name)
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.app = self.root / 'emulators' / 'retroarch'
+        self.app.mkdir(parents=True)
+        self.config = self.app / 'retroarch.cfg'
+        self.profile = InstallationProfile(
+            'test', 'Test RetroBat', 'retrobat', 'retrobat', 'retroarch',
+            str(self.root), str(self.root / 'roms'), str(self.root / 'saves'),
+            str(self.root / 'states'), str(self.root / 'metadata'))
+        self.config.write_text(
+            'savefile_directory = ":/saves"\n'
+            'savestate_directory = ":/states"\n'
+            'sort_savefiles_enable = "false"\n'
+            'sort_savestates_enable = "false"\n', encoding='utf-8')
+
+    def inputs(self, core, system, kind='state', slot='slot42', format='retroarch-state'):
+        content = self.root / 'roms' / system / 'Game (USA).rom'
+        content.parent.mkdir(parents=True, exist_ok=True)
+        content.write_bytes(b'synthetic content, not a copyrighted ROM')
+        context = LaunchContext(system, 'libretro', core, str(content), '', '', ())
+        identity = SaveIdentity(
+            17, content.relative_to(self.root / 'roms').as_posix(), self.profile.id,
+            'retroarch', 'fixture-1.22.2', core, 'fixture-only', kind, slot, format, 'windows')
+        return context, identity
+
+    def resolve(self, context, identity, **kwargs):
+        return retroarch_saves.resolve_core_artifacts(
+            self.profile, context, identity, config_file=self.config,
+            core_name='Actual library name', exclusive=True,
+            home=self.root / 'home', working_dir=self.app, **kwargs)
+
+    def test_every_researched_variant_matches_manifest_or_is_explicitly_refused(self):
+        manifest = ET.parse(ENGINE.parent / 'docs/windows/sources/es_systems-8.3.1.cfg')
+        for core, row in retroarch_saves.CORE_EVIDENCE.items():
+            actual = {s.findtext('name') for s in manifest.getroot()
+                      for e in s.findall('emulators/emulator') if e.get('name') == 'libretro'
+                      for c in e.findall('cores/core') if c.text == core}
+            expected = set(row['systems']) - set(row.get('unmanifested', ()))
+            self.assertEqual(actual, expected, core)
+            for system in row.get('unmanifested', ()):
+                context, identity = self.inputs(core, system)
+                with self.assertRaises(NotImplementedError):
+                    self.resolve(context, identity)
+
+    def test_every_variant_state_slots_and_thumbnail_roundtrip_or_explicit_refusal(self):
+        for core, row in retroarch_saves.CORE_EVIDENCE.items():
+            for system in row['systems']:
+                with self.subTest(core=core, system=system):
+                    context, identity = self.inputs(core, system)
+                    if (row['savestate'] != 'true'
+                            or system in row.get('unmanifested', ())):
+                        with self.assertRaises(NotImplementedError):
+                            self.resolve(context, identity)
+                        continue
+                    for slot, suffix in (('quicksave', '.state'), ('slot0', '.state'),
+                                         ('slot42', '.state42'), ('auto', '.state.auto')):
+                        paths = self.resolve(context, replace(identity, slot=slot))
+                        dest = self.app / 'states' / ('Game (USA)' + suffix)
+                        self.assertEqual(paths['payload'], dest)
+                        self.assertEqual(paths['thumbnail'], Path(str(dest) + '.png'))
+                        retroarch_saves.replace_artifacts(
+                            {dest: b'synthetic state', paths['thumbnail']: b'synthetic PNG'},
+                            backup=True)
+                        self.assertEqual(dest.read_bytes(), b'synthetic state')
+                        self.assertEqual(paths['thumbnail'].read_bytes(), b'synthetic PNG')
+                    with self.assertRaisesRegex(ValueError, 'Unknown.*slot'):
+                        self.resolve(context, replace(identity, slot='unrecognized'))
+
+    def test_every_variant_save_is_documented_or_explicitly_unknown(self):
+        for core, row in retroarch_saves.CORE_EVIDENCE.items():
+            for system in row['systems']:
+                with self.subTest(core=core, system=system):
+                    formats = row.get('save_formats', {}).get(system, {})
+                    if not formats:
+                        context, identity = self.inputs(core, system, 'save', 'battery', 'srm')
+                        with self.assertRaises(NotImplementedError):
+                            self.resolve(context, identity)
+                        continue
+                    for slot, extension in formats.items():
+                        context, identity = self.inputs(core, system, 'save', slot, extension)
+                        dest = self.resolve(context, identity)['payload']
+                        self.assertEqual(dest, self.app / 'saves' / f'Game (USA).{extension}')
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        dest.write_bytes(b'original')
+                        adapter = FileSaveAdapter(identity, dest, lambda: False, exclusive=True)
+                        archive = self.root / 'artifact.zip'
+                        adapter.pack(archive)
+                        dest.write_bytes(b'changed')
+                        adapter.restore(archive)
+                        self.assertEqual(dest.read_bytes(), b'original')
+                        self.assertTrue(list(dest.parent.glob(dest.name + '.backup-*')))
+                        with self.assertRaisesRegex(ValueError, 'format'):
+                            self.resolve(context, replace(identity, format='unknown'))
+
+    def test_append_override_session_layers_and_launch_cwd(self):
+        core, row = next((c, r) for c, r in retroarch_saves.CORE_EVIDENCE.items()
+                         if r['savestate'] == 'true')
+        context, identity = self.inputs(core, row['systems'][0])
+        append = self.app / 'launch.cfg'
+        append.write_text('savestate_directory = "./appended"\n'
+                          'rgui_config_directory = ":/overrides"\n', encoding='utf-8')
+        folder = self.app / 'overrides' / 'Actual library name'
+        folder.mkdir(parents=True)
+        (folder / 'Actual library name.cfg').write_text(
+            'sort_savestates_enable = "true"\n', encoding='utf-8')
+        (folder / (context.system + '.cfg')).write_text(
+            'sort_savestates_by_content_enable = "true"\n', encoding='utf-8')
+        (folder / 'Game (USA).cfg').write_text(
+            'savestate_directory = ":/game-specific"\n', encoding='utf-8')
+        before = self.config.read_bytes()
+        paths = self.resolve(context, identity, append_configs=(append,))
+        self.assertEqual(paths['payload'], self.app / 'game-specific' / context.system
+                         / 'Actual library name' / 'Game (USA).state42')
+        paths = self.resolve(context, identity, append_configs=(append,),
+                             session={'savestate_directory': './session'})
+        self.assertEqual(paths['payload'], self.app / 'session' / context.system
+                         / 'Actual library name' / 'Game (USA).state42')
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_unknown_directories_never_fall_back_to_profile_or_another_installation(self):
+        context, identity = self.inputs('81', 'zx81')
+        self.config.write_text('savestate_directory = ""\n', encoding='utf-8')
+        with self.assertRaisesRegex(NotImplementedError, 'directory is unknown'):
+            self.resolve(context, identity)
+        with self.assertRaisesRegex(ValueError, 'installation'):
+            self.resolve(context, replace(identity, installation_id='other'))
+        with self.assertRaisesRegex(ValueError, 'member'):
+            self.resolve(context, replace(identity, member='zx81/Other.rom'))
+
+    def test_every_variant_refuses_shared_storage_and_unresolved_subsystems(self):
+        for core, row in retroarch_saves.CORE_EVIDENCE.items():
+            for system in row['systems']:
+                context, identity = self.inputs(core, system)
+                with self.subTest(core=core, system=system):
+                    with self.assertRaisesRegex(NotImplementedError, 'format-aware'):
+                        self.resolve(context, identity, subsystem=True)
+                    with self.assertRaisesRegex(NotImplementedError, 'format-aware'):
+                        retroarch_saves.resolve_core_artifacts(
+                            self.profile, context, identity, config_file=self.config,
+                            core_name='Actual library name', exclusive=False)
 
 
 if __name__ == '__main__':
