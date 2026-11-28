@@ -9,6 +9,7 @@ from .save_adapters import FileSaveAdapter, portable_member, replace_artifacts
 # Source/format evidence is recorded in docs/windows/status/core-b2-evidence.md.
 # These are opt-in file contracts, not installed-core or cross-OS support claims.
 CORE_FILE_POLICIES = {
+    'fbalpha': ('FB Alpha', ('cave', 'cps1', 'cps2', 'cps3', 'fbneo', 'neogeo'), (), True),
     'fbalpha2012': ('FB Alpha 2012', ('cave', 'cps1', 'cps2', 'cps3', 'fbneo'), (), True),
     'fbalpha2012_cps1': ('FB Alpha 2012 CPS-1', ('cps1',), (), True),
     'fbalpha2012_cps2': ('FB Alpha 2012 CPS-2', ('cps2',), (), True),
@@ -43,7 +44,7 @@ CORE_FILE_POLICIES = {
                              ('megacd', 'megadrive', 'megadrive-msu'),
                              {'megacd': ('brm',), 'megadrive': ('srm',),
                               'megadrive-msu': ('srm',)}, True),
-    'geolith': ('Geolith', ('neogeo',), (), True),
+    'geolith': ('Geolith', ('neogeo',), ('nv', 'srm'), True),
     'gpsp': ('gpSP', ('gba',), ('srm',), True),
     'gw': ('GW', ('gw', 'lcdgames'), (), False),
     'handy': ('Handy', ('lynx',), (), True),
@@ -57,6 +58,17 @@ CORE_FILE_OPTION_REQUIREMENTS = {
 _SHARED_BRAM_STEM = re.compile(
     r'(?:scd_[uej]|(?:.*_)?(?:128kbit|256kbit|512kbit|1mbit|2mbit|4mbit)_cart)',
     re.IGNORECASE)
+
+CORE_NATIVE_SAVE_LIMITS = {
+    'geolith': (('.neo',), 127, 291),
+}
+
+CORE_CUSTOM_SAVE_REASONS = {
+    'freej2me': 'Java RMS uses freej2me/rms/<MIDlet-1 name without colons>/<record store>; '
+               'suite-name collisions require ownership evidence and a record-store adapter',
+    'frodo': 'D64 sectors are written to the mounted image itself; '
+             'shared disk media needs a format-aware adapter',
+}
 
 
 def core_file_capability(core, system, kind, format, core_options=None):
@@ -78,7 +90,8 @@ def core_file_capability(core, system, kind, format, core_options=None):
         formats = policy[2].get(system, ()) if isinstance(policy[2], dict) else policy[2]
         if format not in formats:
             return Capability('unsupported', 'automated',
-                              'No exclusive file contract; shared/custom storage needs a format-aware adapter')
+                              CORE_CUSTOM_SAVE_REASONS.get(
+                                  core, 'No exclusive file contract; shared/custom storage needs a format-aware adapter'))
         requirement = CORE_FILE_OPTION_REQUIREMENTS.get((core, system, format))
         if requirement:
             key, value = requirement
@@ -100,6 +113,13 @@ def core_artifact_name(core, system, content, kind, slot, format, core_options=N
     if kind == 'save':
         if slot != format:
             raise ValueError('Save slot must identify its exact memory component')
+        limits = CORE_NATIVE_SAVE_LIMITS.get(core)
+        if limits:
+            extensions, name_bytes, _ = limits
+            if Path(content).suffix.lower() not in extensions:
+                raise NotImplementedError('Native save contract requires a resolved supported content extension')
+            if len(Path(content).name.encode('utf-8')) > name_bytes:
+                raise ValueError('Native save basename would be truncated by the core')
         if ((core, system, format) in CORE_FILE_OPTION_REQUIREMENTS
                 and _SHARED_BRAM_STEM.fullmatch(stem)):
             raise ValueError('Per-game filename collides with reserved BRAM storage')
@@ -122,7 +142,8 @@ def core_file_adapter(profile, context, identity, config_file, *,
     an inferred archive member or a guessed RetroBat runtime configuration.
     """
     profile.require_connected()
-    if (profile.frontend != 'retrobat' or context.emulator != 'libretro'
+    if (profile.frontend != 'retrobat' or profile.runtime != 'retroarch'
+            or context.emulator != 'libretro'
             or identity.installation_id != profile.id
             or identity.runtime != profile.runtime or identity.core != context.core):
         raise ValueError('Artifact does not match the selected installation/runtime')
@@ -149,6 +170,9 @@ def core_file_adapter(profile, context, identity, config_file, *,
         {'saves': Path(profile.saves), 'states': Path(profile.states)},
         application_dir=application_dir, session=session)
     root = directories['saves' if identity.kind == 'save' else 'states']
+    limits = CORE_NATIVE_SAVE_LIMITS.get(context.core) if identity.kind == 'save' else None
+    if limits and len(str(root / filename).encode('utf-8')) > limits[2]:
+        raise ValueError('Native save destination would be truncated by the core')
     return FileSaveAdapter(identity, root / filename, writing, exclusive=exclusive)
 
 

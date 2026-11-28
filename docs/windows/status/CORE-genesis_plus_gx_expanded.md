@@ -8,6 +8,12 @@ lists this fork, but the [reviewed core-info revision](https://github.com/libret
 has no `genesis_plus_gx_expanded_libretro.info`. Core DLL provenance, source
 revision, library name and expanded/MSU-specific serialization are not
 established. Parent/Wide policies are not silently reused.
+The second pass inspected the [BillyTimeGames expanded candidate](https://github.com/BillyTimeGames/Genesis-Plus-GX-Expanded-Rom-Size/blob/dea3528cc0e3f54098e1fb91e3ae7e0e5d90a590/libretro/libretro.c):
+it names its library `Genesis Plus GX`, exposes frontend SRAM and serialization,
+and uses the parent option prefix. However, no authoritative RetroBat 8.3.1
+build recipe or DLL/source linkage was found tying this candidate to the
+manifest alias. A similarly named repository and third-party mapping are not
+that proof. The exact variant therefore still returns unknown.
 
 | Acceptance item | Status | Evidence / remaining work |
 | --- | --- | --- |

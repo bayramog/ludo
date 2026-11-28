@@ -126,7 +126,27 @@ emulator remain live requirements.
 Batch verification and commit IDs are recorded in the external
 `_logs/core-b2.result.md`; no fixture result closes a live acceptance item.
 
-## Local verification
+## Second-pass source depth
+
+All revisions below were read from public upstream sources on 2026-11-28;
+none is asserted to be the DLL/JAR shipped with RetroBat 8.3.1.
+
+| Core | Pin and source-established facts |
+| --- | --- |
+| Alpha | [libretro/fbalpha `b25b724ba2046f00f6615a6ffd4eed85a7e367a0`](https://github.com/libretro/fbalpha/blob/b25b724ba2046f00f6615a6ffd4eed85a7e367a0/src/burner/libretro/libretro.cpp): `FB Alpha`, frontend serialization, native `fba/<driver>.fs`. Six ordinary state variants settled; driver saves still refused. |
+| Geolith | [libretro entry point `f91bfdee1e821c4078cea68187f72d7ee0f59d1b`](https://github.com/libretro/geolith-libretro/blob/f91bfdee1e821c4078cea68187f72d7ee0f59d1b/libretro/libretro.c) and [native storage](https://github.com/libretro/geolith-libretro/blob/f91bfdee1e821c4078cea68187f72d7ee0f59d1b/src/geo.c): per-content `.nv`/`.srm`/`.mcr`/`.brm`; native NVRAM/cartridge RAM are exclusive file contracts, card containers are not. Filename/destination buffer bounds are enforced by refusal. Cartridge `.neo` only; no CD contract borrowed for `neogeo`. |
+| FreeJ2ME | [core `eb4ac87e9a0b212ba701691eb67ee4892b2b1173`](https://github.com/hex007/freej2me/blob/eb4ac87e9a0b212ba701691eb67ee4892b2b1173/src/libretro/freej2me_libretro.c), [MIDlet loader](https://github.com/hex007/freej2me/blob/eb4ac87e9a0b212ba701691eb67ee4892b2b1173/src/org/recompile/mobile/MIDletLoader.java), [RecordStore](https://github.com/hex007/freej2me/blob/eb4ac87e9a0b212ba701691eb67ee4892b2b1173/src/javax/microedition/rms/RecordStore.java): `freej2me/rms/<MIDlet-1 display name without colons>/<record store>`, with collision risk; explicit unsupported result, not a JAR-stem guess. |
+| Frodo | [core `891d20102a8894dd4fce73fb8bd2f623483fd05f`](https://github.com/libretro/frodo-libretro/blob/891d20102a8894dd4fce73fb8bd2f623483fd05f/libretro/core/libretro.cpp), [D64 drive](https://github.com/libretro/frodo-libretro/blob/891d20102a8894dd4fce73fb8bd2f623483fd05f/Src/1541d64.cpp): mounted image opened `r+b`, write-protected `rb` fallback, in-place sector writes. Shared/multi-title media copying remains refused. |
+| Expanded candidate | [BillyTimeGames `dea3528cc0e3f54098e1fb91e3ae7e0e5d90a590`](https://github.com/BillyTimeGames/Genesis-Plus-GX-Expanded-Rom-Size/blob/dea3528cc0e3f54098e1fb91e3ae7e0e5d90a590/libretro/libretro.c) has SRAM/states and parent library/option names, but no authoritative 8.3.1 alias/build linkage was found. Expanded remains unknown, not silently identified with this candidate. |
+
+The fixture independently records expected library directories instead of
+deriving path expectations from the implementation table. Per-game BRAM options
+are fixture data and exercised by the all-variant save round-trip loop, in
+addition to the negative/shared-storage cases. Production policy remains one
+data-driven table, not duplicated per-emulator adapters. Non-RetroArch runtime
+profiles are refused even if the caller supplies a matching foreign identity.
+
+## First-pass verification (historical)
 
 CPython 3.13.16, macOS arm64 (Darwin 27.2.0), 2026-11-28.
 

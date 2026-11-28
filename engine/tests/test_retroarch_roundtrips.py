@@ -67,8 +67,11 @@ class CoreFileTests(unittest.TestCase):
                 with self.subTest(issue=issue, system=system):
                     saves = row.get('save_overrides', {}).get(system, row['saves'])
                     for format in saves:
-                        adapter = self.adapter(row['core'], system, 'save', format, format)
-                        expected = self.saves / retroarch_saves.CORE_FILE_POLICIES[row['core']][0]
+                        adapter = self.adapter(
+                            row['core'], system, 'save', format, format,
+                            row.get('save_options', {}).get(system),
+                            row.get('content_name', 'Game (USA).rom'))
+                        expected = self.saves / row['library']
                         self.assertEqual(adapter.path, expected / f'Game (USA).{format}')
                         adapter.path.parent.mkdir(parents=True, exist_ok=True)
                         adapter.path.write_bytes(b'emulator-specific opaque fixture')
@@ -104,7 +107,7 @@ class CoreFileTests(unittest.TestCase):
                         adapter.path.write_bytes(b'new local state')
                         adapter.restore(archive)
                         self.assertEqual(adapter.path.read_bytes(), b'state')
-                    for format in ('srm', 'rtc', 'srm2', 'fs', 'nv', 'mcr', 'brm',
+                    for format in ('srm', 'rtc', 'srm2', 'fs', 'nv', 'mcr', 'brm', 'rms', 'd64',
                                    'memcard', 'hdd', 'nand', 'container', 'unknown'):
                         if format in saves:
                             continue
@@ -171,6 +174,11 @@ class CoreFileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'format-aware'):
             retroarch_saves.core_file_adapter(
                 self.profile, context, adapter.identity, self.cfg, application_dir=self.root)
+        with self.assertRaisesRegex(ValueError, 'installation/runtime'):
+            retroarch_saves.core_file_adapter(
+                replace(self.profile, runtime='other-runtime'), context,
+                replace(adapter.identity, runtime='other-runtime'),
+                self.cfg, application_dir=self.root, exclusive=True)
         foreign = self.root / 'other-install'
         foreign.mkdir()
         other_cfg = foreign / 'retroarch.cfg'
@@ -179,6 +187,43 @@ class CoreFileTests(unittest.TestCase):
             retroarch_saves.core_file_adapter(
                 replace(self.profile, root=str(foreign)), context, adapter.identity,
                 self.cfg, application_dir=self.root, exclusive=True)
+
+    def test_geolith_native_saves_refuse_ambiguous_or_truncated_names(self):
+        for content in ('Game.zip', 'Game.chd', 'A' * 124 + '.neo',
+                        '\u00e9' * 62 + '.neo'):
+            with self.subTest(content=content):
+                with self.assertRaises((NotImplementedError, ValueError)):
+                    self.adapter('geolith', 'neogeo', 'save', 'nv', 'nv',
+                                 content_name=content)
+        adapter = self.adapter('geolith', 'neogeo', 'save', 'nv', 'nv',
+                               content_name='A' * 123 + '.neo')
+        self.assertEqual(adapter.path.name, 'A' * 123 + '.nv')
+        self.assertFalse(adapter.path.exists())
+        deep = self.root / ('d' * 170)
+        self.cfg.write_text(f'savefile_directory = "{deep}"\n', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'destination would be truncated'):
+            self.adapter('geolith', 'neogeo', 'save', 'srm', 'srm',
+                         content_name='Game.neo')
+        self.assertFalse(deep.exists())
+
+    def test_known_custom_containers_are_refused_without_touching_native_storage(self):
+        for core, system, format, native, reason in (
+                ('freej2me', 'j2me', 'rms',
+                 self.saves / 'FreeJ2ME' / 'freej2me' / 'rms' / 'Same Suite' / 'progress',
+                 'suite-name collisions'),
+                ('frodo', 'c64', 'd64', self.roms / 'c64' / 'Mounted.d64',
+                 'mounted image itself'),
+                ('geolith', 'neogeo', 'mcr', self.saves / 'Geolith' / 'Game (USA).mcr',
+                 'format-aware')):
+            with self.subTest(core=core):
+                native.parent.mkdir(parents=True, exist_ok=True)
+                native.write_bytes(b'unrelated native progress')
+                capability = retroarch_saves.core_file_capability(core, system, 'save', format)
+                self.assertEqual(capability.state, 'unsupported')
+                self.assertIn(reason, capability.reason)
+                with self.assertRaises(NotImplementedError):
+                    self.adapter(core, system, 'save', format, format)
+                self.assertEqual(native.read_bytes(), b'unrelated native progress')
 
     def test_system_generated_roots_and_session_relocation_for_every_variant(self):
         for row in self.fixture.values():
@@ -233,7 +278,7 @@ class CoreFileTests(unittest.TestCase):
             core = row['core']
             if core not in retroarch_saves.CORE_FILE_POLICIES:
                 continue
-            library = retroarch_saves.CORE_FILE_POLICIES[core][0]
+            library = row['library']
             folder = self.root / 'config' / library
             folder.mkdir(parents=True, exist_ok=True)
             (folder / 'Game (USA).cfg').write_text(
