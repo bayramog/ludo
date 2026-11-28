@@ -18,6 +18,12 @@ ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / 'scripts' / 'test-platforms.json'
 OUTPUT_LIMIT = 64 * 1024
 REPORT_LIMIT = 256 * 1024
+# Exact first token of a one-line probe record, never matched as a substring
+# of an arbitrary skip reason. Emitted by engine/tests/link_support.py only
+# after a real WinError 1314 on file-symlink creation.
+LINK_PROBE_SKIP_MARKER = 'LUDO_LINK_PROBE_WINERROR_1314'
+_LINK_PROBE_SKIP_LINE = re.compile(
+    rf'^{re.escape(LINK_PROBE_SKIP_MARKER)} ([A-Za-z_][A-Za-z0-9_.]*)$')
 
 
 def select_tests(suite, patterns=(), native=False, *, root=ROOT, manifest=MANIFEST):
@@ -99,6 +105,7 @@ def scan_engine_output(stream):
     """Count the whole stream without retaining huge fixture byte dumps."""
     counts = dict.fromkeys(engine_evidence('').keys(), 0)
     explicit_failure = False
+    allowed_skips = []
     stream.seek(0)
     start_of_line = True
     while chunk := stream.readline(OUTPUT_LIMIT):
@@ -107,8 +114,11 @@ def scan_engine_output(stream):
             for key, value in engine_evidence(text).items():
                 counts[key] += value
             explicit_failure |= bool(re.match(r'^(?:FAIL|FAILED)(?:\s|\(|$)', text))
+            line = text.splitlines()[0] if text else ''
+            if match := _LINK_PROBE_SKIP_LINE.fullmatch(line):
+                allowed_skips.append(match.group(1))
         start_of_line = chunk.endswith(b'\n')
-    return counts, explicit_failure
+    return counts, explicit_failure, allowed_skips
 
 
 def configure_output():
@@ -325,7 +335,8 @@ def run_child(command, cwd, profile, *, kind='engine', timeout=300, junit=None,
                         job.close()
             started.unlink(missing_ok=True)
         if kind == 'engine':
-            evidence, explicit_failure = scan_engine_output(stream)
+            evidence, explicit_failure, allowed_skips = scan_engine_output(stream)
+            result['allowed_skips'] = allowed_skips
         stream.seek(0, 2)
         result['output_bytes'] = size = stream.tell()
         stream.seek(max(0, size - OUTPUT_LIMIT))
@@ -334,6 +345,7 @@ def run_child(command, cwd, profile, *, kind='engine', timeout=300, junit=None,
     if kind == 'engine':
         meaningful = any(evidence[k] for k in ('unittest_cases', 'ok_lines', 'completion_markers'))
         skipped = evidence['skipped']
+        unexpected_skip = skipped != len(result['allowed_skips'])
     else:
         evidence = {'tests': 0, 'failures': 0, 'errors': 0, 'skipped': 0}
         result['failed_tests'] = []
@@ -360,6 +372,7 @@ def run_child(command, cwd, profile, *, kind='engine', timeout=300, junit=None,
             result['failure'] = result['failure'] or 'missing_test_report'
         meaningful = evidence['tests'] > 0
         skipped = evidence['skipped']
+        unexpected_skip = skipped != 0
         explicit_failure = evidence['failures'] + evidence['errors'] > 0
         if expected_files:
             result['file_evidence'] = {}
@@ -386,7 +399,7 @@ def run_child(command, cwd, profile, *, kind='engine', timeout=300, junit=None,
             result['failure'] = 'test_failure'
         elif not meaningful:
             result['failure'] = 'zero_tests'
-        elif skipped:
+        elif unexpected_skip:
             result['failure'] = 'unexpected_skip'
         elif file_failure:
             result['failure'] = file_failure
@@ -408,7 +421,7 @@ def new_report(suite):
     return {'schema': 1, 'suite': suite, 'commit': sha, 'os': platform.system(),
             'os_release': platform.release(), 'os_version': platform.version(),
             'machine': platform.machine(), 'python': platform.python_version(),
-            'selected_files': 0, 'excluded': {}, 'results': []}
+            'selected_files': 0, 'excluded': {}, 'allowed_skips': [], 'results': []}
 
 
 def save_report(report, destination):
@@ -463,8 +476,19 @@ def run_suite(suite, patterns=(), native=False, report_dir=None, timeout=300):
                     print(f'  {name}: {counts["collected"]} collected, '
                           f'{counts["executed"]} executed', flush=True)
         failures = sum(r['status'] != 'passed' for r in report['results'])
+        report['allowed_skips'] = [
+            {'file': result['files'][0], 'test': test_id,
+             'reason': LINK_PROBE_SKIP_MARKER}
+            for result in report['results']
+            for test_id in result.get('allowed_skips', ())
+        ]
+        for item in report['allowed_skips']:
+            print(f'ALLOWED_SKIP {suite}/{item["file"]}::{item["test"]}: '
+                  f'{item["reason"]}', flush=True)
+        extra = (f', {len(report["allowed_skips"])} allowed link-probe skips'
+                 if report['allowed_skips'] else '')
         print(f'{suite}: {len(files)} files, {failures} failed groups, '
-              f'{len(report["excluded"])} documented exclusions', flush=True)
+              f'{len(report["excluded"])} documented exclusions{extra}', flush=True)
         report['status'] = 'failed' if failures else 'passed'
         return 1 if failures else 0
     except (ValueError, OSError, KeyError) as error:

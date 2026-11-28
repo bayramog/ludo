@@ -15,8 +15,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from test_support import (ROOT, OUTPUT_LIMIT, REPORT_LIMIT, engine_evidence,
-                          fixture_environment, run_child, save_report, select_tests, WindowsJob)
+from test_support import (ROOT, OUTPUT_LIMIT, REPORT_LIMIT, LINK_PROBE_SKIP_MARKER,
+                          engine_evidence, fixture_environment, run_child, save_report,
+                          select_tests, WindowsJob)
 
 
 class RunnerTests(unittest.TestCase):
@@ -268,6 +269,93 @@ class Tests(unittest.TestCase):
 unittest.main()
 ''')
         self.assertEqual(result['failure'], 'unexpected_skip')
+
+    def test_unrelated_skip_still_fails_the_runner(self):
+        # A skip whose message talks about WinError 1314, but is not the
+        # exact one-line probe record, must still fail the suite.
+        result = self.child(f'''import unittest
+class Tests(unittest.TestCase):
+    def test_ok(self):
+        pass
+    def test_other(self):
+        self.skipTest('no file symlink: WinError 1314 / {LINK_PROBE_SKIP_MARKER}')
+unittest.main()
+''')
+        self.assertEqual(result['failure'], 'unexpected_skip')
+        self.assertEqual(result['evidence']['skipped'], 1)
+        self.assertEqual(result['allowed_skips'], [])
+
+    def test_link_probe_skip_is_allowed_when_the_exact_record_is_emitted(self):
+        result = self.child(f'''import unittest
+print('{LINK_PROBE_SKIP_MARKER} __main__.Tests.test_link')
+class Tests(unittest.TestCase):
+    def test_ok(self):
+        pass
+    def test_link(self):
+        self.skipTest('{LINK_PROBE_SKIP_MARKER}')
+unittest.main()
+''')
+        self.assertEqual(result['status'], 'passed')
+        self.assertIsNone(result['failure'])
+        self.assertEqual(result['evidence']['skipped'], 1)
+        self.assertEqual(result['allowed_skips'], ['__main__.Tests.test_link'])
+
+    def test_link_probe_marker_as_a_substring_is_not_allowed(self):
+        result = self.child(f'''import unittest
+print('note {LINK_PROBE_SKIP_MARKER} __main__.Tests.test_link')
+print('{LINK_PROBE_SKIP_MARKER} __main__.Tests.test_link extra')
+class Tests(unittest.TestCase):
+    def test_link(self):
+        self.skipTest('{LINK_PROBE_SKIP_MARKER}')
+unittest.main()
+''')
+        self.assertEqual(result['failure'], 'unexpected_skip')
+        self.assertEqual(result['allowed_skips'], [])
+
+    def test_unrelated_skip_still_fails_alongside_an_allowed_probe_skip(self):
+        result = self.child(f'''import unittest
+print('{LINK_PROBE_SKIP_MARKER} __main__.Tests.test_link')
+class Tests(unittest.TestCase):
+    def test_link(self):
+        self.skipTest('{LINK_PROBE_SKIP_MARKER}')
+    def test_other(self):
+        self.skipTest('fixture')
+unittest.main()
+''')
+        self.assertEqual(result['failure'], 'unexpected_skip')
+        self.assertEqual(result['evidence']['skipped'], 2)
+        self.assertEqual(result['allowed_skips'], ['__main__.Tests.test_link'])
+
+    def test_link_probe_emits_the_exact_marker_only_after_winerror_1314(self):
+        stdout = io.StringIO()
+        sys.path.insert(0, str(ROOT / 'engine' / 'tests'))
+        from link_support import make_link
+
+        class Probe(unittest.TestCase):
+            def runTest(self):
+                pass
+
+        probe = Probe()
+        link, target = self.root / 'link', self.root / 'target'
+        denied = OSError(1314, 'privilege not held')
+        denied.winerror = 1314
+        with patch('link_support.os.name', 'nt'), \
+                patch.object(Path, 'symlink_to', side_effect=denied), \
+                patch('sys.stdout', stdout):
+            with self.assertRaises(unittest.SkipTest) as caught:
+                make_link(probe, link, target)
+        self.assertEqual(str(caught.exception), LINK_PROBE_SKIP_MARKER)
+        self.assertEqual(stdout.getvalue(), f'{LINK_PROBE_SKIP_MARKER} {probe.id()}\n')
+
+        other = OSError(5, 'access denied')
+        other.winerror = 5
+        stdout = io.StringIO()
+        with patch('link_support.os.name', 'nt'), \
+                patch.object(Path, 'symlink_to', side_effect=other), \
+                patch('sys.stdout', stdout):
+            with self.assertRaises(OSError):
+                make_link(probe, link, target)
+        self.assertEqual(stdout.getvalue(), '')
 
     def test_unclassified_and_missing_files_fail(self):
         manifest = self.inventory()

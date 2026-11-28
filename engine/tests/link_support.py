@@ -9,6 +9,12 @@ Windows CI with Developer Mode still runs every symlink assertion.
 """
 import os
 from pathlib import Path
+import sys
+
+_SCRIPTS = Path(__file__).resolve().parents[2] / 'scripts'
+if str(_SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS))
+from test_support import LINK_PROBE_SKIP_MARKER
 
 SYMLINK_PRIVILEGE_NOT_HELD = 1314
 
@@ -26,5 +32,7 @@ def make_link(test, link, target, *, directory=False):
         import _winapi
         _winapi.CreateJunction(str(target.absolute()), str(link))
         return 'junction'
-    test.skipTest('file symlink creation unavailable here (WinError 1314: no '
-                  'SeCreateSymbolicLinkPrivilege/Developer Mode); runs where links can be created')
+    # Reason is exactly the marker. The runner accepts only this skip, and
+    # only when this exact one-line record is also printed (after WinError 1314).
+    print(f'{LINK_PROBE_SKIP_MARKER} {test.id()}', flush=True)
+    test.skipTest(LINK_PROBE_SKIP_MARKER)
