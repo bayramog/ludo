@@ -98,3 +98,10 @@ Three things to know:
 
 One tag builds both artifacts, always at the same version. That is enforced
 rather than agreed, and [RELEASING.md](RELEASING.md) explains why.
+
+## Windows fork program
+
+The Windows 11 x64 target is not a runtime support announcement. Follow the
+[fork support and evidence policy](docs/windows/README.md) for scope, deferred
+lifetime decisions, acceptance records and baseline verification. Existing
+Linux desktop and Decky contracts remain in force.

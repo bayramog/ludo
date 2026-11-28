@@ -1,5 +1,10 @@
 # Releasing Ludo
 
+The fork's Windows 11 x64 integration is preparatory, not an additional release
+artifact or support claim. Its [support and evidence policy](docs/windows/README.md)
+requires packaging, updater and live acceptance gates before Windows publication.
+The existing artifact/version contract below is unchanged.
+
 One release carries **three** artifacts, built from the same tag:
 
 | Front-end | Asset | Consumed by |
