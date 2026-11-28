@@ -9,6 +9,13 @@ and writes `[Core] SaveStatePath=<effective saves>/n64/state` and
 `SaveSRAMPath=<effective saves>/n64/sram`; it enables `AutoStateSlotIncrement`.
 Directory names do not establish native ROM-header naming, controller Pak
 ownership or codec compatibility with other Mupen-derived runtimes.
+During the second pass the formerly authoritative
+[`simple64/simple64`](https://github.com/simple64/simple64) and
+`simple64/mupen64plus-core` public source URLs returned HTTP 404.
+Search-indexed archival descriptions are not substitutes for a versioned native
+source snapshot. The pinned launcher facts above remain valid; unrelated current
+Mupen/RMG/Gopher64 naming is not silently treated as evidence for the installed
+simple64 fork. Exact naming/slots/ownership therefore remain unknown.
 
 | Acceptance item | Status | Evidence / remaining work |
 | --- | --- | --- |

@@ -215,15 +215,16 @@ class RetroBatEvidenceTests(unittest.TestCase):
         adapter.pack(pack)
         adapter.path.unlink()
         adapter.path.parent.rmdir()
-        shared = self.root / 'shared'
-        shared.mkdir()
-        unrelated = shared / adapter.path.name
+        adapter.path.parent.mkdir()
+        unrelated = adapter.path
         unrelated.write_bytes(b'unrelated')
-        adapter.path.parent.symlink_to(shared, target_is_directory=True)
-        for operation in (adapter.discover, lambda: adapter.pack(pack),
-                          lambda: adapter.restore(pack), self.adapter):
-            with self.assertRaisesRegex(ValueError, 'Linked storage'):
-                operation()
+        # Model a retargeted directory/reparse point without symlink privileges.
+        with patch.object(retrobat_saves, '_is_link',
+                          side_effect=lambda path: path == adapter.path.parent or A._is_link(path)):
+            for operation in (adapter.discover, lambda: adapter.pack(pack),
+                              lambda: adapter.restore(pack), self.adapter):
+                with self.assertRaisesRegex(ValueError, 'Linked storage'):
+                    operation()
         self.assertEqual(unrelated.read_bytes(), b'unrelated')
 
     def native_adapter(self, emulator, system, version, kind, slot, format, native_name=None,
