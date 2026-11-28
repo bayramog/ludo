@@ -31,6 +31,8 @@ export type LaunchSpec = {
   args?: string;
 };
 
+export type UpdateStrategy = "appimage" | "windows-installer" | "manual" | "decky";
+
 /**
  * What this shell can do that another might not.
  *
@@ -46,6 +48,8 @@ export type HostCapabilities = {
    * loader swaps the code in place and no restart is involved.
    */
   selfUpdate: boolean;
+  /** Update mechanisms this shell can dispatch; deployment selects one. */
+  updateStrategies: readonly UpdateStrategy[];
 
   /**
    * The UI can quit the whole application. True in a standalone window; false

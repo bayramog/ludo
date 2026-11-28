@@ -387,3 +387,65 @@ describe("rendering with a populated library", { skip: SKIP }, () => {
     });
   }
 });
+
+describe("update strategies", () => {
+  let browser;
+  before(async () => {
+    assert.ok(playwright && distIsBuilt(), "update dispatch requires Chromium and the built UI");
+    browser = await launchBrowser(playwright);
+  });
+  after(async () => { await browser?.close(); });
+
+  for (const strategy of ["appimage", "windows-installer", "manual"]) {
+    test(`built Settings dispatches ${strategy} without direct AppImage RPC`, async () => {
+      const srv = await startServer({ fixtures: {
+        check_for_update: {
+          success: true, available: true, current: "1.0.0", latest: "1.1.0",
+          channel: "stable", strategy, repository: "bayramog/ludo",
+          url: "https://github.com/bayramog/ludo/releases/download/v1.1.0/artifact",
+          asset_name: "artifact", release_page: "https://github.com/bayramog/ludo/releases/tag/v1.1.0",
+        },
+        download_update: { success: true, path: "fixture-update" },
+        apply_update: strategy === "windows-installer"
+          ? { success: true, installer_started: true, backup_path: "fixture-backup" }
+          : { success: true, restart_required: true },
+      } });
+      const context = await browser.newContext();
+      await context.addInitScript(() => {
+        window.__shellCalls = [];
+        window.__externalUrls = [];
+        window.open = (url) => { window.__externalUrls.push(url); return null; };
+        window.__rommDesktop = {
+          quit: () => window.__shellCalls.push("quit"),
+          restart: () => window.__shellCalls.push("restart"),
+        };
+      });
+      const r = await openRoute(context, srv.origin, "/romm-sync-settings");
+      try {
+        await r.activateText(strategy === "manual" ? "Manual update to v1.1.0" : "Install v1.1.0");
+        assert.deepEqual(r.errors, []);
+        assert.ok((await r.probe()).text.includes("Release source: bayramog/ludo"));
+        assert.ok(!srv.calls.includes("apply_appimage_update"));
+        if (strategy === "manual") {
+          assert.ok(!srv.calls.includes("download_update"));
+          assert.ok(!srv.calls.includes("apply_update"));
+          assert.ok((await r.probe()).text.includes("Keep the old folder for rollback"));
+          await r.activateText("Open this release for the portable ZIP");
+          assert.deepEqual(await r.page.evaluate(() => window.__externalUrls),
+            ["https://github.com/bayramog/ludo/releases/tag/v1.1.0"]);
+        } else {
+          assert.ok(srv.calls.includes("download_update"));
+          assert.ok(srv.calls.includes("apply_update"));
+          await r.activateText(strategy === "appimage"
+            ? "Restart to finish updating" : "Close Ludo to finish installing");
+          assert.deepEqual(await r.page.evaluate(() => window.__shellCalls),
+            [strategy === "appimage" ? "restart" : "quit"]);
+        }
+      } finally {
+        await r.close();
+        await context.close();
+        await srv.close();
+      }
+    });
+  }
+});

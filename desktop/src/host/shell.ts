@@ -99,6 +99,13 @@ const capabilities: HostCapabilities = {
   get selfUpdate() {
     return !!bridge()?.restart;
   },
+  get updateStrategies() {
+    return [
+      "manual" as const,
+      ...(bridge()?.restart ? ["appimage" as const] : []),
+      ...(bridge()?.quit ? ["windows-installer" as const] : []),
+    ];
+  },
   get exit() {
     return !!bridge()?.quit;
   },
