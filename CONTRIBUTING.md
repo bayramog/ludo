@@ -82,6 +82,11 @@ Three things to know:
   asset that stopped being packaged, shows up as a page that draws a header and
   nothing else — which a build and a typecheck both pass through happily.
 
+For Windows/Linux compatibility baselines, see
+[docs/windows/BASELINE.md](docs/windows/BASELINE.md). Its collector retains exact
+commit/runtime identities, logs and distinct test counts, without treating
+hosted runners or browser fixtures as live Windows 11/Steam Deck acceptance.
+
 ## Conventions
 
 - **Commits** follow Conventional Commits with a scope naming the area:

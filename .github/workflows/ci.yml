@@ -16,6 +16,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   python:
     name: Python (engine + app)
@@ -35,24 +38,36 @@ jobs:
           # is not on PyPI, so nothing is fetched for it.
           pip install -e 'app[test]'
 
-      # NOT pytest: each file is a standalone script with its own check()
-      # harness, so `pytest engine/tests/` collects nothing and exits 0 -- a
-      # green run that tested absolutely nothing. run.sh is the way in.
-      - name: Engine suite
-        run: engine/tests/run.sh
+      # Wrap the supported runners, not pytest collection of engine scripts.
+      # Retain failures too; a green exit does not override skips/failed files.
+      - name: Engine and backend baseline
+        run: python scripts/compat_baseline.py --suite collector --suite engine --suite app --output compat-evidence/python
 
-      - name: Backend suite
-        working-directory: app
-        run: pytest
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: baseline-python-${{ github.sha }}
+          path: compat-evidence/python/
+          if-no-files-found: error
+          retention-days: 14
 
   desktop:
-    name: Desktop (typecheck + host contract + render)
-    runs-on: ubuntu-latest
+    name: Desktop (${{ matrix.os }}, typecheck + host contract + render)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
       - uses: actions/setup-node@v5
         with:
-          node-version: '20'
+          # Node's test glob expansion is required by npm test on Windows,
+          # where cmd.exe does not expand tests/*.test.mjs.
+          node-version: '26'
           cache: npm
           cache-dependency-path: desktop/package-lock.json
 
@@ -60,42 +75,33 @@ jobs:
         working-directory: desktop
         run: npm ci
 
-      - name: Typecheck
-        working-directory: desktop
-        run: npm run typecheck
-
       # routes.render.test.mjs drives dist/, because dist/ is what ships, and
       # it skips itself when the build or Playwright is missing. Both are
       # provided here so it actually runs; the guard below proves it did.
-      - name: Build the UI
-        working-directory: desktop
-        run: npm run build
-
       - name: Install Chromium
         working-directory: desktop
         run: npx playwright install --with-deps chromium
 
-      - name: Tests
-        working-directory: desktop
-        run: |
-          set -o pipefail
-          npm test 2>&1 | tee test-output.txt
+      # The collector preserves the render-skip gate on both operating systems.
+      - name: Typecheck, built UI and tests
+        run: python scripts/compat_baseline.py --suite desktop --output compat-evidence/desktop
 
-      # A skipped render suite still exits 0. That is the failure mode the
-      # suite exists to prevent, so treat it as a failure here.
-      - name: Fail if the render suite skipped itself
-        working-directory: desktop
-        run: |
-          if grep -qE "skipping render tests|no build at" test-output.txt; then
-            echo "::error::The render suite skipped itself -- it must run in CI."
-            exit 1
-          fi
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: baseline-desktop-${{ matrix.os }}-${{ github.sha }}
+          path: compat-evidence/desktop/
+          if-no-files-found: error
+          retention-days: 14
 
   decky:
-    name: Decky plugin (typecheck)
+    name: Decky plugin (typecheck + build)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
       - uses: pnpm/action-setup@v6
         with:
           version: 10             # same major release.yml builds with
@@ -109,6 +115,13 @@ jobs:
         working-directory: decky_plugin
         run: pnpm install --frozen-lockfile
 
-      - name: Typecheck
-        working-directory: decky_plugin
-        run: pnpm run typecheck
+      - name: Typecheck and build baseline
+        run: python scripts/compat_baseline.py --suite decky --output compat-evidence/decky
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: baseline-decky-${{ github.sha }}
+          path: compat-evidence/decky/
+          if-no-files-found: error
+          retention-days: 14
