@@ -201,6 +201,10 @@ class _Sigil:
         ]
         # Last: whatever the dynamic loader already knows about.
         candidates += ['libsigil.so', 'libsigil.dylib', 'sigil.dll']
+        if os.name == 'nt':
+            # Never resolve Windows dependencies through CWD or global PATH.
+            candidates = ([override] if override else []) + [
+                str(here / 'bin' / f'windows-{machine}' / 'sigil.dll')]
         for name in candidates:
             try:
                 lib = ctypes.CDLL(name)
@@ -229,6 +233,10 @@ class _Sigil:
             log.debug("sigil %s loaded from %s",
                       lib.sigil_version().decode('utf-8', 'replace'), name)
             return
+        log.warning("Sigil is unavailable for %s: reinstall Ludo with its bundled "
+                    "native dependencies, or set LUDO_SIGIL_LIB to a matching "
+                    "build. Untagged ROM identification and save conversion "
+                    "are unavailable.", machine)
 
     @property
     def available(self):
