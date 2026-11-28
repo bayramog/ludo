@@ -50,6 +50,27 @@ are gated on a matching build interpreter and cannot be asserted on macOS.
 
 Windows x64, Python 3.11, Git, CMake and an MSVC x64 developer prompt:
 
+The Python 3.11 pin in `native-deps.yml` is intentional: this is verification
+of one exact, hash-locked payload, not an interpreter-independent version check.
+CPython-specific 3.13 extensions have different filenames, imports and hashes;
+an ABI3 wheel being compatible does not make the entire inventory compatible.
+`verify_windows_native.py` rejects other interpreters before inspecting files.
+Keep Python 3.13 app/engine tests in their own venv. On GameOS, run this payload
+check in a separate 3.11 venv rather than installing the 3.11 lock into `.venv`:
+
+```powershell
+py -3.11 -m venv .venv-native311
+.\.venv-native311\Scripts\python.exe -m pip install --only-binary=:all: --require-hashes -r scripts/windows-native-requirements.txt
+.\.venv-native311\Scripts\python.exe -m pip wheel --no-deps ./engine -w sigil-build/native311-wheels
+.\.venv-native311\Scripts\python.exe -m pip install --no-deps --force-reinstall --find-links sigil-build/native311-wheels romm-sync-engine==0.1.0
+.\.venv-native311\Scripts\python.exe scripts/verify_windows_native.py
+```
+
+This requires an available official CPython 3.11 x64 interpreter (the GameOS
+3.13 NuGet interpreter alone cannot run it). Supporting a different exact
+payload requires a separately reviewed inventory generated from that
+interpreter's wheels; do not substitute paths or bypass hashes.
+
 ```powershell
 python -m pip install --only-binary=:all: --require-hashes -r scripts/windows-native-requirements.txt
 python scripts/build_windows_native.py

@@ -17,6 +17,43 @@ import test_play_sessions as sessions
 
 
 class FixtureTests(unittest.TestCase):
+    def test_bios_save_walk_uses_unprivileged_windows_directory_links(self):
+        import emudeck_fixture
+        import test_bios_readiness_symlinks as bios
+        commands = []
+        aliases = set()
+        original_run = emudeck_fixture.subprocess.run
+        original_is_symlink, original_lstat = Path.is_symlink, Path.lstat
+
+        def junction(command, **kwargs):
+            commands.append(command)
+            self.assertEqual(command[:5], ['cmd.exe', '/d', '/c', 'mklink', '/J'])
+            self.assertTrue(kwargs['check'])
+            self.assertTrue(kwargs['capture_output'])
+            aliases.add(Path(command[5]))
+            if os.name == 'nt':
+                return original_run(command, **kwargs)
+            # A Windows junction is a reparse point, not a symbolic link.
+            Path(command[5]).symlink_to(command[6], target_is_directory=True)
+
+        def is_symlink(path):
+            return False if path in aliases else original_is_symlink(path)
+
+        def lstat(path, *args, **kwargs):
+            info = original_lstat(path, *args, **kwargs)
+            if path in aliases:
+                return types.SimpleNamespace(st_file_attributes=0x400, st_mode=info.st_mode)
+            return info
+
+        bios.FAILURES.clear()
+        with patch.object(emudeck_fixture, 'os', types.SimpleNamespace(name='nt')), \
+                patch.object(emudeck_fixture.subprocess, 'run', side_effect=junction), \
+                patch.object(Path, 'is_symlink', is_symlink), \
+                patch.object(Path, 'lstat', lstat), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(bios.main(), 0, bios.FAILURES)
+        self.assertEqual(len(commands), 2)
+
     def test_blank_card_fixture_survives_a_clock_tick(self):
         import test_pcee2_card as pcee
 

@@ -380,14 +380,37 @@ def test_7z_preserves_runtime_import_paths_without_relaunching_frozen_host(tmp_p
     archive = tmp_path / 'fixture.7z'
     with py7zr.SevenZipFile(archive, 'w') as z:
         z.write(source, 'nested/fixture.bin')
-    monkeypatch.setattr(sys, 'executable', '/not-a-python-interpreter')
-    # Frozen Decky is POSIX-only; Windows still exercises a fresh interpreter.
-    if os.name == 'nt':
-        monkeypatch.setattr(sys, 'executable', os.fspath(Path(sys.prefix) / 'python.exe'))
-    else:
+    # Frozen Decky is POSIX-only; Windows keeps the actual venv interpreter,
+    # which lives in Scripts rather than directly under sys.prefix.
+    if os.name != 'nt':
+        monkeypatch.setattr(sys, 'executable', '/not-a-python-interpreter')
         monkeypatch.setattr(sys, 'frozen', True, raising=False)
     assert archives.extract(archive, tmp_path / 'output')
     assert (tmp_path / 'output/nested/fixture.bin').read_bytes() == b'fixture'
+    assert not list(tmp_path.glob('.ludo-extract-*'))
+
+
+def test_7z_worker_uses_parent_interpreter_and_text_arguments(tmp_path, monkeypatch):
+    archive = tmp_path / 'Pok\u00e9mon fixture.7z'
+    with py7zr.SevenZipFile(archive, 'w') as z:
+        z.writestr(b'fixture', 'file')
+    interpreter = sys.executable
+    original = subprocess.Popen
+    commands = []
+    monkeypatch.setattr(sys, 'frozen', False, raising=False)
+
+    def worker(command, **kwargs):
+        commands.append(command)
+        assert command[0] == interpreter
+        assert all(isinstance(arg, str) for arg in command)
+        assert kwargs['env']['PYTHONPATH'].split(os.pathsep) == [
+            str(Path(archives.__file__).resolve().parent.parent), *sys.path]
+        return original(command, **kwargs)
+
+    monkeypatch.setattr(archives.subprocess, 'Popen', worker)
+    assert archives.extract(archive, tmp_path / 'output')
+    assert len(commands) == 1
+    assert (tmp_path / 'output/file').read_bytes() == b'fixture'
     assert not list(tmp_path.glob('.ludo-extract-*'))
 
 
