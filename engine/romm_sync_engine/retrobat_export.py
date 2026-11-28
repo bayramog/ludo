@@ -112,8 +112,8 @@ def frontend_running():
     for process in psutil.process_iter():
         try:
             # psutil caches Windows process names even after exit.
-            if process.name().casefold() in (
-                    "emulationstation.exe", "emulationstation") and process.is_running():
+            if process.is_running() and process.name().casefold() in (
+                    "emulationstation.exe", "emulationstation"):
                 return True
         except psutil.NoSuchProcess:
             continue

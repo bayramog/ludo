@@ -7,6 +7,7 @@ import os
 from pathlib import Path, PureWindowsPath
 import posixpath
 import re
+import stat
 import tempfile
 import uuid
 import xml.etree.ElementTree as ET
@@ -34,9 +35,11 @@ def _hash(data):
 
 
 def _read(path):
-    if path.is_symlink():
-        raise ValueError(f'Symlink metadata destination is not supported: {path.name}')
     try:
+        info = path.lstat()
+        if (stat.S_ISLNK(info.st_mode)
+                or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise ValueError(f'Symlink/junction metadata destination is not supported: {path.name}')
         return path.read_bytes()
     except FileNotFoundError:
         return None

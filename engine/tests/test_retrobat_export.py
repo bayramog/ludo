@@ -401,6 +401,14 @@ class RetroBatExportTests(unittest.TestCase):
         with patch.object(export.psutil, "process_iter", return_value=[process]):
             self.assertFalse(self.frontend_guard())
 
+    def test_exited_process_with_cached_frontend_name_does_not_block_export(self):
+        process = Mock()
+        process.is_running.return_value = False
+        process.name.return_value = "EmulationStation.EXE"
+        with patch.object(export.psutil, "process_iter", return_value=[process]):
+            self.assertFalse(self.frontend_guard())
+        process.name.assert_not_called()
+
     def test_native_frontend_process_blocks_export_until_exit(self):
         if os.name == "nt":
             original = Path(os.environ["SystemRoot"]) / "System32" / "ping.exe"
