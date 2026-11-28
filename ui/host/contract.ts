@@ -64,6 +64,8 @@ export type HostCapabilities = {
    * inside a plugin host, where quitting would mean closing someone else's app.
    */
   exit: boolean;
+  /** Optional per-user login startup, owned by the shell. */
+  loginAutostart: boolean;
 
   /**
    * Steam library tiles are created by writing `shortcuts.vdf` (which needs a
@@ -115,6 +117,9 @@ export type HostApp = {
   reloadBackend(): void;
   /** How to start this shell again, or null if it cannot be determined. */
   launchSpec(): LaunchSpec | null;
+  /** Unavailable shells reject; callers gate on capabilities.loginAutostart. */
+  getOpenAtLogin(): Promise<boolean>;
+  setOpenAtLogin(enabled: boolean): Promise<boolean>;
 };
 
 /**

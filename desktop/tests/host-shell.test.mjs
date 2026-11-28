@@ -83,6 +83,26 @@ async function loadShell(entry, { deckyUi } = {}) {
 const DESKTOP = "desktop/src/host/shell.ts";
 const DECKY = "decky_plugin/src/host/shell.ts";
 
+test("login startup is capability-gated, forwards persistence and rejects unavailable hosts", async () => {
+  let enabled = false;
+  globalThis.window = { __rommDesktop: {
+    loginAutostart: true,
+    getOpenAtLogin: async () => enabled,
+    setOpenAtLogin: async value => { enabled = value; return value; },
+  } };
+  const { host } = await loadShell(DESKTOP);
+  assert.equal(host.capabilities.loginAutostart, true);
+  assert.equal(await host.app.getOpenAtLogin(), false);
+  assert.equal(await host.app.setOpenAtLogin(true), true);
+  assert.equal(await host.app.getOpenAtLogin(), true);
+  globalThis.window = {};
+  assert.equal(host.capabilities.loginAutostart, false);
+  await assert.rejects(host.app.getOpenAtLogin(), /unavailable/);
+  const decky = (await loadShell(DECKY, { deckyUi: true })).host;
+  assert.equal(decky.capabilities.loginAutostart, false);
+  await assert.rejects(decky.app.setOpenAtLogin(true), /unavailable/);
+});
+
 for (const failure of [false, true]) {
   test(`decky: loader ${failure ? "rejection" : "completion"} releases listeners without duplicate installs`, async () => {
     const events = new Map();

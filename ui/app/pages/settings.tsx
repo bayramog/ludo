@@ -356,6 +356,37 @@ type ActivityEvent = { kind: string, title: string, detail: string, timestamp: n
 // every section below it down — a visible redraw. Start from this instead.
 let _activityCache: ActivityEvent[] = [];
 
+function LoginStartupSection() {
+  const [enabled, setEnabled] = useState(false);
+  const [busy, setBusy] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let alive = true;
+    host.app.getOpenAtLogin().then(value => {
+      if (alive) { setEnabled(value); setBusy(false); }
+    }).catch(reason => {
+      console.error('Failed to read login startup:', reason);
+      if (alive) setError('Could not read login startup setting');
+    });
+    return () => { alive = false; };
+  }, []);
+  return <V2SettingsSection title="Startup">
+    <V2SettingsRow title="Start at login" disabled={busy}
+      subtitle={error || "Keep Ludo in the tray for your user session. Off by default."}
+      right={<V2Switch checked={enabled} />}
+      onClick={async () => {
+        if (busy) return;
+        setBusy(true);
+        setError(null);
+        try { setEnabled(await host.app.setOpenAtLogin(!enabled)); }
+        catch (reason) {
+          console.error('Failed to set login startup:', reason);
+          setError('Could not save login startup setting');
+        } finally { setBusy(false); }
+      }} />
+  </V2SettingsSection>;
+}
+
 export function RecentActivitySection() {
   const [events, setEventsState] = useState<ActivityEvent[]>(_activityCache);
   const setEvents = (e: ActivityEvent[]) => { _activityCache = e; setEventsState(e); };
@@ -1237,6 +1268,7 @@ export function SettingsPage() {
 
       <RemovedFromRomMSection />
 
+      {host.capabilities.loginAutostart && <LoginStartupSection />}
       <V2SettingsSection title="Gameplay">
         <div style={{
           borderRadius: V2.radiusCard, background: V2.surface,

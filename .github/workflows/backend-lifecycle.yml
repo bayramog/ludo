@@ -67,7 +67,14 @@ jobs:
         run: python -m pytest -q app/tests/test_rpc_io.py app/tests/test_windows_lifetime.py app/tests/test_device_installs.py app/tests/test_autosync_restart.py
       - name: Shell launch, output, stale timers and bounded quit
         working-directory: desktop
-        run: node --test tests/backend-env.test.mjs tests/backend-lifecycle.test.mjs
+        run: node --test tests/backend-env.test.mjs tests/backend-lifecycle.test.mjs tests/tray-lifetime.test.mjs tests/host-shell.test.mjs
+      - name: Windows real Electron tray/session lifetime
+        if: runner.os == 'Windows'
+        working-directory: desktop
+        run: |
+          npm run typecheck
+          npm run build
+          node --test tests/windows-tray.native.mjs
       - name: Real interpreter launch, Unicode layout, port collision and profile restart
         working-directory: desktop
         run: node --test tests/backend.native.mjs

@@ -1,10 +1,10 @@
 // Ludo — Electron desktop shell. Linux AppImages and Windows x64 packages.
 // Windows backend lifecycle has native CI fixtures, not device acceptance.
 //
-// Replaces an earlier GTK3/WebKit2GTK shell. Same lifecycle: spawn the
+// Replaces an earlier GTK3/WebKit2GTK shell. Spawn the
 // existing Python backend (backend/server.py) on a free localhost port at launch,
-// load a BrowserWindow at it, and stop the backend cleanly on window close — no
-// background daemon. See desktop/README.md for the architecture.
+// load a BrowserWindow at it. Windows keeps the backend resident in the tray
+// until Quit/session end; Linux still stops on window close.
 //
 // Two deliberate departures from that GTK shell:
 //   • Gamepad input uses Chromium's native Gamepad API (see preload.js), not the
@@ -13,7 +13,7 @@
 //   • No __NV_DISABLE_EXPLICIT_SYNC: that's a WebKitGTK/NVIDIA-Wayland bug and
 //     doesn't apply to Electron's Chromium renderer.
 
-const { app, BrowserWindow, dialog, ipcMain, protocol, net: enet } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, protocol, net: enet, Tray, Menu, powerMonitor } = require("electron");
 const { spawn } = require("child_process");
 const net = require("net");
 const path = require("path");
@@ -21,6 +21,7 @@ const fs = require("fs");
 const { listNativePads } = require("./native-pads.cjs");
 const { startNativeInput } = require("./native-input.cjs");
 const { backendEnv } = require("./backend-env.cjs");
+const { loginSettings } = require("./login-settings.cjs");
 
 // --profile=<name or id> opens that profile whatever Steam account launched us
 // (romm_sync_engine.profiles). The backend reads it as LUDO_PROFILE.
@@ -170,6 +171,9 @@ let backend = null; // the Python child process
 let stopping = null; // shared by profile switch and quit
 let quitting = false;
 let win = null;
+let tray = null;
+let sessionWindow = null;
+let pendingOpen = false;
 let stopNativeInput = null; // teardown for the kernel pad reader (native-input.cjs)
 
 // ── Backend lifecycle ────────────────────────────────────────────────────────
@@ -423,6 +427,7 @@ function createWindow(url, fullscreen) {
   });
 
   win.setMenuBarVisibility(false);
+  if (process.platform === "win32") handleSessionEnd(win);
 
   warnIfSoftwareRendering();
 
@@ -474,6 +479,40 @@ function createWindow(url, fullscreen) {
     if (stopNativeInput) { stopNativeInput(); stopNativeInput = null; }
   });
   win.loadURL(url);
+}
+
+function handleSessionEnd(window) {
+  window.on("query-session-end", event => {
+    event.preventDefault();
+    app.quit();
+  });
+  window.on("session-end", () => app.quit());
+}
+
+function openWindow() {
+  if (quitting) return;
+  if (!appUrl) { pendingOpen = true; return; }
+  if (!win || win.isDestroyed()) createWindow(appUrl, false);
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+}
+
+function createTray() {
+  tray = new Tray(ICON);
+  tray.setToolTip("Ludo");
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: "Open", click: openWindow },
+    { label: "Quit", click: () => app.quit() },
+  ]));
+  tray.on("double-click", openWindow);
+}
+
+function createSessionWindow() {
+  // Windows session-end events are window messages. Keep a hidden receiver
+  // with no app UI loaded after the last UI window has been destroyed.
+  sessionWindow = new BrowserWindow({ show: false, skipTaskbar: true, width: 1, height: 1 });
+  handleSessionEnd(sessionWindow);
 }
 
 function sendPadEvent(target, kind, payload) {
@@ -586,7 +625,15 @@ async function boot() {
     url = `${APP_ORIGIN}/`;
   }
   appUrl = url;
+  if (process.platform === "win32") {
+    createTray();
+    if (process.argv.includes("--hidden") && !pendingOpen) {
+      createSessionWindow();
+      return;
+    }
+  }
   createWindow(url, fullscreen);
+  if (process.platform === "win32") createSessionWindow();
 }
 
 // Single instance: a second launch focuses the existing window rather than
@@ -594,6 +641,19 @@ async function boot() {
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
+  if (process.platform === "win32") {
+    const login = loginSettings(app, process.execPath,
+      PACKAGED ? ["--hidden"] : [DESKTOP_DIR, "--hidden"]);
+    ipcMain.handle("romm:get-open-at-login", () => login.get());
+    ipcMain.handle("romm:set-open-at-login", (_event, enabled) => login.set(enabled));
+    app.whenReady().then(() => {
+      powerMonitor.on("shutdown", event => {
+        event.preventDefault();
+        app.quit();
+      });
+      login.reconcile();
+    }).catch(backendFailure);
+  }
   // Renderer's Exit row (desktop-only UserMenu item) asks the shell to quit.
   ipcMain.on("romm:quit", () => app.quit());
 
@@ -716,12 +776,19 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.on("second-instance", () => {
-    if (win) { if (win.isMinimized()) win.restore(); win.focus(); }
+    if (process.platform === "win32") openWindow();
+    else if (win) { if (win.isMinimized()) win.restore(); win.focus(); }
   });
 
   app.whenReady().then(boot).catch(backendFailure);
 
-  app.on("window-all-closed", () => app.quit());
+  app.on("window-all-closed", () => {
+    if (process.platform !== "win32") app.quit();
+  });
+  app.on("will-quit", () => {
+    tray?.destroy();
+    tray = null;
+  });
   app.on("before-quit", event => {
     const alreadyQuitting = quitting;
     quitting = true;

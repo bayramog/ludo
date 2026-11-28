@@ -101,7 +101,7 @@ test("readiness buffered after process exit cannot open a dead backend", async (
   assert.equal(loaded, false);
 });
 
-test("split readiness, profile switch, PID reuse and close during restart", async () => {
+test("split readiness, profile switch, PID reuse and quit during restart", async () => {
   const children = [];
   const timers = new Map();
   const { app, ipc, events } = bootShell({
@@ -143,13 +143,13 @@ test("split readiness, profile switch, PID reuse and close during restart", asyn
   replacement.stdout.write("[server] listening on http://127.0.0.1:8723\n");
   await reloaded;
   ipc.emit("romm:reload-backend");
-  app.emit("window-all-closed");
+  app.quit();
   const quit = once(events, "quit");
   replacement.exitCode = 0;
   replacement.emit("exit", 0);
   replacement.emit("close", 0);
   await quit;
-  assert.equal(children.length, 2, "closing the window suppresses relaunch");
+  assert.equal(children.length, 2, "quitting suppresses relaunch");
 });
 
 test("occupied port detail reaches the startup dialog after stderr closes", async () => {
@@ -227,7 +227,7 @@ test("force-stop errors remain bounded and never escape the timer callback", asy
   child.stdout.write("[server] listening on http://127.0.0.1:8723\n");
   await loaded;
   const quit = once(events, "quit");
-  app.emit("window-all-closed");
+  app.quit();
   assert.doesNotThrow(() => [...timers.values()].find(t => t.ms === 11000).fn());
   [...timers.values()].find(t => t.ms === 13000).fn();
   await quit;

@@ -29,6 +29,9 @@ import type {
  */
 type DesktopBridge = {
   selfUpdate?: boolean;
+  loginAutostart?: boolean;
+  getOpenAtLogin?: () => Promise<boolean>;
+  setOpenAtLogin?: (enabled: boolean) => Promise<boolean>;
   quit?: () => void;
   restart?: () => void;
   reloadBackend?: () => void;
@@ -58,6 +61,16 @@ const keyboard: HostKeyboard = {
 // — whether this is an AppImage, a packaged binary or a dev checkout — so the
 // launch spec comes back over the bridge.
 const app: HostApp = {
+  async getOpenAtLogin() {
+    const api = bridge();
+    if (!api?.loginAutostart || !api.getOpenAtLogin) throw new Error("Login startup is unavailable");
+    return api.getOpenAtLogin();
+  },
+  async setOpenAtLogin(enabled) {
+    const api = bridge();
+    if (!api?.loginAutostart || !api.setOpenAtLogin) throw new Error("Login startup is unavailable");
+    return api.setOpenAtLogin(enabled);
+  },
   quit() {
     try {
       bridge()?.quit?.();
@@ -95,6 +108,9 @@ const app: HostApp = {
  * assumption.
  */
 const capabilities: HostCapabilities = {
+  get loginAutostart() {
+    return !!bridge()?.loginAutostart;
+  },
   // The release asset is a single AppImage. We download it, swap the running
   // file, and the swap only takes effect on restart.
   get selfUpdate() {

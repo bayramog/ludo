@@ -55,6 +55,9 @@ window.__rommNativePads = () => {
 // to show an Exit row in the account menu — the Deck build has no such object.
 window.__rommDesktop = {
   selfUpdate: process.platform === "linux",
+  loginAutostart: process.platform === "win32",
+  getOpenAtLogin() { return ipcRenderer.invoke("romm:get-open-at-login"); },
+  setOpenAtLogin(enabled) { return ipcRenderer.invoke("romm:set-open-at-login", enabled); },
   quit() { ipcRenderer.send("romm:quit"); },
   // Relaunch after the AppImage has been swapped by a self-update.
   restart() { ipcRenderer.send("romm:restart"); },

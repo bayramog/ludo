@@ -249,6 +249,35 @@ def test_shutdown_cancels_pending_replacement(restart_backend, shutdown):
     assert h.probe().acquired
     assert not replacement.enabled and h.completed == [0]
 
+def test_rendererless_game_exit_sync_retains_lock_until_unload_drains(restart_backend, monkeypatch):
+    h = restart_backend
+    manager = h.backend._auto_sync
+    h.finish.set()
+    assert manager._session_sync_lock.acquire(timeout=TIMEOUT)
+    manager._session_sync_lock.release()
+    assert manager.enabled
+    entered, release = threading.Event(), threading.Event()
+
+    def save_after_exit(*args, **kwargs):
+        entered.set()
+        assert release.wait(TIMEOUT)
+        (h.path / 'rendererless-save').write_text('uploaded')
+
+    monkeypatch.setattr(manager, '_run_negotiated_save_sync', save_after_exit)
+    # No renderer, event subscriber or UI callback exists in this backend fixture.
+    manager.trigger_session_save_sync('RetroArch closed')
+    assert entered.wait(TIMEOUT)
+    contender = h.probe()
+    assert not contender.acquired
+    try:
+        asyncio.run(h.backend._unload())
+        assert not contender.command('acquire')['acquired'], 'live save worker still owns the lock'
+    finally:
+        release.set()
+    assert manager._sync_ownership.done.wait(TIMEOUT)
+    assert (h.path / 'rendererless-save').read_text() == 'uploaded'
+    assert contender.command('acquire')['acquired']
+
 
 def test_second_restart_preserves_handoff_for_newest_manager(restart_backend):
     h = restart_backend
