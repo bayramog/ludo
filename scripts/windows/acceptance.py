@@ -73,22 +73,55 @@ def write_generated_file(path, content):
 
 
 def variants(matrix):
+    matrix = acceptance_inventory(matrix)
     result = {}
     for row in matrix["systems"]:
         if row["scope"] != "included":
             continue
         for backend in row["backends"]:
+            if backend.get("scope", "included") != "included":
+                continue
             for core in backend["cores"] or [None]:
                 issue = (f"CORE-{core}" if backend["emulator"] == "libretro"
                          else f"EMU-{backend['emulator']}")
-                key = f"{row['id']}/{backend['emulator']}/{core or '-'}"
+                key = backend.get("id") or f"{row['id']}/{backend['emulator']}/{core or '-'}"
                 require(key not in result, f"Duplicate launch variant: {key}")
                 require(issue in backend["tracking_ids"], f"Missing tracking ID: {key}")
                 result[key] = issue
     return result
 
 
+def acceptance_inventory(matrix):
+    """Project the owner's variant inventory without regenerating its scope."""
+    if matrix.get("schema_version") != 2:
+        return matrix
+    systems = []
+    pending = set()
+    review = []
+    for row in matrix["systems"]:
+        backends = []
+        for variant in row["variants"]:
+            require(variant["scope"] in {"included", "excluded", "review-needed"},
+                    f"Unknown variant scope: {variant['id']}")
+            if variant["scope"] == "excluded":
+                continue
+            if variant["scope"] == "review-needed":
+                review.append((variant["id"], variant["scope_reason"]))
+                if variant["tracking_id"]:
+                    pending.add(variant["tracking_id"])
+            backends.append({
+                "id": variant["id"], "scope": variant["scope"],
+                "emulator": variant["emulator"],
+                "cores": [variant["core"]] if variant["core"] else [],
+                "tracking_ids": [variant["tracking_id"]] if variant["tracking_id"] else [],
+            })
+        systems.append({**row, "backends": backends})
+    return {**matrix, "schema_version": 1, "systems": systems,
+            "pending_tracking": pending, "scope_review": review}
+
+
 def validate_inventory(matrix, tracking):
+    matrix = acceptance_inventory(matrix)
     require(matrix["schema_version"] == 1, "Unsupported inventory schema")
     require(tracking["schema_version"] == 1 and tracking["repository"] == "bayramog/ludo",
             "Unsupported issue receipts")
@@ -109,26 +142,29 @@ def validate_inventory(matrix, tracking):
                     all(isinstance(key, str) for key in backend["tracking_ids"]),
                     f"Invalid inventory backend: {row['id']}")
             require(backend["emulator"] != "libretro" or backend["cores"] or
-                    row["scope"] == "excluded", f"Included libretro backend needs cores: {row['id']}")
+                    backend.get("scope") == "review-needed" or
+                    row["scope"] != "included", f"Included libretro backend needs cores: {row['id']}")
     ids = [row["id"] for row in matrix["systems"]]
     require(len(ids) == len(set(ids)), "Duplicate inventory row ID")
     for row in matrix["systems"]:
-        require(row["scope"] in {"included", "excluded"}, f"Unknown scope: {row['id']}")
-        require(row["backends"] or row["scope"] == "excluded",
+        require(row["scope"] in {"included", "excluded", "review-needed"}, f"Unknown scope: {row['id']}")
+        require(row["backends"] or row["scope"] != "included",
                 f"Included row has no backend: {row['id']}")
-    for issue in set(variants(matrix).values()):
+    required_issues = set(variants(matrix).values()) | matrix.get("pending_tracking", set())
+    for issue in required_issues:
         receipt = tracking["issues"].get(issue)
         require(receipt is not None, f"Untracked issue: {issue}")
         require(receipt["url"] == f"https://github.com/bayramog/ludo/issues/{receipt['number']}",
                 f"Invalid issue receipt: {issue}")
     recorded = {key for key in tracking["issues"] if key.startswith(("EMU-", "CORE-"))}
-    require(recorded == set(variants(matrix).values()), "Inventory/issue coverage differs")
+    require(recorded == required_issues, "Inventory/issue coverage differs")
     numbers = [tracking["issues"][key]["number"] for key in recorded]
     require(all(type(number) is int and number > 0 for number in numbers) and
             len(numbers) == len(set(numbers)), "Invalid or duplicate EMU/CORE issue numbers")
 
 
 def audit(matrix, ledger):
+    matrix = acceptance_inventory(matrix)
     object_fields(ledger, ("schema_version", "target_commit", "rows", "variants", "flows", "evidence"),
                   ("inventory_sha256",), "ledger")
     require(ledger["schema_version"] == 1, "Unsupported evidence schema")
@@ -230,10 +266,14 @@ def audit(matrix, ledger):
                   "Windows 11 x64", capability=capability != "launch-sync")
     for flow, os_name in FLOWS.items():
         check(f"flow:{flow}", ledger["flows"].get(flow, {}), os_name)
+    for key, reason in matrix.get("scope_review", []):
+        checks.append({"subject": f"scope:{key}", "status": "open", "done": False,
+                       "evidence": [], "reason": reason})
     return checks
 
 
 def render(matrix, tracking, ledger, checks):
+    matrix = acceptance_inventory(matrix)
     done = sum(check["done"] for check in checks)
     lines = [
         "# Windows integration acceptance matrix",

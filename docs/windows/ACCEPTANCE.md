@@ -1,15 +1,18 @@
 # F5-04 acceptance evidence
 
 The [generated matrix](acceptance-matrix.md) enumerates the pinned RetroBat 8.3.1
-inventory: 244 rows, 173 included systems, 71 exclusions, 217 EMU/CORE issues
-and 613 distinct system/backend/core launch variants. Shared adapters never
+inventory: 244 rows (167 included, 71 excluded, 6 needing review) and 706
+system/backend/core variants (598 included, 93 excluded, 15 needing review).
+All 217 EMU/CORE receipts are retained across included and review-needed scope.
+Review-needed variants remain open scope checks, not supported variants. Shared adapters never
 substitute for individual variant evidence. Nothing in this inventory announces
 Windows support. See [issue status](status/F5-04.md) for current limitations.
 
 ## Reproduction
 
-The inventory and publication receipts were ported unchanged from
-`feat/windows-baseline` at `b314fd1`. The inventory-only generator is retained:
+The publication receipts were ported unchanged from `feat/windows-baseline`
+at `b314fd1`. F0-04 owns the reviewed schema-v2 inventory and generator; the
+inventory-only entry point delegates to that generator:
 
 ```sh
 python scripts/windows/generate-plan.py --source /path/to/retrobat-8.3.1-es_systems.cfg
@@ -56,7 +59,7 @@ The ledger has four objects:
 | Object | Keys and contents |
 | --- | --- |
 | `rows` | Included inventory row ID; `{status: "resolved", platform_id: <positive RomM numeric ID>, evidence: [<record IDs>]}`. Link a sanitized authoritative RomM response with server version; frontend platform strings are not RomM IDs. |
-| `variants` | Exact `system/emulator/core` key from the report (`-` for no core). Separate `save`, `savestate`, `launch-sync` records, each with `status` and `evidence`. |
+| `variants` | Exact variant ID from the report: `system/emulator/core` for libretro, `system/emulator` for standalone. Separate `save`, `savestate`, `launch-sync` records, each with `status` and `evidence`. |
 | `flows` | Exact flow key from the report; `{status: "supported", evidence: [<record IDs>]}`. No flow may be marked native N/A. |
 | `evidence` | Record ID to versioned, linked evidence as described below. |
 
@@ -95,7 +98,7 @@ successful replacement only after resolving and documenting the failure.
 
 ## Required live procedures
 
-Each included row needs a resolved RomM mapping. For each of its 613 launch
+Each included row needs a resolved RomM mapping. For each of its 598 launch
 variants, record game/member/region identity, effective overrides and save/state
 locations, process-active restore rejection, both-device hashes and conflict
 handling. Verify numbered/auto/quick slots, compression, thumbnails and actual

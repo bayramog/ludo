@@ -130,6 +130,7 @@ export const host: HostShell = {
   launcher,
   focus,
   events,
+  updates: { installPlugin: async () => false },
   // One window, one document — the UI renders straight into it.
   uiDocument: () => document,
 };

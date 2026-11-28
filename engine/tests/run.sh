@@ -61,4 +61,4 @@ py=$(pick_python) || { echo "Could not find or build a usable Python." >&2; exit
 have_deps "$py" || { echo "$py is missing the engine's dependencies." >&2; exit 2; }
 
 # Keep bootstrap/explicit interpreter/offline behavior; execution is portable.
-exec "$py" "$here/run.py" "$@"
+exec "$py" "$here/run.py" --native "$@"

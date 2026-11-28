@@ -34,7 +34,7 @@ def test_windows_job_setup_and_failure_cleanup(monkeypatch, failure):
         lifetime.own_process_tree()
         kernel.AssignProcessToJobObject.assert_called_once_with(123, 456)
         limits = kernel.SetInformationJobObject.call_args.args[2]._obj
-        assert limits.BasicLimitInformation.LimitFlags == 0x2000
+        assert limits.BasicLimitInformation.LimitFlags == 0x2000 | 0x800
     if failure in ("limits", "assign"):
         kernel.CloseHandle.assert_called_once_with(123)
     else:
