@@ -488,15 +488,15 @@ export function useHoldPress(onHold: (() => void) | undefined, onTap: () => void
     if (timer.current) clearTimeout(timer.current);
     timer.current = setTimeout(() => { timer.current = null; fired.current = true; onHold?.(); }, 500);
   };
-  const release = () => {
+  const release = (cancelled = false) => {
     if (!timer.current) return;
     clearTimeout(timer.current); timer.current = null;
-    if (!fired.current) onTap();
+    if (!cancelled && !fired.current) onTap();
   };
   useEffect(() => () => { if (timer.current) clearTimeout(timer.current); }, []);
   return {
     onButtonDown: (e: any) => { if (onHold && e?.detail?.button === GamepadButton.OK) start(); },
-    onButtonUp: (e: any) => { if (onHold && e?.detail?.button === GamepadButton.OK) release(); },
+    onButtonUp: (e: any) => { if (onHold && e?.detail?.button === GamepadButton.OK) release(!!e?.detail?.is_cancelled); },
     onActivate: (e: any): boolean => {
       if (!onHold) return false;
       // The keyboard has no onButtonUp behind it: Enter / Space time the hold

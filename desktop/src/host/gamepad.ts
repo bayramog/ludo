@@ -248,10 +248,10 @@ function refreshFamily() {
   }
 }
 
-function synthEvent(button: number, isRepeat: boolean) {
+function synthEvent(button: number, isRepeat: boolean, cancelled = false) {
   let stopped = false;
   return {
-    detail: { button, is_repeat: isRepeat },
+    detail: { button, is_repeat: isRepeat, is_cancelled: cancelled },
     stopPropagation() { stopped = true; },
     preventDefault() {},
     get _stopped() { return stopped; },
@@ -270,9 +270,10 @@ function routeButton(
   isRepeat: boolean,
   dedicated?: keyof FocusHandlers,
   from?: HTMLElement | null,
+  cancelled = false,
 ) {
   const start = from ?? (document.activeElement as HTMLElement) ?? document.body;
-  const e = synthEvent(button, isRepeat);
+  const e = synthEvent(button, isRepeat, cancelled);
   let dedicatedFired = false;
   let node: HTMLElement | null = start;
   while (node) {
@@ -1099,6 +1100,7 @@ declare global {
     __rommGamepad?: {
       direction: (dir: DirName | null) => void;
       button: (id: number, pressed: boolean) => void;
+      cancel: () => void;
     };
   }
 }
@@ -1357,6 +1359,7 @@ export function startGamepad() {
   // release branch of button().
   let okPressSeen = false;
   let okPressTarget: Element | null = null;
+  const pressedTargets = new Map<number, HTMLElement>();
   // The focused element at the moment the window went to the background, so it
   // can be restored when we come back (see the focus listener below).
   let focusBeforeBlur: HTMLElement | null = null;
@@ -1390,6 +1393,7 @@ export function startGamepad() {
   function button(id: number, pressed: boolean) {
     if (pressed) { enterGamepadMode(); ensureFocusInOverlay(); }
     if (pressed) {
+      pressedTargets.set(id, document.activeElement as HTMLElement);
       // Sound the face buttons Steam sounds on the Deck. OK is played here on
       // PRESS even though activation happens on release: the click feedback has
       // to be immediate, and sound.ts's dedupe absorbs the synthetic .click()
@@ -1405,6 +1409,7 @@ export function startGamepad() {
       if (id === GamepadButtonId.CANCEL &&
           claimed && !consumeRootBackNoop()) playSound("back");
     } else {
+      pressedTargets.delete(id);
       routeButton("up", id, false);
       if (id === GamepadButtonId.OK) {
         // Tap-activate on release (tile onActivate; native button click) — but
@@ -1450,6 +1455,16 @@ export function startGamepad() {
       heldArrows.length = 0;
     }
     direction(heldArrows.length ? heldArrows[heldArrows.length - 1] : null, "keyboard");
+  }
+
+  function cancel() {
+    okPressSeen = false;
+    okPressTarget = null;
+    const targets = [...pressedTargets];
+    pressedTargets.clear();
+    // Disarm hold timers on their original controls, without a release action.
+    for (const [id, target] of targets) routeButton("up", id, false, undefined, target, true);
+    releaseArrow(null);
   }
 
   // Where a keyboard cancel should start walking. Escape is advertised in the
@@ -1548,8 +1563,7 @@ export function startGamepad() {
   // must not activate the control under the cursor — at launch time that is the
   // tile the user just pressed, i.e. the game they are already starting.
   window.addEventListener("blur", () => {
-    releaseArrow(null);
-    okPressSeen = false;
+    cancel();
     // Remember where the highlight was, so coming back from a game restores it.
     const a = document.activeElement as HTMLElement | null;
     focusBeforeBlur = a && a !== document.body ? a : null;
@@ -1575,5 +1589,5 @@ export function startGamepad() {
     else if (!focusIsUseful()) reseedIfStranded();
   });
 
-  window.__rommGamepad = { direction, button };
+  window.__rommGamepad = { direction, button, cancel };
 }
