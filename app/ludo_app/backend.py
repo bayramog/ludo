@@ -11337,7 +11337,7 @@ class LudoBackend:
             # frontend polls get_download_progress() to drive the fill UI and to learn
             # when it finished (state done/error).
             cur = self._download_progress.get(rom_id)
-            if cur and cur.get('state') == 'downloading':
+            if cur and cur.get('state') in ('downloading', 'extracting'):
                 return {'success': True, 'started': True, 'message': 'Already downloading'}
 
             self._download_cancels.discard(rom_id)
