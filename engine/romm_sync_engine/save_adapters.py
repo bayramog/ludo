@@ -69,6 +69,16 @@ def _is_link(path):
     return bool(attributes & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0))
 
 
+def _durable_backup_file(source, destination):
+    shutil.copyfile(source, destination)
+    # Flush with write access before copy2-style metadata makes a backup
+    # read-only. Windows cannot fsync a read-only handle.
+    with Path(destination).open('rb+') as stream:
+        os.fsync(stream.fileno())
+    shutil.copystat(source, destination)
+    return destination
+
+
 @contextlib.contextmanager
 def staged_file(destination, writing=lambda: False, backup_prefix='.backup-',
                 replace_existing=True):
@@ -132,7 +142,8 @@ def restore_roots(archive, destinations, backup_dir=None, writing=lambda: False,
     seen = set()
     spellings = {}
     for info in archive.infolist():
-        path = portable_member(info.filename)
+        # ZipInfo normalizes backslashes on Windows; validate the wire spelling.
+        path = portable_member(info.orig_filename)
         if (info.external_attr >> 16) & 0o170000 == 0o120000:
             raise ValueError(f'symlink in save archive: {info.filename}')
         key = str(path).casefold()
@@ -204,11 +215,8 @@ def restore_roots(archive, destinations, backup_dir=None, writing=lambda: False,
                 parent.mkdir(parents=True, exist_ok=True)
                 name = _auxiliary_name(target) if backup_dir else f'.{_auxiliary_name(target)}'
                 backup = parent / f'{name}.backup-{uuid.uuid4().hex}'
-                shutil.copytree(target, backup, symlinks=True)
-                for file in backup.rglob('*'):
-                    if file.is_file() and not _is_link(file):
-                        with file.open('rb') as source:
-                            os.fsync(source.fileno())
+                shutil.copytree(target, backup, symlinks=True,
+                                copy_function=_durable_backup_file)
                 backups[target] = backup
         require_idle(writing)
         for target in targets:

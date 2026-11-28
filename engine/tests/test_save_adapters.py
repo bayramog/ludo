@@ -1,6 +1,8 @@
 """Portable adapter and restore failure evidence; no emulator or RomM required."""
 import io
 import json
+import os
+import stat
 from dataclasses import replace
 from pathlib import Path
 import subprocess
@@ -29,7 +31,9 @@ def archive(files):
     stream = io.BytesIO()
     with zipfile.ZipFile(stream, 'w') as z:
         for name, data in files.items():
-            z.writestr(name, data)
+            info = zipfile.ZipInfo(name)
+            info.filename = name
+            z.writestr(info, data)
     stream.seek(0)
     return zipfile.ZipFile(stream)
 
@@ -132,6 +136,79 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual((other / 'slot').read_bytes(), b'unrelated')
         backup = next(directory.parent.glob('.game-a.backup-*'))
         self.assertEqual((backup / 'slot').read_bytes(), b'new')
+
+    def test_directory_backup_flush_uses_writable_closed_handles(self):
+        target = self.root / 'save'
+        target.mkdir()
+        (target / 'slot').write_bytes(b'old')
+        real_open, real_replace = Path.open, A.os.replace
+        opened = []
+
+        def track_open(path, *args, **kwargs):
+            stream = real_open(path, *args, **kwargs)
+            opened.append(stream)
+            return stream
+
+        def windows_fsync(fd):
+            stream = next(s for s in opened if not s.closed and s.fileno() == fd)
+            if not stream.writable():
+                raise OSError(9, 'Bad file descriptor')
+
+        def closed_replace(source, destination):
+            self.assertTrue(all(s.closed for s in opened))
+            return real_replace(source, destination)
+
+        with archive({'save/slot': b'new'}) as z, \
+                patch.object(Path, 'open', track_open), \
+                patch.object(A.os, 'fsync', side_effect=windows_fsync), \
+                patch.object(A.os, 'replace', side_effect=closed_replace):
+            A.restore_roots(z, {'save': target})
+        self.assertEqual((target / 'slot').read_bytes(), b'new')
+        self.assertEqual((next(self.root.glob('.save.backup-*')) / 'slot').read_bytes(),
+                         b'old')
+
+    def test_backup_flush_failure_preserves_original_and_releases_lock(self):
+        target = self.root / 'save'
+        target.mkdir()
+        (target / 'slot').write_bytes(b'old')
+        with archive({'save/slot': b'new'}) as z, \
+                patch.object(A.os, 'fsync', side_effect=[None, OSError('flush failed')]):
+            with self.assertRaisesRegex(OSError, 'flush failed'):
+                A.restore_roots(z, {'save': target})
+        self.assertEqual((target / 'slot').read_bytes(), b'old')
+        with archive({'save/slot': b'new'}) as z:
+            A.restore_roots(z, {'save': target})
+        self.assertEqual((target / 'slot').read_bytes(), b'new')
+
+    def test_read_only_save_backup_flushes_before_metadata_and_keeps_mode(self):
+        target = self.root / 'save'
+        target.mkdir()
+        slot = target / 'slot'
+        slot.write_bytes(b'old')
+        slot.chmod(0o444)
+        self.addCleanup(lambda: [p.chmod(0o666) for p in self.root.rglob('slot')])
+        real_fsync = A.os.fsync
+
+        def writable_flush(fd):
+            self.assertTrue(os.fstat(fd).st_mode & stat.S_IWUSR)
+            real_fsync(fd)
+
+        with patch.object(A.os, 'fsync', side_effect=writable_flush):
+            A.shutil.copytree(target, self.root / 'backup',
+                              copy_function=A._durable_backup_file)
+        backup = self.root / 'backup' / 'slot'
+        self.assertEqual(backup.read_bytes(), b'old')
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode),
+                         stat.S_IMODE(slot.stat().st_mode))
+
+    def test_windows_zip_normalization_does_not_hide_unsafe_wire_name(self):
+        info = zipfile.ZipInfo('save/escape')
+        info.orig_filename = 'save\\escape'
+        with archive({'save/slot': b'new'}) as z, \
+                patch.object(z, 'infolist', return_value=[info]):
+            with self.assertRaisesRegex(ValueError, 'unsafe'):
+                A.restore_roots(z, {'save': self.root / 'save'})
+        self.assertFalse((self.root / 'save').exists())
 
     def test_writer_running_and_starting_during_transfer_are_rejected(self):
         with self.assertRaises(RuntimeError):
