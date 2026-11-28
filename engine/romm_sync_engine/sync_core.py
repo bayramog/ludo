@@ -12181,16 +12181,7 @@ class RetroArchInterface:
           "slot5"     → .state5
           etc.
         """
-        import re
-        if slot in ('auto', 'autosave'):
-            return f"{base_name}.state.auto"
-        if str(slot).isdigit():
-            return f"{base_name}.state{slot}" if int(slot) else f"{base_name}.state"
-        match = re.match(r'slot(\d+)$', slot)
-        if match:
-            return f"{base_name}.state{match.group(1)}"
-        # quicksave or any other slot name → default .state
-        return f"{base_name}.state"
+        return retroarch_saves.state_filename(base_name, slot)
 
     def determine_state_filename(self, base_name, target_directory):
         """
