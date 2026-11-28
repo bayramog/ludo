@@ -27,7 +27,9 @@ artifacts. Backup/failure recovery/rollback acceptance remains open.
 ## Second-pass review
 
 Relative content uses the effective storage root, not launch CWD; if that root
-is unknown, relative content stays unresolved. Blank defaults remain unknown.
+is unknown, relative content stays unresolved. With explicit effective storage,
+missing/blank content resolves to its documented `content` child. Automatic
+storage-root defaults remain unknown.
 The caller must supply session-effective settings: initialization selects the
 storage root before `SetupConfig`, so a raw global config alone is not proof.
 This rule was checked independently in

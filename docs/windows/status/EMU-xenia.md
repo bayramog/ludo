@@ -31,7 +31,9 @@ remains authoritative; real backups/failure recovery/rollback remain open.
 Corrected relative `content_root`: it is relative to the effective storage
 root, **not launch CWD**. An explicit relative `storage_root` uses launch CWD;
 without an evidenced storage root, relative content remains unresolved.
-Blank/default-root selection remains open. Inputs must describe the effective
+When storage is explicit, a missing/blank content root resolves to its
+documented `content` child. Automatic storage-root selection remains open.
+Inputs must describe the effective
 session settings, not merely a pre-launch global config: source calls
 `SetupConfig` after initial storage-root selection.
 

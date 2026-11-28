@@ -120,6 +120,13 @@ snapshot_store_path = 'D:\states\shared.qcow2'
                 config = self.config("[Storage]\ncontent_root = 'games/content'\n")
                 self.assertIsNone(S.storage_locations(runtime, config, r'C:\launch',
                                                      windows=True)['content'])
+                config = self.config("[Storage]\nstorage_root = '../data'\n")
+                result = S.storage_locations(runtime, config, r'C:\launch', windows=True)
+                expected = r'C:\data\content' if runtime in ('xenia', 'xenia-canary') else None
+                self.assertEqual(result, {'content': expected, 'storage': r'C:\data'})
+                config = self.config("[Storage]\ncontent_root = '   '\nstorage_root = 'D:\\data'\n")
+                self.assertIsNone(S.storage_locations(runtime, config, r'C:\launch',
+                                                     windows=True)['content'])
 
     def test_config_resolution_for_every_manifest_variant_and_alias(self):
         fixtures = {
@@ -183,6 +190,9 @@ snapshot_store_path = 'D:\states\shared.qcow2'
             S.storage_locations('vita3k', self.config(''), self.root)
         with self.assertRaises(FileNotFoundError):
             S.storage_locations('xemu', self.root / 'missing', self.root)
+        with self.assertRaisesRegex(ValueError, 'boolean'):
+            S.storage_locations('ymir', self.config("[System]\nInternalBackupRAMPerGame = 'yes'\n"),
+                                self.root)
 
     def test_ini_defaults_and_path_sentinels_do_not_invent_storage(self):
         config = self.config('[DEFAULT]\nStatefilePath=D:\\unrelated\n[WinUAE]\nNVRAMPath=   \n')
@@ -194,8 +204,82 @@ snapshot_store_path = 'D:\states\shared.qcow2'
         config = self.config("[General.PathOverrides]\nSaveStates = 'default'\n"
                              "[System]\nInternalBackupRAMImagePath = 'default'\n")
         result = S.storage_locations('ymir', config, r'C:\launch', windows=True)
-        self.assertIsNone(result['states'])
+        self.assertEqual(result['states'], r'C:\launch\default')
         self.assertEqual(result['internal_backup_ram'], r'C:\launch\default')
+
+    def test_effective_option_paths_for_all_deepened_variants(self):
+        fixtures = {
+            'tsugaru': ({'-CMOS': r'..\bios\CMOS.DAT',
+                         '-QUICKSTATESAVE': r'D:\states\chosen.TState'},
+                        {'cmos': r'C:\bios\CMOS.DAT', 'quick_state': r'D:\states\chosen.TState'}),
+            'zesarux': ({'--quicksavepath': r'\\server\share\quick',
+                         '--autosnappath': r'..\states'},
+                        {'quicksave_states': r'\\server\share\quick',
+                         'autosave_states': r'C:\states',
+                         'autosave_state': r'C:\states\zesarux_autosave.zsf'}),
+            'xroar': ({'-tape-write': r'..\media\output.cas',
+                       '-snap-motoroff': r'D:\states\chosen.sna'},
+                      {'tape_output': r'C:\media\output.cas',
+                       'motoroff_state': r'D:\states\chosen.sna'}),
+        }
+        for system, runtime, core in VARIANTS:
+            if runtime not in fixtures:
+                continue
+            with self.subTest(system=system, runtime=runtime, core=core):
+                options, expected = fixtures[runtime]
+                original = dict(options)
+                self.assertEqual(S.effective_option_locations(runtime, options, r'C:\launch',
+                                                             windows=True), expected)
+                self.assertEqual(options, original)
+                self.assertTrue(all(value is None for value in
+                                    S.effective_option_locations(runtime, {}, self.root).values()))
+                self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_option_diagnostics_reject_invalid_inputs_without_argv_guessing(self):
+        for runtime, option in (('tsugaru', '-QUICKSTATESAVE'),
+                                ('zesarux', '--autosnappath'), ('xroar', '-snap-motoroff')):
+            for value in (3, r'C:relative', 'bad\0file'):
+                with self.subTest(runtime=runtime, value=value), self.assertRaises(ValueError):
+                    S.effective_option_locations(runtime, {option: value}, r'C:\launch',
+                                                 windows=True)
+        with self.assertRaises(ValueError):
+            S.effective_option_locations('tsugaru', ['-CMOS', 'file'], self.root)
+        with self.assertRaisesRegex(ValueError, 'special paths'):
+            S.effective_option_locations('tsugaru', {'-QUICKSTATESAVE': '${profiledir}/save.TState'},
+                                         self.root)
+        with self.assertRaises(NotImplementedError):
+            S.effective_option_locations('zinc', {}, self.root)
+
+    def test_xm6_disk_and_archive_delta_names_are_diagnostics_not_ownership(self):
+        self.assertEqual(S.xm6_delta_location(r'D:\disks\Game.XDF', r'C:\launch', windows=True),
+                         r'D:\disks\Game.dlt')
+        self.assertEqual(S.xm6_delta_location('Game.2HD', self.root),
+                         str(self.root / 'Game.dlt'))
+        for archive in ('First.zip', 'Second.7z'):
+            with self.subTest(archive=archive):
+                self.assertEqual(S.xm6_delta_location(archive, self.root,
+                                                     archive_member='Save Disk.XDF'),
+                                 str(self.root / 'Save Disk.dlt'))
+        # Matching member names are a collision, not proof of an owned artifact.
+        self.assertEqual(list(self.root.iterdir()), [])
+        for media, member in (('Game.zip', None), ('Game.XDF', 'Disk.XDF'),
+                              ('Game.zip', '../Disk.XDF'), ('Game.zip', 'subdir/Disk.XDF'),
+                              ('Game.zip', r'D:\Disk.XDF'), ('Game.zip', 'CON.XDF')):
+            with self.subTest(media=media, member=member), self.assertRaises(ValueError):
+                S.xm6_delta_location(media, self.root, archive_member=member)
+
+    def test_vita_savedata_requires_effective_root_user_and_metadata_identity(self):
+        self.assertEqual(S.vita_savedata_location(r'D:\vita-fs', '01', 'SHARED_SAVE', windows=True),
+                         r'D:\vita-fs\ux0\user\01\savedata\SHARED_SAVE')
+        self.assertEqual(S.vita_savedata_location(self.root, '00', 'SHARED_SAVE'),
+                         str(self.root / 'ux0/user/00/savedata/SHARED_SAVE'))
+        self.assertEqual(list(self.root.iterdir()), [])
+        for user, save in (('', 'SAVE'), ('../01', 'SAVE'), ('01', '../other'),
+                           ('01', 'other/title'), ('01', r'D:\save'), ('01', 'CON')):
+            with self.subTest(user=user, savedata=save), self.assertRaises(ValueError):
+                S.vita_savedata_location(self.root, user, save)
+        with self.assertRaises(ValueError):
+            S.vita_savedata_location('relative-fs', '00', 'SAVE')
 
 
 if __name__ == '__main__':

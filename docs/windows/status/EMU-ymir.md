@@ -20,9 +20,12 @@ path directly (relative to CWD); **do not join it to PersistentState**.
 The PersistentState fallback applies only when the image setting is empty;
 blank diagnostics remain unresolved because installed-version defaults are
 not proved.
-Second-pass parsing limits the `default` sentinel to `General.PathOverrides`;
-an image file literally named `default` is not silently discarded. Fixtures
-cover all override fields and both RAM images as well as missing/blank values.
+Second-pass research removed the guessed `default` sentinel entirely:
+[settings parsing](https://github.com/StrikerX3/Ymir/blob/1526ade4ca3970002a1b6668fbd1d7f4674f62a5/apps/ymir-sdl3/src/app/settings.cpp#L1251-L1267)
+passes override paths directly to
+[profile selection](https://github.com/StrikerX3/Ymir/blob/1526ade4ca3970002a1b6668fbd1d7f4674f62a5/apps/ymir-sdl3/src/app/profile.cpp#L94-L103).
+A path literally named `default` is not a default-selection marker. Fixtures
+cover all override fields, both RAM images and literal names as well as blanks.
 
 Current source per-game names use sanitized disc title/product number (or disc
 filename fallback), under `BackupMemory/games/bup-int-<identity>.bin`; cartridge

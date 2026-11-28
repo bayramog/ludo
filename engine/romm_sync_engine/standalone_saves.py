@@ -4,6 +4,7 @@ The selected launch variant and effective config are explicit inputs. Paths
 below are diagnostic storage locations, never proof of per-game ownership.
 """
 import configparser
+from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path, PureWindowsPath
 import tomllib
@@ -11,6 +12,7 @@ import tomllib
 from .installations import Capability
 from .retrobat import RetroBatInstallation, resolve_path
 from .retrobat_launcher import LaunchContext
+from .save_adapters import portable_member
 
 
 # (systems, cores, save refusal). Empty cores mean a standalone executable.
@@ -77,13 +79,84 @@ CONFIG_PATHS = {
 for _runtime in ('xenia-canary', 'xenia-edge', 'xenia-manager'):
     CONFIG_PATHS[_runtime] = CONFIG_PATHS['xenia']
 
+# Decoded, session-effective options only, not raw argv or unmerged profiles.
+# Source pins and version boundaries are recorded in each runtime's receipt.
+OPTION_PATHS = {
+    'tsugaru': {'cmos': '-CMOS', 'quick_state': '-QUICKSTATESAVE'},
+    'zesarux': {'quicksave_states': '--quicksavepath', 'autosave_states': '--autosnappath'},
+    'xroar': {'tape_output': '-tape-write', 'motoroff_state': '-snap-motoroff'},
+}
 
-def _configured_path(raw, base, *, windows, default=False):
+
+def _configured_path(raw, base, *, windows):
     if raw is not None and not isinstance(raw, str):
         raise ValueError('Storage path must be a string')
-    if raw is None or not raw.strip() or (default and raw == 'default'):
+    if raw is None or not raw.strip():
         return None
     return resolve_path(raw, base, windows=windows)
+
+
+def effective_option_locations(runtime: str, options: Mapping[str, str],
+                               working_directory: str | Path, *,
+                               windows: bool = False) -> dict[str, str | None]:
+    """Diagnose already-decoded effective paths; do not parse or merge argv.
+
+    Tsugaru aliases/special paths must already be expanded by the caller.
+    Missing options do not imply default roots or an enabled save operation.
+    No returned file or directory establishes exclusive game ownership.
+    """
+    if runtime not in OPTION_PATHS:
+        raise NotImplementedError(f'Effective option paths are unproven for {runtime}')
+    if not isinstance(options, Mapping):
+        raise ValueError('Effective options must be a decoded mapping')
+    base = resolve_path('.', str(working_directory), windows=windows)
+    result = {}
+    for name, option in OPTION_PATHS[runtime].items():
+        raw = options.get(option)
+        if runtime == 'tsugaru' and isinstance(raw, str) and '${' in raw:
+            raise ValueError('Tsugaru special paths must be expanded before diagnosing storage')
+        result[name] = _configured_path(raw, base, windows=windows)
+    if runtime == 'zesarux':
+        directory = result['autosave_states']
+        result['autosave_state'] = (resolve_path('zesarux_autosave.zsf', directory, windows=windows)
+                                    if directory else None)
+    return result
+
+
+def xm6_delta_location(media_file: str | Path, working_directory: str | Path, *,
+                       archive_member: str | None = None, windows: bool = False) -> str:
+    """Read-only .dlt naming for an explicitly selected XM6 floppy image.
+
+    Archive deltas live outside the archive, named for the disk member, not
+    the archive. Nested-member naming is unproved and deliberately refused.
+    Two archives with equal member basenames can collide; this is not ownership.
+    """
+    base = resolve_path('.', str(working_directory), windows=windows)
+    resolved = resolve_path(str(media_file), base, windows=windows)
+    image = PureWindowsPath(resolved) if windows else Path(resolved)
+    archived = image.suffix.lower() in ('.zip', '.7z')
+    if archived != (archive_member is not None):
+        raise ValueError('An archive requires its selected disk member; a raw disk must not have one')
+    if archive_member is not None:
+        member = portable_member(archive_member)
+        if len(member.parts) != 1:
+            raise ValueError('Nested archive disk naming is unproven')
+        image = image.parent / member.name
+    return str(image.with_suffix('.dlt'))
+
+
+def vita_savedata_location(filesystem_root: str | Path, user_id: str, savedata_id: str, *,
+                           windows: bool = False) -> str:
+    """Diagnose a metadata-selected savedata root, without claiming ownership.
+
+    The effective filesystem root and savedata ID must be supplied explicitly;
+    a title ID or ROM basename is not a substitute. Apps may share this root.
+    """
+    for value in (user_id, savedata_id):
+        if len(portable_member(value).parts) != 1:
+            raise ValueError('Vita user and savedata IDs must be single path components')
+    root = resolve_path('.', str(filesystem_root), windows=windows)
+    return resolve_path(f'ux0/user/{user_id}/savedata/{savedata_id}', root, windows=windows)
 
 
 def save_capabilities(installation: RetroBatInstallation, context: LaunchContext) -> dict:
@@ -105,7 +178,7 @@ def save_capabilities(installation: RetroBatInstallation, context: LaunchContext
         return {kind: asdict(Capability(reason=reason)) for kind in ('saves', 'states')}
     saves = (Capability('unsupported', 'automated', refusal) if refusal else
              Capability(reason='Effective per-game ownership/naming is unproven; no save transfer adapter.'))
-    states = Capability(reason='Native state naming, dependencies and version compatibility remain open.')
+    states = Capability(reason='State transfer identity, dependencies and installed-version compatibility remain open.')
     if context.emulator == 'xemu-chihiro':
         states = Capability('unsupported', 'automated',
                             'Shared QCOW2 snapshots cannot be treated as per-game state files.')
@@ -117,7 +190,8 @@ def storage_locations(runtime: str, config_file: str | Path,
     """Read explicit paths from an effective config; preserve unresolved keys.
 
     The caller supplies the emulator's launch CWD, not this process's CWD.
-    Blank/default settings stay unresolved instead of choosing another root.
+    Blank defaults stay unresolved, except Xenia/Canary's documented content
+    child when the effective storage root is explicit.
     These locations must not be passed to a generic file/directory save adapter.
     """
     if runtime not in CONFIG_PATHS:
@@ -148,17 +222,17 @@ def storage_locations(runtime: str, config_file: str | Path,
     for name, (section, key) in fields.items():
         raw = read(section, key)
         raw_paths[name] = raw
-        result[name] = _configured_path(
-            raw, base, windows=windows,
-            default=runtime == 'ymir' and section == 'General.PathOverrides')
+        result[name] = _configured_path(raw, base, windows=windows)
     if runtime in ('xenia', 'xenia-canary', 'xenia-edge', 'xenia-manager'):
         raw = raw_paths['content']
-        if result['content'] is not None:
+        storage = result['storage'] if runtime in ('xenia', 'xenia-canary') else None
+        if result['content'] is None and storage and raw in (None, ''):
+            result['content'] = resolve_path('content', storage, windows=windows)
+        elif result['content'] is not None:
             absolute = PureWindowsPath(raw).is_absolute() if windows else Path(raw).is_absolute()
             if not absolute:
                 # Mainline/Canary source proves this base. Other forks remain
                 # unresolved, rather than inheriting another executable's rule.
-                storage = result['storage'] if runtime in ('xenia', 'xenia-canary') else None
                 result['content'] = (resolve_path(raw, storage, windows=windows)
                                      if storage else None)
     if runtime == 'ymir':
