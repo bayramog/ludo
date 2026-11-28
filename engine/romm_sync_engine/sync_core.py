@@ -2476,13 +2476,12 @@ def _find_7z():
     static 7zz has no dependencies, avoiding py7zr's C-extension bundling issues.
     """
     import shutil as _sh
+    if os.name == 'nt':
+        return None
     env = os.environ.get('ROMM_7ZIP')
     if env and os.path.isfile(env) and os.access(env, os.X_OK):
         return env
     here = Path(__file__).resolve().parent
-    if os.name == 'nt':
-        # Windows uses packaged py7zr; never pick up a global 7z executable.
-        return None
     for cand in (here / 'bin' / '7zz', here.parent / 'bin' / '7zz'):
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)
@@ -2600,74 +2599,6 @@ def _extract_wiiu_archive(archive_path, on_progress=None, cancellation_checker=N
                 pass
     archive_path.unlink()
     return True, ''
-
-
-def _sevenzip_total_size(exe, archive_path):
-    """Total uncompressed byte size of a .7z's members, via `7z l -slt`.
-
-    Returns 0 when it can't be determined (caller then skips % and just shows a
-    spinner). 7z overwrites progress on a tty, not a pipe, so we can't read a
-    live percentage from it — instead we size the payload up front and watch the
-    output directory grow (see _extract_7z_cli).
-    """
-    import subprocess, re
-    try:
-        out = subprocess.run([exe, 'l', '-slt', str(archive_path)],
-                             capture_output=True, text=True, timeout=60).stdout
-    except Exception:
-        return 0
-    total = 0
-    for m in re.finditer(r'^Size = (\d+)', out, re.MULTILINE):
-        total += int(m.group(1))
-    return total
-
-
-def _dir_size(path):
-    """Sum of regular-file sizes under path (best-effort, ignores races)."""
-    total = 0
-    try:
-        for root, _dirs, files in os.walk(path):
-            for f in files:
-                try:
-                    total += os.path.getsize(os.path.join(root, f))
-                except OSError:
-                    pass
-    except OSError:
-        pass
-    return total
-
-
-def _extract_7z_cli(exe, archive_path, dest_dir, emit):
-    """Run `7z x` in a child process and report progress by output-dir growth.
-
-    The child releases the GIL (so the async engine keeps serving progress
-    polls); a watcher thread samples the destination size against the archive's
-    known uncompressed total and emits a 0..99 percentage, snapping to 100 when
-    the process exits cleanly.
-    """
-    import subprocess, threading, time
-    dest_dir = Path(dest_dir)
-    total = _sevenzip_total_size(exe, archive_path)
-    emit(0)
-    cmd = [exe, 'x', '-y', '-bso0', '-bse0', f'-o{dest_dir}', str(archive_path)]
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-    stop = threading.Event()
-    def _watch():
-        while not stop.wait(0.2):
-            if total > 0:
-                # Cap at 99 so the jump to 100 marks real completion.
-                emit(min(99, _dir_size(dest_dir) * 100 // total))
-    if total > 0:
-        threading.Thread(target=_watch, daemon=True, name='7z-progress').start()
-
-    proc.wait()
-    stop.set()
-    if proc.returncode != 0:
-        logging.warning(f"7z extraction exited {proc.returncode} for {archive_path}")
-        return False
-    emit(100)
-    return True
 
 
 # Rows per /api/roms request during a full library fetch. RomM charges a fixed
