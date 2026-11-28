@@ -183,6 +183,7 @@ class Engine:
         self.plugin = LudoBackend(host=DESKTOP_HOST)
         self._ready = threading.Event()
         self._startup_error = None
+        self._startup_task = None
         self._state_lock = threading.Lock()
         self._stopping = False
         self._thread = threading.Thread(target=self._run, name="engine-loop",
@@ -194,9 +195,14 @@ class Engine:
         # exactly as Decky's load path does.
         try:
             try:
-                self.loop.run_until_complete(self.plugin._main())
-            except Exception as e:
+                self._startup_task = self.loop.create_task(self.plugin._main())
+                self.loop.run_until_complete(self._startup_task)
+            except BaseException as e:
                 self._startup_error = e
+                try:
+                    self.loop.run_until_complete(self.plugin._unload())
+                except Exception:
+                    logging.exception("Desktop cleanup after failed startup")
                 return
             finally:
                 self._ready.set()
@@ -214,8 +220,20 @@ class Engine:
     def start(self, timeout=60):
         self._thread.start()
         if not self._ready.wait(timeout):
+            def cancel_startup():
+                if self._startup_task is not None:
+                    self._startup_task.cancel()
+            try:
+                self.loop.call_soon_threadsafe(cancel_startup)
+            except RuntimeError:
+                if not self.loop.is_closed():
+                    raise
+            self._thread.join(timeout=3)
+            if self._thread.is_alive():
+                logging.warning("Desktop engine startup thread did not stop after cancellation")
             raise RuntimeError("engine _main() did not complete in time")
         if self._startup_error is not None:
+            self._thread.join(timeout=1)
             raise RuntimeError("engine startup failed") from self._startup_error
 
     def call(self, method: str, args: list):
@@ -531,15 +549,18 @@ def serve(host="127.0.0.1", port=8723):
     """
     global ENGINE
     httpd = DesktopHTTPServer((host, port), Handler)
+    remove_sink = None
     try:
         ENGINE = Engine()
         from romm_sync_engine import events as _engine_events
-        _engine_events.add_sink(EVENTS.push)
+        remove_sink = _engine_events.add_sink(EVENTS.push)
         print("[server] starting engine…", flush=True)
         ENGINE.start()
         print("[server] engine ready", flush=True)
     except BaseException:
         httpd.server_close()
+        if remove_sink is not None:
+            remove_sink()
         raise
 
     print(f"[server] listening on http://{host}:{port}", flush=True)
