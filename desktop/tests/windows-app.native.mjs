@@ -23,6 +23,13 @@ try {
   assert.equal(new URL(page.url()).protocol, "ludo:");
   assert.equal(new URL(page.url()).hostname, "app");
   assert.equal(await page.evaluate(() => window.__rommDesktop.selfUpdate), false);
+  const storageKey = "ludo-packaging-retention";
+  if (process.argv[3] === "seed") {
+    await page.evaluate(key => localStorage.setItem(key, "retained UI state fixture"), storageKey);
+  } else {
+    assert.equal(await page.evaluate(key => localStorage.getItem(key), storageKey),
+      "retained UI state fixture", "relocation/install/uninstall must preserve the real UI origin's storage");
+  }
   const status = await page.evaluate(async () => {
     const response = await fetch("/api/get_status", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: '{"args":[]}',

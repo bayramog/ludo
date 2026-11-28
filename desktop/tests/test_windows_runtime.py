@@ -3,16 +3,38 @@ import importlib.util
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 TOOL = Path(__file__).resolve().parents[1] / "tools" / "prepare-windows-runtime.py"
 spec = importlib.util.spec_from_file_location("windows_runtime", TOOL)
 runtime = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runtime)
+checker_spec = importlib.util.spec_from_file_location(
+    "windows_packages", TOOL.with_name("check-windows-packages.py"))
+checker = importlib.util.module_from_spec(checker_spec)
+checker_spec.loader.exec_module(checker)
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_artifact_checks_refuse_existing_user_or_machine_installs_before_modification(self):
+        for hive, view in ((1, 32), (2, 64)):
+            with self.subTest(hive=hive, view=view):
+                def open_key(found_hive, key, _reserved, access):
+                    if found_hive == hive and access == 1 | view:
+                        return MagicMock()
+                    raise FileNotFoundError(key)
+                registry = SimpleNamespace(HKEY_CURRENT_USER=1, HKEY_LOCAL_MACHINE=2,
+                                           KEY_WOW64_32KEY=32, KEY_WOW64_64KEY=64,
+                                           KEY_READ=1, OpenKey=open_key)
+                with patch.dict(checker.sys.modules, winreg=registry), \
+                        patch.object(checker.sys, "platform", "win32"), \
+                        patch.object(checker.subprocess, "run") as execute:
+                    with self.assertRaisesRegex(RuntimeError, "disposable account"):
+                        checker.main()
+                    execute.assert_not_called()
+
     def test_corrupt_cached_python_is_rejected_without_network_or_extraction(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp)
@@ -74,6 +96,41 @@ class RuntimeTests(unittest.TestCase):
                              runtime.sha256(target / "python" / "LICENSE.txt"))
             self.assertEqual(payload["version"], "1.2.3")
             self.assertEqual(payload["commit"], "fixture-commit")
+            self.assertIsNone(payload["tag"], "an untagged candidate must not claim a release tag")
+
+    def test_artifact_verification_rejects_changed_payload_and_wrong_release_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp)
+            resources = package / "resources"
+            notices = resources / "notices"
+            notices.mkdir(parents=True)
+            for name in ("Ludo.exe", "LICENSES.chromium.html"):
+                (package / name).write_bytes(b"fixture")
+            (notices / "Ludo-LICENSE").write_bytes(b"fixture license")
+            payload = resources / "backend.py"
+            payload.write_bytes(b"original backend")
+            provenance = {"version": "1.2.3", "tag": "v1.2.3",
+                          "files": {"backend.py": runtime.sha256(payload)}}
+            manifest = notices / "provenance.json"
+            manifest.write_text(json.dumps(provenance), encoding="utf-8")
+            checker.verify_files(package, "1.2.3")
+            with self.assertRaises(AssertionError):
+                checker.verify_files(package, "1.2.4")
+            payload.write_bytes(b"changed backend")
+            with self.assertRaisesRegex(AssertionError, "backend.py"):
+                checker.verify_files(package, "1.2.3")
+            payload.write_bytes(b"original backend")
+            provenance["tag"] = "v1.2.4"
+            manifest.write_text(json.dumps(provenance), encoding="utf-8")
+            with self.assertRaises(AssertionError):
+                checker.verify_files(package, "1.2.3")
+            provenance["tag"] = "v1.2.3"
+            manifest.write_text(json.dumps(provenance), encoding="utf-8")
+            cache = resources / "python" / "__pycache__"
+            cache.mkdir(parents=True)
+            (cache / "fixture.pyc").write_bytes(b"generated runtime file")
+            with self.assertRaisesRegex(AssertionError, "generated Python bytecode"):
+                checker.verify_files(package, "1.2.3")
 
     def test_missing_redistribution_notice_fails_the_build(self):
         with tempfile.TemporaryDirectory() as tmp:

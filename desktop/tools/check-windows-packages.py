@@ -13,6 +13,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import uuid
 import zipfile
 
 DESKTOP = Path(__file__).resolve().parents[1]
@@ -31,13 +32,15 @@ def clean_env(home):
 def verify_files(package, version):
     resources = package / "resources"
     provenance = json.loads((resources / "notices" / "provenance.json").read_text(encoding="utf-8"))
-    assert provenance["version"] == version and provenance["tag"] == f"v{version}"
+    assert provenance["version"] == version and provenance["tag"] in (None, f"v{version}")
     assert (package / "Ludo.exe").is_file()
     assert (package / "LICENSES.chromium.html").is_file()
     assert (resources / "notices" / "Ludo-LICENSE").is_file()
     for name, expected in provenance["files"].items():
         with (resources / name).open("rb") as file:
             assert hashlib.file_digest(file, "sha256").hexdigest() == expected, name
+    for directory in ("python", "app-src"):
+        assert not any((resources / directory).rglob("*.pyc")), "Runtime contains generated Python bytecode"
     return provenance
 
 
@@ -102,18 +105,32 @@ def smoke_backend(package, env):
         assert child.returncode == 0, f"Backend did not shut down cleanly: {child.returncode}"
 
 
-def smoke_application(package, env):
+def smoke_application(package, env, storage_mode="read"):
     node = shutil.which("node")
     if not node:
         raise RuntimeError("Install Node on the builder to run the packaged-executable test harness")
-    subprocess.run([node, str(DESKTOP / "tests" / "windows-app.native.mjs"), str(package / "Ludo.exe")],
+    subprocess.run([node, str(DESKTOP / "tests" / "windows-app.native.mjs"), str(package / "Ludo.exe"), storage_mode],
                    env=env, check=True, timeout=120)
 
 
 def main():
     if sys.platform != "win32":
         raise SystemExit("Run artifact checks on Windows x64")
-    version = json.loads((DESKTOP / "package.json").read_text())["version"]
+    import winreg
+    config = json.loads((DESKTOP / "package.json").read_text(encoding="utf-8"))
+    version = config["version"]
+    # HOME/APPDATA fixtures do not isolate NSIS's real account registry.
+    guid = str(uuid.uuid5(uuid.UUID("50e065bc-3134-11e6-9bab-38c9862bdaf3"), config["build"]["appId"]))
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for view in (winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY):
+            for key in (f"Software\\{guid}",
+                        f"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{guid}"):
+                try:
+                    existing = winreg.OpenKey(hive, key, 0, winreg.KEY_READ | view)
+                except FileNotFoundError:
+                    continue
+                with existing:
+                    raise RuntimeError("Artifact checks require a disposable account with no existing Ludo installation")
     installer = DESKTOP / "release" / f"Ludo-v{version}-win-x64-setup.exe"
     archive = DESKTOP / "release" / f"Ludo-v{version}-win-x64-portable.zip"
     assert installer.stat().st_size > 1_000_000 and archive.stat().st_size > 1_000_000
@@ -135,6 +152,8 @@ def main():
         (roms / "saves").mkdir()
         (roms / "saves" / "keep.sav").write_bytes(b"retained save fixture")
         settings_roundtrip(package, env, roms)
+        smoke_application(package, env, "seed")
+        verify_files(package, version)
         state = home / "Local" / "ludo" / "settings.ini"
         backup = state.with_suffix(".ini.backup")
         moved = root / "relocated 東京"
@@ -175,7 +194,8 @@ def main():
         assert ui_state.read_bytes() == b"retained UI state fixture"
         # Return to the retained ZIP after uninstall; no schema or credential migration.
         settings_roundtrip(moved, env, roms)
-        print("ZIP fresh-user, Unicode, relocation, read-only runtime and HTTP/owner shutdown: OK")
+        smoke_application(moved, env)
+        print("ZIP isolated user-state fixture, Unicode, relocation, read-only runtime and HTTP/owner shutdown: OK")
         print("NSIS uninstall and return to retained ZIP preserve settings/ROM fixtures: OK")
         print("Different-version upgrade/rollback and real pairing/sync remain Windows 11 live gates")
 

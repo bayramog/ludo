@@ -25,8 +25,9 @@ for (const [mode, packaged, expected] of [
       once(events, "quit").then(() => "quit without a startup error dialog"),
     ]);
     assert.equal(spawnArgs?.[0], expected);
-    assert.equal(spawnArgs[1].length, 1);
-    assert.equal(spawnArgs[1][0], path.win32.join(packaged ? path.win32.join(resources, "app-src", "desktop") : desktop, "backend", "server.py"));
+    assert.equal(spawnArgs[1].length, 2);
+    assert.equal(spawnArgs[1][0], "-B", "the embedded interpreter must not write into the runtime");
+    assert.equal(spawnArgs[1][1], path.win32.join(packaged ? path.win32.join(resources, "app-src", "desktop") : desktop, "backend", "server.py"));
     assert.equal(spawnArgs[2].windowsHide, true);
     assert.match(message, /fixture launch failed/);
   });
@@ -96,4 +97,34 @@ test("occupied port detail reaches the startup dialog after stderr closes", asyn
   const [message] = await dialog;
   assert.match(message, /127\.0\.0\.1:8723/);
   assert.match(message, /WinError 10048/);
+});
+
+test("Linux AppImage retains its bundled interpreter and SIGINT shutdown", async () => {
+  let launched;
+  const signals = [];
+  const child = Object.assign(new EventEmitter(), {
+    stdout: new PassThrough(), stderr: new PassThrough(),
+    pid: 1702, exitCode: null, signalCode: null,
+    kill(signal) { signals.push(signal); },
+  });
+  const { app, events } = bootShell({
+    platform: "linux", packaged: true, paths: path.posix,
+    desktop: "/source/desktop", resources: "/opt/Ludo/resources",
+    env: { ROMM_PORT: "8723" }, existsSync: () => true,
+    spawn(...args) { launched = args; return child; },
+  });
+  const loaded = once(events, "load");
+  await new Promise(resolve => setImmediate(resolve));
+  child.stdout.write("[server] listening on http://127.0.0.1:8723\n");
+  await loaded;
+  assert.equal(launched[0], "/opt/Ludo/resources/python/bin/python3");
+  assert.deepEqual(Array.from(launched[1]), ["/opt/Ludo/resources/app-src/desktop/backend/server.py"]);
+  assert.equal(launched[2].stdio[0], "ignore");
+  const quit = once(events, "quit");
+  app.emit("window-all-closed");
+  assert.deepEqual(signals, ["SIGINT"]);
+  child.exitCode = 0;
+  child.emit("exit", 0);
+  child.emit("close", 0);
+  await quit;
 });

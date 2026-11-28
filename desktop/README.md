@@ -83,7 +83,9 @@ profiles waits for the old backend to exit before reopening the port.
 On Windows the shell requests shutdown through the child's stdin. Losing the
 shell also closes that pipe. The backend gives the existing RPC drain time to
 finish, with a ten-second watchdog. A private Windows job contains the backend
-and its descendants. Independent emulator processes stay outside that job.
+and its descendants; already-running external processes are not members.
+Games spawned by the backend would be descendants too: no external-launch
+survival policy is accepted before the F0-03 decision.
 The shell escalates after eleven seconds and waits up to two more for exit.
 POSIX shutdown uses SIGINT and retains the three-second escalation.
 

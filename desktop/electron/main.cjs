@@ -235,7 +235,7 @@ for (const stream of [process.stdout, process.stderr]) {
 function startBackend(host, port) {
   const windows = process.platform === "win32";
   const env = backendEnv(process.env, host, port, PACKAGED, process.platform);
-  const child = spawn(pythonExe(), [SERVER_PY], {
+  const child = spawn(pythonExe(), windows ? ["-B", SERVER_PY] : [SERVER_PY], {
     env, windowsHide: windows,
     stdio: [windows ? "pipe" : "ignore", "pipe", "pipe"],
   });

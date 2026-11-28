@@ -4,7 +4,12 @@ import path from "node:path";
 import { test } from "node:test";
 import { bootShell } from "./support/backend-shell.mjs";
 
-for (const resources of [String.raw`C:\Programs\Ludo\resources`, String.raw`D:\Taşınan 東京\Ludo\resources`]) {
+for (const resources of [
+  String.raw`C:\Programs\Ludo\resources`,
+  String.raw`D:\Taşınan 東京\Ludo\resources`,
+  String.raw`\\server\shared games\東京\Ludo\resources`,
+  String.raw`\\?\C:` + "\\" + "long directory\\".repeat(22) + "Ludo\\resources",
+]) {
   test(`packaged launch ignores external Python after relocation: ${resources}`, async () => {
     const expected = path.win32.join(resources, "python", "python.exe");
     let launched;
@@ -16,7 +21,7 @@ for (const resources of [String.raw`C:\Programs\Ludo\resources`, String.raw`D:\T
     });
     await once(events, "dialog");
     assert.equal(launched[0], expected);
-    assert.deepEqual(Array.from(launched[1]), [path.win32.join(resources, "app-src", "desktop", "backend", "server.py")]);
+    assert.deepEqual(Array.from(launched[1]), ["-B", path.win32.join(resources, "app-src", "desktop", "backend", "server.py")]);
     assert.equal(launched[2].env.PyThOnPaTh, undefined);
     assert.equal(launched[2].env.LUDO_PROFILE, "family");
   });

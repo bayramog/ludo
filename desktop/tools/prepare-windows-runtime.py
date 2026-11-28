@@ -70,7 +70,7 @@ def renderer_notices(notices):
     return packages
 
 
-def write_notices(runtime, version, commit):
+def write_notices(runtime, version, commit, tag=None):
     notices = runtime / "notices"
     notices.mkdir()
     shutil.copy2(ROOT / "LICENSE", notices / "Ludo-LICENSE")
@@ -99,7 +99,7 @@ def write_notices(runtime, version, commit):
     files = {p.relative_to(runtime).as_posix(): sha256(p)
              for p in sorted(runtime.rglob("*")) if p.is_file()}
     provenance = {
-        "version": version, "tag": f"v{version}", "commit": commit, "target": "windows-x64",
+        "version": version, "tag": tag, "commit": commit, "target": "windows-x64",
         "python": {"version": PYTHON_VERSION, "url": PYTHON_URL, "sha256": PYTHON_SHA256},
         "electron": json.loads((DESKTOP / "package-lock.json").read_text())["packages"]["node_modules/electron"]["version"],
         "packages": distributions, "renderer_packages": renderer, "files": files,
@@ -162,6 +162,8 @@ def main():
     if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"], cwd=ROOT):
         raise SystemExit("Use a clean checkout before packaging so provenance identifies the shipped source")
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    tags = subprocess.check_output(["git", "tag", "--points-at", "HEAD"], cwd=ROOT, text=True).splitlines()
+    tag = f"v{version}" if f"v{version}" in tags else None
     runtime = DESKTOP / "runtime"
     archive = verified_python(runtime / "_cache")
     # Clean only the three explicitly owned output directories; never merge an old runtime.
@@ -191,7 +193,7 @@ def main():
         library.unlink()  # The engine's Linux-only Sigil package data is not a Windows DLL.
     stage_sources(runtime)
     verify_runtime(runtime, version)
-    write_notices(runtime, version, commit)
+    write_notices(runtime, version, commit, tag)
     print(f"Windows runtime ready: v{version} ({commit})")
 
 

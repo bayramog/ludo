@@ -22,6 +22,9 @@ jobs:
   packages:
     # Hosted Windows Server is automation evidence, not Windows 11 device acceptance.
     runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
     env:
       PYTHONUTF8: '1'
       PYTHONIOENCODING: utf-8
