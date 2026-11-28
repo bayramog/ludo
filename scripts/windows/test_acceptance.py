@@ -171,8 +171,8 @@ class AcceptanceTests(unittest.TestCase):
                     del changed_tracking["issues"]["CORE-snes9x"]
                 elif mutate == "empty-libretro":
                     backend = next(b for r in changed_matrix["systems"] if r["scope"] == "included"
-                                   for b in r["backends"] if b["emulator"] == "libretro")
-                    backend["cores"] = []
+                                   for b in r["variants"] if b["emulator"] == "libretro")
+                    backend["core"] = None
                 else:
                     changed_tracking["issues"]["CORE-snes9x"] = copy.deepcopy(
                         changed_tracking["issues"]["CORE-mgba"])
