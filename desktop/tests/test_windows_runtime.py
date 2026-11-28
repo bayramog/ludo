@@ -2,6 +2,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -93,6 +94,39 @@ class RuntimeTests(unittest.TestCase):
                     runtime.verified_python(cache)
             self.assertEqual(list(cache.iterdir()), [])
 
+    def test_runtime_preparation_keeps_downloads_outside_clean_and_legacy_staging(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                desktop = root / "desktop"
+                (desktop / "dist").mkdir(parents=True)
+                (desktop / "dist" / "index.html").write_text("built UI")
+                (root / "decky_plugin").mkdir()
+                for package in (desktop / "package.json", root / "decky_plugin" / "package.json"):
+                    package.write_text(json.dumps({"version": "1.2.3"}))
+                target = desktop / "runtime"
+                if legacy:
+                    (target / "_cache").mkdir(parents=True)
+                    (target / "_cache" / "old.zip").write_bytes(b"legacy cache")
+
+                def extract(destination):
+                    self.assertEqual(destination, target / "python")
+                    self.assertTrue(destination.is_dir())
+                    self.assertFalse((target / "_cache").exists())
+                    raise RuntimeError("fixture extraction boundary")
+
+                with patch.object(runtime, "ROOT", root), patch.object(runtime, "DESKTOP", desktop), \
+                        patch.object(runtime.sys, "platform", "win32"), \
+                        patch.object(runtime.sys, "version_info", (3, 13)), \
+                        patch.object(runtime.platform, "machine", return_value="AMD64"), \
+                        patch.object(runtime.subprocess, "check_output", side_effect=[b"", "commit\n", ""]), \
+                        patch.object(runtime, "verified_python", return_value=root / "python.zip") as download, \
+                        patch.object(runtime.zipfile, "ZipFile") as archive:
+                    archive.return_value.__enter__.return_value.extractall.side_effect = extract
+                    with self.assertRaisesRegex(RuntimeError, "fixture extraction boundary"):
+                        runtime.main()
+                    download.assert_called_once_with(desktop / ".cache" / "windows-runtime")
+
     def test_staging_keeps_backend_helpers_and_built_assets_after_relocation(self):
         with tempfile.TemporaryDirectory(prefix="ludo-東京-") as tmp:
             base = Path(tmp)
@@ -124,6 +158,11 @@ class RuntimeTests(unittest.TestCase):
             (info / "METADATA").write_text("Name: fixture\nVersion: 1.2\n")
             (info / "LICENSE.rst").write_text("Fixture redistribution notice")
             (info / "RECORD").write_text("fixture-1.2.dist-info/LICENSE.rst,,\n")
+            (target / "_cache").mkdir()
+            (target / "_cache" / Path(runtime.PYTHON_URL).name).write_bytes(b"build-time download")
+            (target / "unshipped.txt").write_text("not selected by electron-builder")
+            (target / "app-src" / "desktop").mkdir(parents=True)
+            (target / "app-src" / "desktop" / "server.py").write_text("backend fixture")
             with patch.object(runtime, "RENDERER_PACKAGES", ()):
                 runtime.write_notices(target, "1.2.3", "fixture-commit")
             notices = target / "notices"
@@ -137,6 +176,24 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(payload["version"], "1.2.3")
             self.assertEqual(payload["commit"], "fixture-commit")
             self.assertIsNone(payload["tag"], "an untagged candidate must not claim a release tag")
+            resources = json.loads(subprocess.check_output(
+                ["node", "-e",
+                 "console.log(JSON.stringify(require('./electron-builder.windows.cjs').extraResources))"],
+                cwd=TOOL.parents[1], text=True))
+            shipped = {}
+            for resource in resources:
+                source = Path(resource["from"])
+                if source.parts[0] != "runtime":
+                    continue
+                self.assertNotIn("filter", resource, "Regression fixture requires unfiltered runtime resources")
+                for file in (target / source.relative_to("runtime")).rglob("*"):
+                    if file.is_file():
+                        name = (Path(resource["to"]) / file.relative_to(
+                            target / source.relative_to("runtime"))).as_posix()
+                        if name != "notices/provenance.json":
+                            shipped[name] = runtime.sha256(file)
+            self.assertEqual(payload["files"], shipped)
+            self.assertFalse(any("_cache" in Path(name).parts for name in payload["files"]))
 
     def test_artifact_verification_rejects_changed_payload_and_wrong_release_identity(self):
         with tempfile.TemporaryDirectory() as tmp:

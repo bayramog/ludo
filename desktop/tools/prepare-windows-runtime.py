@@ -97,7 +97,8 @@ def write_notices(runtime, version, commit, tag=None):
             "licenses": copied,
         })
     files = {p.relative_to(runtime).as_posix(): sha256(p)
-             for p in sorted(runtime.rglob("*")) if p.is_file()}
+             for name in ("python", "app-src", "notices")
+             for p in sorted((runtime / name).rglob("*")) if p.is_file()}
     provenance = {
         "version": version, "tag": tag, "commit": commit, "target": "windows-x64",
         "python": {"version": PYTHON_VERSION, "url": PYTHON_URL, "sha256": PYTHON_SHA256},
@@ -165,13 +166,13 @@ def main():
     tags = subprocess.check_output(["git", "tag", "--points-at", "HEAD"], cwd=ROOT, text=True).splitlines()
     tag = f"v{version}" if f"v{version}" in tags else None
     runtime = DESKTOP / "runtime"
-    archive = verified_python(runtime / "_cache")
-    # Clean only the three explicitly owned output directories; never merge an old runtime.
-    for name in ("python", "app-src", "notices"):
+    archive = verified_python(DESKTOP / ".cache" / "windows-runtime")
+    # Remove the legacy download cache as well as the explicitly owned outputs.
+    for name in ("python", "app-src", "notices", "_cache"):
         if (runtime / name).exists():
             shutil.rmtree(runtime / name)
     python = runtime / "python"
-    python.mkdir()
+    python.mkdir(parents=True)
     with zipfile.ZipFile(archive) as bundle:
         bundle.extractall(python)
     site = python / "Lib" / "site-packages"
