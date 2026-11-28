@@ -60,6 +60,7 @@
       "test_retroarch_process_detect.py",
       "test_rom_match_cache.py",
       "test_save_channels.py",
+      "test_save_adapters.py",
       "test_save_file_category.py",
       "test_save_naming.py",
       "test_server_delete.py",

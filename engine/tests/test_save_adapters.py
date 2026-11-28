@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import xml.etree.ElementTree as ET
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -15,6 +16,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from romm_sync_engine import emulator_saves, folder_saves, save_adapters as A
 from romm_sync_engine.save_channels import rom_file_for_save
 from romm_sync_engine import sync_core
+from romm_sync_engine import retrobat_saves
+from romm_sync_engine.installations import InstallationProfile
+from romm_sync_engine.retrobat_launcher import LaunchContext
 from romm_sync_engine.sync_core import AutoSyncManager, RetroArchInterface, SaveFileHandler
 
 
@@ -497,6 +501,237 @@ with zipfile.ZipFile(packed) as z:
             with A.staged_file(self.source, replace_existing=False) as staged:
                 staged.write_bytes(b'must not replace existing slot')
         self.assertEqual(self.source.read_bytes(), b'progress')
+
+
+class NativeRetroBatTests(unittest.TestCase):
+    EMULATORS = (
+        'jynx', 'jzintv', 'kega-fusion', 'kronos', 'linuxloader', 'm2emulator',
+        'magicengine', 'mame64', 'mandarine', 'mednafen', 'melonds', 'mesen',
+        'mgba', 'mupen64', 'nosgba', 'openmsx', 'oricutron', 'pcsx2', 'pcsx2x6',
+    )
+    BRIEF_ONLY_VARIANTS = (
+        ('sega32x', 'kega-fusion', 'sega32x'),
+        ('mastersystem', 'mednafen', 'mastersystem'),
+        ('megadrive', 'mednafen', 'megadrive'),
+        ('nes', 'mednafen', 'nes'),
+        ('saturn', 'mednafen', 'saturn'),
+        ('segastv', 'mednafen', 'saturn'),
+        ('gbc', 'mednafen', 'gb'),
+    )
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.profile = InstallationProfile(
+            'native-a', 'Native A', 'retrobat', 'retrobat', 'emulatorlauncher',
+            str(self.root), str(self.root / 'roms'), str(self.root / 'saves'),
+            str(self.root / 'states'), str(self.root / 'metadata'))
+        self.save_root = self.root / 'custom saves'
+        self.state_root = self.root / 'custom states'
+        for root in (self.save_root, self.state_root):
+            root.mkdir()
+            (root / 'unrelated.card').write_bytes(b'other game')
+
+    def fixture(self, system, emulator, core=''):
+        suffix = retrobat_saves.CONTENT_SUFFIXES.get(system, ('.nds',))[0]
+        member = f'{system}/Game (USA){suffix}'
+        rom = Path(self.profile.roms) / member
+        rom.parent.mkdir(parents=True, exist_ok=True)
+        rom.write_bytes(b'synthetic content')
+        context = LaunchContext(system, emulator, core, str(rom), '', '', ())
+        layout = retrobat_saves.LAYOUTS.get(emulator)
+        version = layout['version'] if layout else 'unverified'
+        ident = A.SaveIdentity(12, member, self.profile.id, emulator, version,
+                               core or 'none', 'none', 'state', '1',
+                               f'{emulator}-state', 'windows')
+        config = self.root / 'emulators' / emulator / (
+            layout['config'] if layout else 'unknown.cfg')
+        config.parent.mkdir(parents=True, exist_ok=True)
+        if emulator == 'mgba':
+            config.write_text(
+                '[ports.qt]\r\nsavegamePath=' + str(self.save_root)
+                + '\r\nsavestatePath=' + str(self.state_root) + '\r\n',
+                encoding='utf-8-sig')
+        elif emulator == 'mesen':
+            config.write_text(json.dumps({'Preferences': {
+                'OverrideSaveDataFolder': True, 'SaveDataFolder': str(self.save_root),
+                'OverrideSaveStateFolder': True, 'SaveStateFolder': str(self.state_root),
+            }}), encoding='utf-8-sig')
+        elif emulator == 'melonds':
+            config.write_text(
+                '[Emu]\nConsoleType=0\n[Savestate]\nRelocSRAM=false\n'
+                '[Instance0]\nSaveFilePath=' + json.dumps(str(self.save_root))
+                + '\nSavestatePath=' + json.dumps(str(self.state_root)) + '\n')
+        else:
+            config.write_text('unverified config')
+        return context, ident, config
+
+    def adapter(self, context, ident, config, **kwargs):
+        return retrobat_saves.file_adapter(
+            self.profile, context, ident, config, lambda: False,
+            members=(ident.member,), **kwargs)
+
+    def test_every_batch_manifest_variant_round_trips_or_explicitly_refuses(self):
+        manifest = Path(__file__).resolve().parents[2] / (
+            'docs/windows/sources/es_systems-8.3.1.cfg')
+        visited = set()
+        for system in ET.parse(manifest).getroot().findall('system'):
+            for emulator in system.findall('emulators/emulator'):
+                runtime = emulator.get('name')
+                if runtime not in self.EMULATORS:
+                    continue
+                for core in emulator.findall('cores/core') or [None]:
+                    core = core.text if core is not None else ''
+                    name = system.findtext('name')
+                    visited.add(runtime)
+                    with self.subTest(system=name, emulator=runtime, core=core):
+                        context, ident, config = self.fixture(name, runtime, core)
+                        layout = retrobat_saves.LAYOUTS.get(runtime)
+                        if layout is None or name not in layout['systems']:
+                            for kind in ('save', 'state'):
+                                with self.assertRaisesRegex(NotImplementedError, 'unknown'):
+                                    self.adapter(context, replace(ident, kind=kind), config)
+                        else:
+                            adapter = self.adapter(context, ident, config)
+                            expected = {'mgba': '.ss1', 'mesen': '_1.mss',
+                                        'melonds': '.ml1'}[runtime]
+                            self.assertEqual(adapter.path,
+                                             self.state_root / ('Game (USA)' + expected))
+                            adapter.path.write_bytes(b'native fixture bytes')
+                            packed = self.root / 'artifact.zip'
+                            adapter.pack(packed)
+                            adapter.path.write_bytes(b'new progress')
+                            adapter.restore(packed)
+                            self.assertEqual(adapter.path.read_bytes(), b'native fixture bytes')
+                            self.assertTrue(any(
+                                p.read_bytes() == b'new progress'
+                                for p in self.state_root.glob('*.backup-*')))
+                            battery = replace(ident, kind='save', slot='battery',
+                                              format=f'{runtime}-save')
+                            if name in layout.get('save_systems', layout['systems']):
+                                save = self.adapter(context, battery, config)
+                                save.path.write_bytes(b'battery fixture')
+                                save.pack(packed)
+                                save.path.write_bytes(b'new battery')
+                                save.restore(packed)
+                                self.assertEqual(save.path.read_bytes(), b'battery fixture')
+                            else:
+                                with self.assertRaisesRegex(NotImplementedError, 'incomplete'):
+                                    self.adapter(context, battery, config)
+                        self.assertEqual((self.state_root / 'unrelated.card').read_bytes(),
+                                         b'other game')
+        self.assertEqual(visited, set(self.EMULATORS))
+        for system, runtime, core in self.BRIEF_ONLY_VARIANTS:
+            with self.subTest(brief_variant=(system, runtime, core)):
+                context, ident, config = self.fixture(system, runtime, core)
+                for kind in ('save', 'state'):
+                    with self.assertRaisesRegex(NotImplementedError, 'unknown'):
+                        self.adapter(context, replace(ident, kind=kind), config)
+
+    def test_battery_and_all_numbered_slots_use_effective_overrides(self):
+        for emulator, system, core, slots in (
+                ('mgba', 'gba', 'mgba', range(10)),
+                ('mesen', 'nes', '', range(1, 8)),
+                ('melonds', 'nds', '', range(1, 9))):
+            context, ident, config = self.fixture(system, emulator, core)
+            for slot in slots:
+                with self.subTest(emulator=emulator, slot=slot):
+                    adapter = self.adapter(context, replace(ident, slot=str(slot)), config)
+                    self.assertEqual(adapter.path.parent, self.state_root)
+            battery = replace(ident, kind='save', slot='battery', format=f'{emulator}-save')
+            adapter = self.adapter(context, battery, config)
+            self.assertEqual(adapter.path, self.save_root / 'Game (USA).sav')
+            adapter.path.write_bytes(b'battery')
+            packed = self.root / 'battery.zip'
+            adapter.pack(packed)
+            adapter.path.write_bytes(b'new battery')
+            adapter.restore(packed)
+            self.assertEqual(adapter.path.read_bytes(), b'battery')
+        for system in ('nes', 'fds'):
+            context, ident, config = self.fixture(system, 'mesen')
+            for slot, suffix in (
+                    ('battery', '.sav'), ('chr-battery', '.chr.sav'),
+                    ('disk-patch', '.ips'), ('chr-disk-patch', '.chr.ips')):
+                with self.subTest(system=system, component=slot):
+                    battery = replace(ident, kind='save', slot=slot, format='mesen-save')
+                    self.assertEqual(self.adapter(context, battery, config).path,
+                                     self.save_root / ('Game (USA)' + suffix))
+
+    def test_unproven_slots_versions_formats_members_and_aliases_fail_closed(self):
+        context, ident, config = self.fixture('gba', 'mgba', 'mgba')
+        for slot in ('10', 'auto', '01', '\u00b2', '-1'):
+            with self.subTest(slot=slot), self.assertRaises((ValueError, NotImplementedError)):
+                self.adapter(context, replace(ident, slot=slot), config)
+        for field, value in (
+                ('runtime_version', '0.10.4'), ('core', 'other'),
+                ('installation_id', 'other'), ('member', 'other/Game (USA).nds'),
+                ('format', 'memory-card'), ('os', 'linux')):
+            with self.subTest(field=field), self.assertRaises((ValueError, NotImplementedError)):
+                self.adapter(context, replace(ident, **{field: value}), config)
+        with self.assertRaisesRegex(ValueError, 'Ambiguous'):
+            retrobat_saves.file_adapter(
+                self.profile, context, ident, config, lambda: False,
+                members=(ident.member, 'other/GAME (USA).gba'))
+        with self.assertRaisesRegex(ValueError, 'absent'):
+            retrobat_saves.file_adapter(
+                self.profile, context, ident, config, lambda: False, members=())
+        config.write_text('[ports.qt]\nsavegamePath=relative\nsavestatePath=relative\n')
+        with self.assertRaisesRegex(NotImplementedError, 'relative'):
+            self.adapter(context, ident, config)
+        context, ident, config = self.fixture('nds', 'melonds')
+        rom = Path(context.rom)
+        rom.rename(rom.with_suffix('.zip'))
+        context = replace(context, rom=str(rom.with_suffix('.zip')))
+        ident = replace(ident, member=ident.member.removesuffix('.nds') + '.zip')
+        with self.assertRaisesRegex(NotImplementedError, 'unresolved'):
+            self.adapter(context, ident, config)
+
+    def test_native_configs_refuse_shared_or_relocated_storage_and_writer(self):
+        for extra in ('[Emu]\nConsoleType=1\n', '[Savestate]\nRelocSRAM=true\n',
+                      '[Instance1]\nSaveFilePath="other"\n',
+                      '[DLDI]\nEnable=true\n'):
+            context, ident, config = self.fixture('nds', 'melonds')
+            config.write_text(
+                '[Instance0]\nSaveFilePath=' + json.dumps(str(self.save_root))
+                + '\nSavestatePath=' + json.dumps(str(self.state_root)) + '\n' + extra)
+            with self.subTest(extra=extra), self.assertRaises(NotImplementedError):
+                self.adapter(context, ident, config)
+        context, ident, config = self.fixture('gba', 'mgba', 'mgba')
+        adapter = retrobat_saves.file_adapter(
+            self.profile, context, ident, config, lambda: True, members=(ident.member,))
+        with self.assertRaisesRegex(RuntimeError, 'running'):
+            adapter.discover()
+        context, ident, config = self.fixture('nes', 'mesen')
+        config.write_text('{"Preferences": {"OverrideSaveStateFolder": false}}')
+        with self.assertRaisesRegex(NotImplementedError, 'ownership'):
+            self.adapter(context, ident, config)
+
+    def test_two_installations_use_their_own_configs_and_restore_destinations(self):
+        context, ident, config = self.fixture('gba', 'mgba', 'mgba')
+        source = self.adapter(context, ident, config)
+        source.path.write_bytes(b'installation A')
+        packed = self.root / 'installation-a.zip'
+        source.pack(packed)
+        self.root /= 'installation B'
+        self.root.mkdir()
+        self.profile = replace(self.profile, id='native-b', root=str(self.root),
+                               roms=str(self.root / 'roms'))
+        self.save_root = self.root / 'custom saves'
+        self.state_root = self.root / 'custom states'
+        context_b, ident_b, config_b = self.fixture('gba', 'mgba', 'mgba')
+        target = self.adapter(context_b, ident_b, config_b)
+        target.restore(packed)
+        self.assertNotEqual(source.path, target.path)
+        self.assertEqual(target.path.read_bytes(), b'installation A')
+        self.assertEqual(source.path.read_bytes(), b'installation A')
+        with self.assertRaisesRegex(ValueError, 'selected installation'):
+            self.adapter(context_b, ident_b, config)
+        with self.assertRaisesRegex(ValueError, 'selected launch'):
+            self.adapter(context_b, ident, config_b)
+        config_b.write_text('[ports.qt]\nsavegamePath=missing\n')
+        with self.assertRaises(KeyError):
+            self.adapter(context_b, ident_b, config_b)
 
 
 if __name__ == '__main__':
