@@ -151,6 +151,9 @@ Local verification: macOS/Darwin arm64, CPython 3.13.16, integration base
 | `.venv/bin/python -m compileall -q engine/romm_sync_engine/retroarch_saves.py engine/tests/test_core_b3_layouts.py` | Passed. |
 | `git diff --check` / staged whitespace check | Passed. |
 
+The following results describe the first pass, before the integration merge.
+They are superseded by the second-pass verification below.
+
 The user-supplied six-failure historical baseline is not the full behavior of
 this integrated checkout. The runner now inventories 102 scripts and refuses
 unclassified entries before execution. These nine pre-existing gaps were
@@ -180,3 +183,38 @@ Most failures involve the pre-existing missing backend `_update_restriction`,
 plus installation/release/path fixture contracts. No backend or existing
 test behavior was changed to suppress them. No Windows CI run was dispatched,
 no network writes were performed, and no desktop/Decky build was required.
+
+## Second-pass review
+
+Merged integration tip `d475caa2363eaca645fdc79abdf3bbd79fc07a2a` without
+discarding either intent: core filename resolution remains opt-in, while
+artifact replacement is imported from the integration-owned `save_adapters`.
+The batch's failure-injection fixture now patches that actual writer, rather
+than the removed RetroArch-local implementation. First merged verification:
+backend 718 passed; engine 100 selected files, 93 passed, the six inherited
+macOS groups failed plus that batch fixture, two documented native exclusions.
+All six inherited groups were reproduced read-only in the integration
+worktree at the same tip; none is in batch-owned files.
+
+Save-name/byte-transport cases now enumerate every admitted format for every
+manifest-checked variant, instead of maintaining a second handwritten variant
+table. Expected filenames remain independent of the production templates.
+Relative fallback roots and non-component library names are refused. An
+archive-qualified `archive.zip#member` path is also refused: the caller must
+resolve the actual member, not let a ZIP pseudo-path become a guessed stem or
+content-directory override. No new writer or shared-container adapter was
+added.
+
+Common frontend filenames are grounded in RetroArch 1.22.2
+[`runloop_path_set_names` and `runloop_get_savestate_path`](https://github.com/libretro/RetroArch/blob/v1.22.2/runloop.c#L7615-L7644):
+the former appends `.srm`/`.state`, the latter leaves zero unnumbered,
+appends positive slots and maps negative slots to `.auto`. The caller uses
+the existing bank's `auto` identity, not an arbitrary negative slot string.
+[`task_save.c`](https://github.com/libretro/RetroArch/blob/v1.22.2/tasks/task_save.c#L1124-L1178)
+passes the complete state path to thumbnail generation. These are source
+contracts, not a claim that every core binary can serialize every game.
+The pinned RetroBat
+[`build.ini`](https://github.com/RetroBat-Official/retrobat/blob/ec36b1310a72c9ba5cd159525f96bbf0246170aa/build.ini)
+requests RetroArch 1.22.2 but downloads emulatorLauncher from a moving
+`continuous` URL. That source does not provide an immutable 8.3.1 launcher
+commit; the effective installed/generated config remains required.

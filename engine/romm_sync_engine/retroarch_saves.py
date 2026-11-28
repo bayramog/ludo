@@ -73,11 +73,13 @@ def core_artifact_paths(core, system, content_path, config_file, library_name,
     if system not in systems:
         raise ValueError(f'{core} is not a pinned manifest variant for {system}')
     if (not isinstance(library_name, str) or not library_name
-            or len(portable_member(library_name).parts) != 1):
+            or portable_member(library_name).name != library_name):
         raise ValueError('Actual runtime library name must be one portable component')
     content = Path(content_path)
     if not content.is_absolute():
         raise ValueError('Exact loaded content path must be absolute')
+    if '#' in str(content):
+        raise ValueError('Archive-qualified content requires an explicitly resolved member path')
     portable_member(content.name)
     if kind == 'save':
         if save_format not in formats:
@@ -114,6 +116,8 @@ def core_artifact_paths(core, system, content_path, config_file, library_name,
         config_file, content, library_name, defaults, application_dir, session)
     if root_key not in directories:
         raise NotImplementedError(f'{core}/{system}: effective {root_key} directory is unknown')
+    if not directories[root_key].is_absolute():
+        raise ValueError(f'{core}/{system}: effective {root_key} directory must be absolute')
     path = directories[root_key] / filename
     return ({'payload': path, 'thumbnail': path.with_name(path.name + '.png')}
             if kind == 'state' else {'payload': path})

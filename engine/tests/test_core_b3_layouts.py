@@ -33,28 +33,12 @@ LIBRARIES = {
     'melonds': 'melonDS', 'melondsds': 'melonDS DS',
 }
 
-SAVE_CASES = (
-    ('jollycv', 'colecovision', 'srm', 'Game (USA).srm'),
-    ('jollycv', 'crvision', 'srm', 'Game (USA).srm'),
-    ('mednafen_gba', 'gba', 'sav-md5', 'Game (USA).' + 'a' * 32 + '.sav'),
-    ('mednafen_gba', 'gba', 'eep-md5', 'Game (USA).' + 'a' * 32 + '.eep'),
-    ('mednafen_gba', 'gba', 'srm', 'Game (USA).srm'),
-    ('mednafen_ngp', 'ngp', 'flash', 'Game (USA).flash'),
-    ('mednafen_ngp', 'ngpc', 'flash', 'Game (USA).flash'),
-    ('mednafen_pce', 'pcengine', 'srm', 'Game (USA).srm'),
-    ('mednafen_pce', 'pcenginecd', 'srm', 'Game (USA).srm'),
-    ('mednafen_pce_fast', 'pcengine', 'srm', 'Game (USA).srm'),
-    ('mednafen_pce_fast', 'pcenginecd', 'srm', 'Game (USA).srm'),
-    ('mednafen_pcfx', 'pcfx', 'srm', 'Game (USA).srm'),
-    ('mednafen_snes', 'snes', 'srm', 'Game (USA).srm'),
-    ('mednafen_snes', 'snes', 'rtc', 'Game (USA).rtc'),
-    ('mednafen_supergrafx', 'supergrafx', 'srm', 'Game (USA).srm'),
-    ('mednafen_vb', 'virtualboy', 'srm', 'Game (USA).srm'),
-    ('mednafen_wswan', 'wswan', 'srm', 'Game (USA).srm'),
-    ('mednafen_wswan', 'wswanc', 'srm', 'Game (USA).srm'),
-    ('melonds', 'nds', 'sav', 'Game (USA).sav'),
-    ('melondsds', 'nds', 'srm', 'Game (USA).srm'),
-)
+EXPECTED_SAVE_NAMES = {
+    'srm': 'Game (USA).srm', 'rtc': 'Game (USA).rtc',
+    'flash': 'Game (USA).flash', 'sav': 'Game (USA).sav',
+    'sav-md5': 'Game (USA).' + 'a' * 32 + '.sav',
+    'eep-md5': 'Game (USA).' + 'a' * 32 + '.eep',
+}
 
 
 class CoreLayoutTests(unittest.TestCase):
@@ -127,7 +111,10 @@ class CoreLayoutTests(unittest.TestCase):
                     self.assertEqual(self.cfg.read_bytes(), before)
 
     def test_documented_save_names_and_versioned_roundtrip(self):
-        for core, system, fmt, filename in SAVE_CASES:
+        cases = ((core, system, fmt, EXPECTED_SAVE_NAMES[fmt])
+                 for core, (systems, formats, _) in CORE_FILE_LAYOUTS.items()
+                 for system in systems for fmt in formats)
+        for core, system, fmt, filename in cases:
             with self.subTest(core=core, system=system, format=fmt):
                 target = self.paths(core, system, 'save', save_format=fmt,
                                     rom_md5='a' * 32, core_options={
@@ -194,10 +181,16 @@ class CoreLayoutTests(unittest.TestCase):
         with self.assertRaisesRegex(NotImplementedError, 'directory is unknown'):
             self.paths('jollycv', 'colecovision', 'state', slot='0')
         for library, content in (('../foreign', self.content), ('', self.content),
+                                 ('JollyCV/', self.content),
+                                 ('JollyCV', self.content.with_name('set.zip#game.rom')),
                                  ('JollyCV', Path('relative.rom'))):
             with self.subTest(library=library, content=content), self.assertRaises(ValueError):
                 core_artifact_paths('jollycv', 'colecovision', content, self.cfg,
                                     library, 'state', {}, slot='0')
+        with self.assertRaisesRegex(ValueError, 'directory must be absolute'):
+            core_artifact_paths('jollycv', 'colecovision', self.content, self.cfg,
+                                'JollyCV', 'state', {'states': Path('relative')},
+                                slot='0')
 
     def test_session_member_overrides_and_two_installations(self):
         self.override('melonDS', 'disc1', 'savefile_directory = ":/disc saves"\n')
@@ -231,7 +224,7 @@ class CoreLayoutTests(unittest.TestCase):
                 raise PermissionError('synthetic sharing violation')
             return original(source, destination)
 
-        with patch('romm_sync_engine.retroarch_saves.os.replace', side_effect=fail_thumbnail):
+        with patch('romm_sync_engine.save_adapters.os.replace', side_effect=fail_thumbnail):
             with self.assertRaises(PermissionError):
                 replace_artifacts({payload: b'new state', thumbnail: b'new png'}, backup=True)
         self.assertEqual(payload.read_bytes(), b'old state')
