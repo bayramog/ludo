@@ -4378,6 +4378,75 @@ class LudoBackend:
             logging.error(f"delete_collection_roms error: {e}", exc_info=True)
             return False
 
+    async def get_installation_setup_enabled(self):
+        return sys.platform == 'win32'
+
+    async def get_installation_setup(self, roots=None, reselect_root: str = ''):
+        """Inspect installation candidates without touching settings/frontends."""
+        import configparser
+        from .installation_setup import installation_setup, read_selection
+        try:
+            if self._settings is None:
+                config = configparser.ConfigParser(interpolation=None)
+                await asyncio.to_thread(
+                    read_settings, config, _paths.profile_dir(_paths.profile_id()) / 'settings.ini')
+                selection = config.get('InstallationSetup', 'selection', fallback='')
+            else:
+                selection = self._settings.get('InstallationSetup', 'selection', '')
+            registered = await asyncio.to_thread(InstallationStore(_paths.machine_dir()).load)
+            return await asyncio.to_thread(
+                installation_setup, [] if roots is None else roots,
+                read_selection(selection), sys.platform == 'win32',
+                registered, reselect_root)
+        except configparser.Error:
+            logging.warning("Installation preview failed: invalid Ludo settings format")
+            return {'success': False, 'enabled': sys.platform == 'win32',
+                    'message': 'Could not read Ludo settings. Restore a valid settings backup and retry.'}
+        except (OSError, ValueError) as e:
+            logging.warning("Installation preview failed: %s", e)
+            return {'success': False, 'enabled': sys.platform == 'win32', 'message': str(e)}
+
+    async def select_installation_setup(self, root: str, identity: str = ''):
+        """Remember a reviewed diagnostic root, not an active emulator adapter."""
+        import configparser
+        from .installation_setup import preview_installation
+        try:
+            if not isinstance(root, str):
+                raise ValueError('Choose an installation folder.')
+            registered = await asyncio.to_thread(InstallationStore(_paths.machine_dir()).load)
+            canonical = os.path.normcase(str(Path(root).expanduser().resolve()))
+            profile = next((entry for entry in registered
+                            if os.path.normcase(str(Path(entry.root).resolve())) == canonical), None)
+            preview = await asyncio.to_thread(preview_installation, root, identity, profile)
+            if preview['availability'] != 'available':
+                raise ValueError('Installation is incomplete or missing. '
+                                 'Review the paths and retry; existing settings are unchanged.')
+            settings = self._require_settings()
+            # Keep disk and the shared parser unchanged on a failed replace.
+            with SettingsManager._lock:
+                config = settings.config
+                had_section = config.has_section('InstallationSetup')
+                previous = config.get('InstallationSetup', 'selection', fallback=None)
+                try:
+                    settings.set('InstallationSetup', 'selection', json.dumps(
+                        {'root': preview['root'], 'identity': preview['identity']}, ensure_ascii=False))
+                except OSError:
+                    if not had_section:
+                        config.remove_section('InstallationSetup')
+                    elif previous is None:
+                        config.remove_option('InstallationSetup', 'selection')
+                    else:
+                        config.set('InstallationSetup', 'selection', previous)
+                    raise
+            return {'success': True, 'selected_root': preview['root']}
+        except configparser.Error:
+            logging.warning("Installation selection failed: invalid Ludo settings format")
+            return {'success': False,
+                    'message': 'Could not read Ludo settings. Restore a valid settings backup and retry.'}
+        except (OSError, ValueError, RuntimeError) as e:
+            logging.warning("Installation selection failed: %s", e)
+            return {'success': False, 'message': str(e)}
+
     async def get_config(self):
         """Get current RomM configuration (never returns the raw password)."""
         try:

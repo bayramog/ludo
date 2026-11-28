@@ -195,12 +195,16 @@ class RetroBatInstallation:
     evidence: str = "inventory-only"
 
 
-def _installation_identity(candidate: Path) -> str:
+def root_identity(candidate: Path) -> str:
     try:
         anchor = f"{os.path.normcase(str(candidate))}|{_volume_identity(candidate)}|{candidate.stat().st_ino}"
     except OSError as exc:
         raise RetroBatError(f"Cannot identify installation: {candidate}") from exc
-    return "retrobat-" + hashlib.sha256(anchor.encode("utf-8")).hexdigest()
+    return hashlib.sha256(anchor.encode("utf-8")).hexdigest()
+
+
+def _installation_identity(candidate: Path) -> str:
+    return "retrobat-" + root_identity(candidate)
 
 
 def inspect_installation(root: str | Path, expected_id: str | None = None) -> RetroBatInstallation:

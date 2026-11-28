@@ -7568,7 +7568,7 @@ class RetroArchInterface:
         if selected is not None and selected.id != 'legacy':
             raise NotImplementedError(
                 f'{selected.id}: runtime adapter is not implemented; no legacy fallback')
-        self.settings = SettingsManager()
+        self.settings = settings if settings is not None else SettingsManager()
 
         # Discovery caches come first: everything below consults them, and both
         # the BIOS manager and (on Windows) config-dir lookup resolve eagerly,
