@@ -52,7 +52,11 @@ with socket.socket() as probe:
 """)
 
 
-def test_startup_timeout_cancels_and_unloads_without_an_orphan_thread(run_desktop):
+@pytest.mark.parametrize("startup", [
+    "await asyncio.Event().wait()",
+    "__import__('time').sleep(.2)",
+])
+def test_startup_timeout_cancels_and_unloads_without_an_orphan_thread(run_desktop, startup):
     run_desktop("""
 import asyncio
 import threading
@@ -60,7 +64,7 @@ from unittest.mock import patch
 unloaded = []
 class Plugin:
     async def _main(self):
-        await asyncio.Event().wait()
+        """ + startup + """
     async def _unload(self):
         unloaded.append(True)
 before = set(threading.enumerate())

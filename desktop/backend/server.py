@@ -184,6 +184,7 @@ class Engine:
         self._ready = threading.Event()
         self._startup_error = None
         self._startup_task = None
+        self._startup_cancelled = threading.Event()
         self._state_lock = threading.Lock()
         self._stopping = False
         self._thread = threading.Thread(target=self._run, name="engine-loop",
@@ -197,6 +198,8 @@ class Engine:
             try:
                 self._startup_task = self.loop.create_task(self.plugin._main())
                 self.loop.run_until_complete(self._startup_task)
+                if self._startup_cancelled.is_set():
+                    raise RuntimeError("engine startup was cancelled")
             except BaseException as e:
                 self._startup_error = e
                 try:
@@ -208,6 +211,11 @@ class Engine:
                 self._ready.set()
             self.loop.run_forever()
         finally:
+            if self._startup_cancelled.is_set() and self._startup_error is None:
+                try:
+                    self.loop.run_until_complete(self.plugin._unload())
+                except Exception:
+                    logging.exception("Desktop cleanup after late startup cancellation")
             pending = asyncio.all_tasks(self.loop)
             for task in pending:
                 task.cancel()
@@ -220,8 +228,12 @@ class Engine:
     def start(self, timeout=60):
         self._thread.start()
         if not self._ready.wait(timeout):
+            # Synchronous startup work can finish before queued cancellation runs.
+            self._startup_cancelled.set()
             def cancel_startup():
-                if self._startup_task is not None:
+                if self._ready.is_set():
+                    self.loop.stop()
+                elif self._startup_task is not None:
                     self._startup_task.cancel()
             try:
                 self.loop.call_soon_threadsafe(cancel_startup)
