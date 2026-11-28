@@ -108,7 +108,7 @@ Fresh verification on macOS arm64 / Python 3.13.16:
 
 | Exact command | Result |
 | --- | --- |
-| `cd app && ../.venv/bin/pytest -q` | Passed: 717 tests, zero failures/skips, 136.76 seconds |
+| `cd app && ../.venv/bin/pytest -q` | Passed at final implementation/research commit `f413546`: 717 tests, zero failures/skips, 135.04 seconds |
 | `.venv/bin/python engine/tests/test_save_adapters.py NativeRetroBatTests` | Passed: 8 methods; all 114 pinned variants plus 6 actual brief-only alternatives; 31 supported state variants / 275 slot mappings and 18 save variants / 27 component mappings |
 | `.venv/bin/python engine/tests/test_save_adapters.py` | Passed: 34 methods |
 | `cd engine && PATH=$PWD/../.venv/bin:$PATH tests/run.sh` | Exit 1: 99 selected files, 93 passed, exactly 6 inherited macOS failed groups and 2 documented native-library exclusions; adapter file passed all 34 methods |
