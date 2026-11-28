@@ -4334,6 +4334,29 @@ class LudoBackend:
             logging.error(f"delete_collection_roms error: {e}", exc_info=True)
             return False
 
+    async def preview_emudeck_installations(self, settings_path: str = None,
+                                            standalone_roots: list = None,
+                                            previous_revision: str = None):
+        """Fresh read-only manager/ES-DE inventory; never applies suggested paths."""
+        from romm_sync_engine.emudeck import preview
+        from romm_sync_engine.frontend_installations import DiscoveryError
+        try:
+            if settings_path is not None and (
+                    not isinstance(settings_path, str) or not settings_path):
+                raise DiscoveryError("settings_path must be a non-empty path")
+            if previous_revision is not None and not isinstance(previous_revision, str):
+                raise DiscoveryError("previous_revision must be a revision string")
+            if standalone_roots is not None and (
+                    not isinstance(standalone_roots, list)
+                    or not all(isinstance(root, str) and root for root in standalone_roots)):
+                raise DiscoveryError("standalone_roots must be a list of executable-root paths")
+            result = await asyncio.to_thread(
+                preview, settings_path, standalone_roots or (), previous_revision)
+            return {'success': True, **result}
+        except (DiscoveryError, OSError) as error:
+            logging.warning("EmuDeck installation preview failed: %s", error)
+            return {'success': False, 'error': str(error), 'read_only': True}
+
     async def get_config(self):
         """Get current RomM configuration (never returns the raw password)."""
         try:
