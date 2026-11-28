@@ -56,6 +56,9 @@ window.__rommNativePads = () => {
 window.__rommDesktop = {
   selfUpdate: process.platform === "linux",
   loginAutostart: process.platform === "win32",
+  trayResidency: process.platform === "win32",
+  getKeepRunningInTray() { return ipcRenderer.invoke("romm:get-keep-running-in-tray"); },
+  setKeepRunningInTray(enabled) { return ipcRenderer.invoke("romm:set-keep-running-in-tray", enabled); },
   getOpenAtLogin() { return ipcRenderer.invoke("romm:get-open-at-login"); },
   setOpenAtLogin(enabled) { return ipcRenderer.invoke("romm:set-open-at-login", enabled); },
   quit() { ipcRenderer.send("romm:quit"); },

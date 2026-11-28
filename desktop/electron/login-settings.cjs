@@ -7,38 +7,63 @@ function loginSettings(app, executable, args) {
     let text;
     try { text = fs.readFileSync(file, "utf8"); }
     catch (error) {
-      if (error.code === "ENOENT") return false;
+      if (error.code === "ENOENT") return {};
       throw error;
     }
-    const settings = JSON.parse(text);
-    if (typeof settings.openAtLogin !== "boolean") throw new Error("Invalid login settings");
-    return settings.openAtLogin;
+    let settings;
+    try { settings = JSON.parse(text); }
+    catch {
+      console.error("[settings] Invalid host settings; using defaults");
+      return {};
+    }
+    if (!settings || typeof settings !== "object" || Array.isArray(settings)) {
+      console.error("[settings] Invalid host settings; using defaults");
+      return {};
+    }
+    for (const key of ["openAtLogin", "keepRunningInTray"]) {
+      if (key in settings && typeof settings[key] !== "boolean") {
+        console.error(`[settings] Invalid ${key}; using default`);
+        delete settings[key];
+      }
+    }
+    return settings;
   }
   function apply(enabled) {
     app.setLoginItemSettings({ openAtLogin: enabled, path: executable, args });
   }
+  function persist(settings, beforeCommit = () => {}) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const temporary = file + ".tmp";
+    try {
+      fs.writeFileSync(temporary, JSON.stringify(settings) + "\n");
+      beforeCommit();
+      fs.renameSync(temporary, file);
+    } finally {
+      fs.rmSync(temporary, { force: true });
+    }
+  }
   return {
-    get: read,
+    get: () => read().openAtLogin ?? false,
+    getKeepRunningInTray: () => read().keepRunningInTray ?? true,
     reconcile() {
       // A new install must not register anything without an explicit opt-in.
-      if (fs.existsSync(file)) apply(read());
+      if (fs.existsSync(file)) apply(read().openAtLogin ?? false);
     },
     set(enabled) {
       if (typeof enabled !== "boolean") throw new TypeError("openAtLogin must be a boolean");
       const previous = read();
-      fs.mkdirSync(path.dirname(file), { recursive: true });
-      const temporary = file + ".tmp";
       try {
-        fs.writeFileSync(temporary, JSON.stringify({ openAtLogin: enabled }) + "\n");
-        apply(enabled);
-        fs.renameSync(temporary, file);
+        persist({ ...previous, openAtLogin: enabled }, () => apply(enabled));
       } catch (error) {
-        try { apply(previous); }
+        try { apply(previous.openAtLogin ?? false); }
         catch (rollback) { throw new AggregateError([error, rollback], "Login setting and rollback failed"); }
         throw error;
-      } finally {
-        fs.rmSync(temporary, { force: true });
       }
+      return enabled;
+    },
+    setKeepRunningInTray(enabled) {
+      if (typeof enabled !== "boolean") throw new TypeError("keepRunningInTray must be a boolean");
+      persist({ ...read(), keepRunningInTray: enabled });
       return enabled;
     },
   };

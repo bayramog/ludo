@@ -66,6 +66,8 @@ export type HostCapabilities = {
   exit: boolean;
   /** Optional per-user login startup, owned by the shell. */
   loginAutostart: boolean;
+  /** User-configurable residency after closing the last application window. */
+  trayResidency: boolean;
 
   /**
    * Steam library tiles are created by writing `shortcuts.vdf` (which needs a
@@ -120,6 +122,9 @@ export type HostApp = {
   /** Unavailable shells reject; callers gate on capabilities.loginAutostart. */
   getOpenAtLogin(): Promise<boolean>;
   setOpenAtLogin(enabled: boolean): Promise<boolean>;
+  /** Unavailable shells reject; callers gate on capabilities.trayResidency. */
+  getKeepRunningInTray(): Promise<boolean>;
+  setKeepRunningInTray(enabled: boolean): Promise<boolean>;
 };
 
 /**

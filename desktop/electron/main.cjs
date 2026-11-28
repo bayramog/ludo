@@ -3,8 +3,8 @@
 //
 // Replaces an earlier GTK3/WebKit2GTK shell. Spawn the
 // existing Python backend (backend/server.py) on a free localhost port at launch,
-// load a BrowserWindow at it. Windows keeps the backend resident in the tray
-// until Quit/session end; Linux still stops on window close.
+// load a BrowserWindow at it. Windows defaults to tray residency, optionally
+// stopping on window close; Linux always stops on window close.
 //
 // Two deliberate departures from that GTK shell:
 //   • Gamepad input uses Chromium's native Gamepad API (see preload.js), not the
@@ -171,6 +171,7 @@ let backend = null; // the Python child process
 let stopping = null; // shared by profile switch and quit
 let quitting = false;
 let win = null;
+let keepRunningInTray = true;
 let tray = null;
 let sessionWindow = null;
 let pendingOpen = false;
@@ -477,6 +478,7 @@ function createWindow(url, fullscreen) {
   win.on("closed", () => {
     win = null;
     if (stopNativeInput) { stopNativeInput(); stopNativeInput = null; }
+    if (process.platform === "win32" && !keepRunningInTray && !quitting) app.quit();
   });
   win.loadURL(url);
 }
@@ -627,7 +629,7 @@ async function boot() {
   appUrl = url;
   if (process.platform === "win32") {
     createTray();
-    if (process.argv.includes("--hidden") && !pendingOpen) {
+    if (keepRunningInTray && process.argv.includes("--hidden") && !pendingOpen) {
       createSessionWindow();
       return;
     }
@@ -644,6 +646,13 @@ if (!app.requestSingleInstanceLock()) {
   if (process.platform === "win32") {
     const login = loginSettings(app, process.execPath,
       PACKAGED ? ["--hidden"] : [DESKTOP_DIR, "--hidden"]);
+    keepRunningInTray = login.getKeepRunningInTray();
+    ipcMain.handle("romm:get-keep-running-in-tray", () => keepRunningInTray);
+    ipcMain.handle("romm:set-keep-running-in-tray", (_event, enabled) => {
+      keepRunningInTray = login.setKeepRunningInTray(enabled);
+      if (!keepRunningInTray && appUrl && (!win || win.isDestroyed())) app.quit();
+      return keepRunningInTray;
+    });
     ipcMain.handle("romm:get-open-at-login", () => login.get());
     ipcMain.handle("romm:set-open-at-login", (_event, enabled) => login.set(enabled));
     app.whenReady().then(() => {
@@ -783,7 +792,7 @@ if (!app.requestSingleInstanceLock()) {
   app.whenReady().then(boot).catch(backendFailure);
 
   app.on("window-all-closed", () => {
-    if (process.platform !== "win32") app.quit();
+    if (process.platform !== "win32" || !keepRunningInTray) app.quit();
   });
   app.on("will-quit", () => {
     tray?.destroy();

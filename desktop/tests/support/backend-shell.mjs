@@ -8,7 +8,7 @@ import vm from "node:vm";
 const main = new URL("../../electron/main.cjs", import.meta.url);
 const requireMain = createRequire(main);
 
-export function bootShell({ packaged, resources, desktop, paths, platform = "win32", env, spawn, existsSync = fs.existsSync, timers = {}, singleInstance = true, argv = [] }) {
+export function bootShell({ packaged, resources, desktop, paths, platform = "win32", env, spawn, existsSync = fs.existsSync, timers = {}, singleInstance = true, argv = [], keepRunningInTray = true, saveTraySetting = v => v }) {
   const events = new EventEmitter();
   const windows = [];
   const trays = [];
@@ -58,7 +58,10 @@ export function bootShell({ packaged, resources, desktop, paths, platform = "win
     },
     path: paths, fs: { existsSync }, child_process: { spawn },
     "./native-input.cjs": { startNativeInput() {} },
-    "./login-settings.cjs": { loginSettings: () => ({ get: () => false, set: v => v, reconcile() {} }) },
+    "./login-settings.cjs": { loginSettings: () => ({
+      get: () => false, set: v => v, reconcile() {},
+      getKeepRunningInTray: () => keepRunningInTray, setKeepRunningInTray: saveTraySetting,
+    }) },
   };
   vm.runInNewContext(fs.readFileSync(main, "utf8"), {
     require: name => modules[name] ?? requireMain(name),

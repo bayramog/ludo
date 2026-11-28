@@ -18,9 +18,11 @@ remain unknown until versioned sources and individual runtime evidence establish
 them. Freezing and validating that inventory belongs to #5 (F0-04); the earlier
 `feat/windows-baseline` inventory is not imported as a support claim here.
 
-The user decided #4 (F0-03): Windows stays resident in the tray for the user
-session. Window close leaves the backend running; explicit Quit/session end
-stops it. Login startup is opt-in and off by default, with no service or scheduled
+The user decided #4 (F0-03): Windows defaults to tray residency for the user
+session, with a live **Keep running in tray when window is closed** setting.
+When on, window close leaves the backend running; when off, close quits and
+stops it. Explicit Quit/session end always stops it.
+Login startup is independent, opt-in and off by default, with no service or scheduled
 task. See [F0-03 evidence and remaining device checks](status/F0-03.md).
 
 ## Tracking and evidence

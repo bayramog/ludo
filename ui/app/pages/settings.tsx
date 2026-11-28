@@ -356,35 +356,36 @@ type ActivityEvent = { kind: string, title: string, detail: string, timestamp: n
 // every section below it down — a visible redraw. Start from this instead.
 let _activityCache: ActivityEvent[] = [];
 
-function LoginStartupSection() {
-  const [enabled, setEnabled] = useState(false);
+function LifetimeSettingRow({ title, subtitle, setting, defaultEnabled, read, write }: {
+  title: string; subtitle: string; setting: string; defaultEnabled: boolean;
+  read: () => Promise<boolean>; write: (enabled: boolean) => Promise<boolean>;
+}) {
+  const [enabled, setEnabled] = useState(defaultEnabled);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
     let alive = true;
-    host.app.getOpenAtLogin().then(value => {
+    read().then(value => {
       if (alive) { setEnabled(value); setBusy(false); }
     }).catch(reason => {
-      console.error('Failed to read login startup:', reason);
-      if (alive) setError('Could not read login startup setting');
+      console.error(`Failed to read ${setting}:`, reason);
+      if (alive) setError(`Could not read ${setting} setting`);
     });
     return () => { alive = false; };
-  }, []);
-  return <V2SettingsSection title="Startup">
-    <V2SettingsRow title="Start at login" disabled={busy}
-      subtitle={error || "Keep Ludo in the tray for your user session. Off by default."}
+  }, [read, setting]);
+  return <V2SettingsRow title={title} disabled={busy}
+      subtitle={error || subtitle}
       right={<V2Switch checked={enabled} />}
       onClick={async () => {
         if (busy) return;
         setBusy(true);
         setError(null);
-        try { setEnabled(await host.app.setOpenAtLogin(!enabled)); }
+        try { setEnabled(await write(!enabled)); }
         catch (reason) {
-          console.error('Failed to set login startup:', reason);
-          setError('Could not save login startup setting');
+          console.error(`Failed to set ${setting}:`, reason);
+          setError(`Could not save ${setting} setting`);
         } finally { setBusy(false); }
-      }} />
-  </V2SettingsSection>;
+      }} />;
 }
 
 export function RecentActivitySection() {
@@ -1268,7 +1269,19 @@ export function SettingsPage() {
 
       <RemovedFromRomMSection />
 
-      {host.capabilities.loginAutostart && <LoginStartupSection />}
+      {(host.capabilities.loginAutostart || host.capabilities.trayResidency) && (
+        <V2SettingsSection title="Startup">
+          {host.capabilities.trayResidency && <LifetimeSettingRow
+            title="Keep running in tray when window is closed"
+            subtitle="Continue background sync after closing the window. On by default."
+            setting="tray residency" defaultEnabled={true}
+            read={host.app.getKeepRunningInTray} write={host.app.setKeepRunningInTray} />}
+          {host.capabilities.loginAutostart && <LifetimeSettingRow
+            title="Start at login" subtitle="Launch Ludo when you sign in. Off by default."
+            setting="login startup" defaultEnabled={false}
+            read={host.app.getOpenAtLogin} write={host.app.setOpenAtLogin} />}
+        </V2SettingsSection>
+      )}
       <V2SettingsSection title="Gameplay">
         <div style={{
           borderRadius: V2.radiusCard, background: V2.surface,

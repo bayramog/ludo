@@ -30,6 +30,9 @@ import type {
 type DesktopBridge = {
   selfUpdate?: boolean;
   loginAutostart?: boolean;
+  trayResidency?: boolean;
+  getKeepRunningInTray?: () => Promise<boolean>;
+  setKeepRunningInTray?: (enabled: boolean) => Promise<boolean>;
   getOpenAtLogin?: () => Promise<boolean>;
   setOpenAtLogin?: (enabled: boolean) => Promise<boolean>;
   quit?: () => void;
@@ -61,6 +64,16 @@ const keyboard: HostKeyboard = {
 // — whether this is an AppImage, a packaged binary or a dev checkout — so the
 // launch spec comes back over the bridge.
 const app: HostApp = {
+  async getKeepRunningInTray() {
+    const api = bridge();
+    if (!api?.trayResidency || !api.getKeepRunningInTray) throw new Error("Tray residency is unavailable");
+    return api.getKeepRunningInTray();
+  },
+  async setKeepRunningInTray(enabled) {
+    const api = bridge();
+    if (!api?.trayResidency || !api.setKeepRunningInTray) throw new Error("Tray residency is unavailable");
+    return api.setKeepRunningInTray(enabled);
+  },
   async getOpenAtLogin() {
     const api = bridge();
     if (!api?.loginAutostart || !api.getOpenAtLogin) throw new Error("Login startup is unavailable");
@@ -108,6 +121,9 @@ const app: HostApp = {
  * assumption.
  */
 const capabilities: HostCapabilities = {
+  get trayResidency() {
+    return !!bridge()?.trayResidency;
+  },
   get loginAutostart() {
     return !!bridge()?.loginAutostart;
   },

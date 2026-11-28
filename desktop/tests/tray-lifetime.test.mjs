@@ -12,8 +12,8 @@ const { loginSettings } = createRequire(import.meta.url)("../electron/login-sett
 const settings = { packaged: false, resources: "", desktop: "/fixture/desktop",
   paths: path.posix, env: { ROMM_PORT: "8723" } };
 
-for (const platform of ["win32", "linux"]) {
-  test(platform + " close policy and tray Open/Quit share owned backend shutdown", async () => {
+for (const [platform, keepRunningInTray] of [["win32", true], ["win32", false], ["linux", true], ["linux", false]]) {
+  test(`${platform} tray=${keepRunningInTray}: close policy and owned backend shutdown`, async () => {
     const signals = [];
     const child = Object.assign(new EventEmitter(), {
       pid: 17, exitCode: null, signalCode: null,
@@ -21,7 +21,7 @@ for (const platform of ["win32", "linux"]) {
       kill: signal => signals.push(signal),
     });
     let spawns = 0;
-    const shell = bootShell({ ...settings, platform, spawn() { spawns++; return child; } });
+    const shell = bootShell({ ...settings, platform, keepRunningInTray, spawn() { spawns++; return child; } });
     const loaded = once(shell.events, "load");
     await new Promise(resolve => setImmediate(resolve));
     child.stdout.write("[server] listening on http://127.0.0.1:8723\n");
@@ -30,7 +30,7 @@ for (const platform of ["win32", "linux"]) {
     shell.events.on("quit", () => { quit = true; });
     shell.windows.find(w => w.options.show !== false).close();
     shell.app.emit("window-all-closed");
-    if (platform === "win32") {
+    if (platform === "win32" && keepRunningInTray) {
       assert.equal(quit, false);
       assert.equal(child.stdin.read(), null);
       const tray = shell.trays[0];
@@ -48,6 +48,9 @@ for (const platform of ["win32", "linux"]) {
       tray.menu[1].click();
       assert.equal(child.stdin.read().toString(), "Q");
       assert.equal(tray.destroyed, undefined, "keep tray until shutdown finishes");
+    } else if (platform === "win32") {
+      assert.equal(child.stdin.read().toString(), "Q", "closing the UI drains despite the hidden session receiver");
+      assert.equal(shell.trays[0].destroyed, undefined);
     } else {
       assert.deepEqual(signals, ["SIGINT"]);
       assert.equal(shell.trays.length, 0);
@@ -168,5 +171,125 @@ test("login startup defaults off, persists opt-in/out, and surfaces failures", t
   assert.throws(() => login.set(true), /registry denied/);
   assert.equal(create().get(), false);
   fs.writeFileSync(path.join(root, "login-settings.json"), '{"openAtLogin":"yes"}');
-  assert.throws(() => create().get(), /Invalid login settings/);
+  t.mock.method(console, "error", () => {});
+  assert.equal(create().get(), false);
+  assert.equal(console.error.mock.callCount(), 1, "invalid settings are reported");
+});
+
+test("tray default, legacy migration, corruption and independent persistence", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "ludo-tray-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  t.mock.method(console, "error", () => {});
+  const applied = [];
+  const create = () => loginSettings({
+    getPath: () => root, setLoginItemSettings: value => applied.push(value),
+  }, "C:\\Ludo\\Ludo.exe", ["--hidden"]);
+  const file = path.join(root, "login-settings.json");
+  assert.equal(create().getKeepRunningInTray(), true);
+  fs.writeFileSync(file, '{"openAtLogin":true,"other":"preserved"}');
+  assert.equal(create().getKeepRunningInTray(), true, "legacy login-only installs keep tray residency");
+  create().setKeepRunningInTray(false);
+  assert.equal(applied.length, 0, "tray writes do not change login registration");
+  assert.equal(create().get(), true);
+  assert.equal(create().getKeepRunningInTray(), false);
+  create().set(false);
+  assert.equal(create().getKeepRunningInTray(), false, "login writes retain OFF mode");
+  create().setKeepRunningInTray(true);
+  assert.equal(create().get(), false);
+  assert.equal(create().getKeepRunningInTray(), true);
+  assert.equal(JSON.parse(fs.readFileSync(file)).other, "preserved");
+  assert.equal(fs.existsSync(file + ".tmp"), false);
+  assert.throws(() => create().setKeepRunningInTray("false"), /must be a boolean/);
+  for (const corrupt of ['{', 'null', '[]', '{"keepRunningInTray":"no"}']) {
+    fs.writeFileSync(file, corrupt);
+    assert.equal(create().getKeepRunningInTray(), true);
+  }
+  assert.equal(console.error.mock.callCount(), 4);
+  fs.writeFileSync(file, '{"openAtLogin":true,"keepRunningInTray":"no"}');
+  assert.equal(create().get(), true, "one corrupt field does not reset the independent preference");
+  create().setKeepRunningInTray(false);
+  assert.equal(create().getKeepRunningInTray(), false, "a toggle repairs corrupt settings");
+  fs.mkdirSync(file + ".tmp");
+  assert.throws(() => create().setKeepRunningInTray(true), /EISDIR|EPERM/);
+  assert.equal(create().getKeepRunningInTray(), false, "failed persistence retains previous mode");
+});
+
+for (const hidden of [false, true]) {
+  test(`live tray setting changes close policy without restart (hidden=${hidden})`, async () => {
+    const child = Object.assign(new EventEmitter(), {
+      pid: 21, exitCode: null, signalCode: null,
+      stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+    });
+    let spawns = 0;
+    const shell = bootShell({ ...settings, keepRunningInTray: false,
+      spawn() { spawns++; return child; }, argv: hidden ? ["--hidden"] : [] });
+    const loaded = once(shell.events, "load");
+    await new Promise(resolve => setImmediate(resolve));
+    child.stdout.write("[server] listening on http://127.0.0.1:8723\n");
+    await loaded;
+    const get = shell.handlers.get("romm:get-keep-running-in-tray");
+    const set = shell.handlers.get("romm:set-keep-running-in-tray");
+    assert.equal(get(), false);
+    assert.equal(set(null, true), true);
+    shell.windows.find(w => w.options.show !== false).close();
+    assert.equal(child.stdin.read(), null);
+    assert.equal(set(null, false), false, "OFF with no UI quits immediately");
+    assert.equal(child.stdin.read().toString(), "Q");
+    assert.equal(spawns, 1);
+    const exited = once(shell.events, "quit");
+    child.emit("exit", 0);
+    await exited;
+  });
+}
+
+test("failed tray persistence does not change the live close policy", async () => {
+  const child = Object.assign(new EventEmitter(), {
+    pid: 22, exitCode: null, signalCode: null,
+    stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+  });
+  const shell = bootShell({ ...settings, spawn: () => child,
+    saveTraySetting() { throw new Error("write denied"); } });
+  const loaded = once(shell.events, "load");
+  await new Promise(resolve => setImmediate(resolve));
+  child.stdout.write("[server] listening on http://127.0.0.1:8723\n");
+  await loaded;
+  assert.throws(() => shell.handlers.get("romm:set-keep-running-in-tray")(null, false), /write denied/);
+  shell.windows.find(w => w.options.show !== false).close();
+  assert.equal(child.stdin.read(), null);
+  const exited = once(shell.events, "quit");
+  shell.app.quit();
+  child.emit("exit", 0);
+  await exited;
+});
+
+test("switching ON to OFF with the UI open makes close use bounded graceful shutdown", async () => {
+  const timers = new Map();
+  const signals = [];
+  const child = Object.assign(new EventEmitter(), {
+    pid: 23, exitCode: null, signalCode: null,
+    stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+    kill: signal => { signals.push(signal); return true; },
+  });
+  const shell = bootShell({ ...settings, spawn: () => child, timers: {
+    setTimeout(fn, ms) { const handle = {}; timers.set(handle, { fn, ms }); return handle; },
+    clearTimeout(handle) { timers.delete(handle); },
+  } });
+  const loaded = once(shell.events, "load");
+  await new Promise(resolve => setImmediate(resolve));
+  child.stdout.write("[server] listening on http://127.0.0.1:8723\n");
+  await loaded;
+  assert.equal(shell.handlers.get("romm:set-keep-running-in-tray")(null, false), false);
+  assert.equal(child.stdin.read(), null, "turning OFF does not interrupt an open window");
+  let quit = false;
+  shell.events.on("quit", () => { quit = true; });
+  shell.windows.find(w => w.options.show !== false).close();
+  assert.equal(child.stdin.read().toString(), "Q");
+  assert.equal(quit, false);
+  assert.ok([...timers.values()].some(t => t.ms === 13000), "exit wait is bounded");
+  [...timers.values()].find(t => t.ms === 11000).fn();
+  assert.deepEqual(signals, ["SIGKILL"]);
+  const exited = once(shell.events, "quit");
+  child.emit("exit", 0);
+  await exited;
+  assert.equal(shell.trays[0].destroyed, true);
 });

@@ -64,7 +64,8 @@ Then open <http://127.0.0.1:8723> (built) or <http://127.0.0.1:5173> (dev).
 `electron/main.cjs` is the desktop window, replacing an earlier Linux-only
 GTK3/WebKit2GTK shell. It spawns `backend/server.py` on a free localhost port at
 launch and loads a `BrowserWindow` at it. Linux stops the backend on window
-close. Windows keeps it resident in the tray until explicit Quit or session end.
+close. Windows defaults to tray residency until explicit Quit or session end;
+Settings can disable residency so window close stops the backend and exits.
 
 ```bash
 npm run electron       # build the UI, then launch the window
@@ -86,7 +87,7 @@ native interpreter/pipe/process-tree contracts; see
 A packaged Windows shell expects `resources/python/python.exe` and
 `resources/app-src/desktop/backend/{server,windows_lifetime}.py`. The shell
 starts the interpreter hidden and reports launch or bind errors in a dialog.
-Windows window close destroys only the UI; tray Open recreates it, and a second
+Windows window close defaults to destroying only the UI; tray Open recreates it, and a second
 launch restores/reopens the existing instance without another backend.
 Choosing Quit/Exit waits for the backend. Switching
 profiles waits for the old backend to exit before reopening the port.
@@ -100,8 +101,12 @@ The verified update installer explicitly breaks away so its install lock remains
 owned until installation finishes. Existing external emulators are unaffected.
 The shell escalates after eleven seconds and waits up to two more for exit.
 POSIX shutdown uses SIGINT and retains the three-second escalation.
-Windows Settings offers **Start at login**, off by default; opt-in uses Electron's
-per-user login registration and starts hidden. See F0-03 for native test commands.
+Windows Settings offers **Keep running in tray when window is closed**, on by
+default and effective without restart. Turning it off makes window close use
+the same bounded stop as Quit, leaving no tray process. **Start at login** is
+independent and off by default; opt-in uses Electron's per-user registration.
+Login starts hidden only when tray residency is on; otherwise it opens the UI.
+See F0-03 for native commands covering both modes.
 
 ### Launch from the host, not from a container (NVIDIA)
 
@@ -297,7 +302,8 @@ Wired and working end-to-end: the engine boots, connects to RomM, and every
 `/api/<method>` dispatches to the real plugin backend. The Electron shell boots
 the backend, loads the UI, and the round-trip (window → shim `callable` → POST
 `/api` → engine) is verified. Linux runs the engine only while the app is open;
-Windows keeps autosync/play-session workers alive while the UI is closed.
+Windows keeps autosync/play-session workers alive while the UI is closed when
+tray residency is enabled.
 Windows device/tray/logoff acceptance remains separate from automated evidence.
 
 ## What is NOT here

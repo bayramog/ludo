@@ -27,8 +27,8 @@ async function until(check, bound = 15000) {
   }
 }
 
-for (const mode of ["Quit", "kill Electron"]) {
-  test(mode + ": close residency, single instance and bounded owned-tree cleanup", { timeout: 120000 }, async () => {
+for (const mode of ["ON Quit", "ON kill Electron", "OFF close"]) {
+  test(mode + ": live close policy and bounded owned-tree cleanup", { timeout: 120000 }, async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "Ludo tray İzmir "));
     let application, owner, second, tree = [];
     const desktop = path.join(root, "desktop");
@@ -81,26 +81,38 @@ for (const mode of ["Quit", "kill Electron"]) {
       tree = py("tree", String(owner.pid));
       assert.equal(tree.filter(p => p.backend).length, 1);
       assert.deepEqual(py("locks", root), [false, false]);
-      await application.evaluate(({ BrowserWindow }) => {
-        BrowserWindow.getAllWindows().find(w => w.webContents.getURL().startsWith("ludo:")).close();
-      });
-      await until(() => application.evaluate(({ BrowserWindow }) =>
-        BrowserWindow.getAllWindows().every(w => !w.webContents.getURL().startsWith("ludo:"))));
-      await rpc();
-      assert.equal(owner.exitCode, null, "close must not exit Electron");
-      second = spawn(executablePath, args, { env, stdio: "ignore" });
-      await once(second, "exit", { signal: AbortSignal.timeout(15000) });
-      assert.equal(second.exitCode, 0);
-      await until(() => application.evaluate(({ BrowserWindow }) =>
-        BrowserWindow.getAllWindows().some(w => w.isVisible() && w.webContents.getURL().startsWith("ludo:"))));
-      assert.deepEqual(py("tree", String(owner.pid)).filter(p => p.backend),
-        tree.filter(p => p.backend), "second launch must reuse the same backend");
-      await rpc();
+      assert.equal(await page.evaluate(() => window.__rommDesktop.getKeepRunningInTray()), true);
+      if (mode === "OFF close") {
+        assert.equal(await page.evaluate(() => window.__rommDesktop.setKeepRunningInTray(false)), false);
+        assert.equal(await page.evaluate(() => window.__rommDesktop.getKeepRunningInTray()), false);
+        const userData = await application.evaluate(({ app }) => app.getPath("userData"));
+        assert.equal(JSON.parse(fs.readFileSync(path.join(userData, "login-settings.json"))).keepRunningInTray, false);
+      } else {
+        await application.evaluate(({ BrowserWindow }) => {
+          BrowserWindow.getAllWindows().find(w => w.webContents.getURL().startsWith("ludo:")).close();
+        });
+        await until(() => application.evaluate(({ BrowserWindow }) =>
+          BrowserWindow.getAllWindows().every(w => !w.webContents.getURL().startsWith("ludo:"))));
+        await rpc();
+        assert.equal(owner.exitCode, null, "ON: close must not exit Electron");
+        second = spawn(executablePath, args, { env, stdio: "ignore" });
+        await once(second, "exit", { signal: AbortSignal.timeout(15000) });
+        assert.equal(second.exitCode, 0);
+        await until(() => application.evaluate(({ BrowserWindow }) =>
+          BrowserWindow.getAllWindows().some(w => w.isVisible() && w.webContents.getURL().startsWith("ludo:"))));
+        assert.deepEqual(py("tree", String(owner.pid)).filter(p => p.backend),
+          tree.filter(p => p.backend), "second launch must reuse the same backend");
+        await rpc();
+      }
       const latest = py("tree", String(owner.pid));
       tree = [...tree, ...latest.filter(p => !tree.some(old => old.pid === p.pid && old.created === p.created))];
       const start = Date.now();
       const exited = once(owner, "exit", { signal: AbortSignal.timeout(15000) });
-      if (mode === "Quit") {
+      if (mode === "OFF close") {
+        await application.evaluate(({ BrowserWindow }) => {
+          BrowserWindow.getAllWindows().find(w => w.webContents.getURL().startsWith("ludo:")).close();
+        });
+      } else if (mode === "ON Quit") {
         await application.evaluate(() => global.__ludoTestTrayMenu.items.find(item => item.label === "Quit").click());
       } else {
         owner.kill("SIGKILL");
