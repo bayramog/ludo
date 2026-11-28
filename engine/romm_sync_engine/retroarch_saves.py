@@ -19,7 +19,10 @@ CORE_SAVE_LAYOUTS = {
     'snes9x2005': (('snes',), ('.srm',)),
     'stella': (('atari2600',), None),
     'stella2014': (('atari2600', 'atari5200'), ()),
+    'supermodel': (('model3',), ('.srm',)),
+    'swanstation': (('psx',), None),
     'tgbdual': (('gb', 'gb2players', 'gbc', 'gbc2players'), ('.srm', '.rtc')),
+    'theodore': (('thomson',), None),
     'uzem': (('uzebox',), ('.srm',)),
     'vecx': (('vectrex',), ()),
 }
