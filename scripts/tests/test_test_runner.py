@@ -120,7 +120,9 @@ print('ok other check')
             with self.subTest(timeout=timeout):
                 ready = self.root / f'ready-{timeout}'
                 survived = self.root / f'survived-{timeout}'
+                locked = self.root / 'profile' / f'locked-{timeout}.bin'
                 descendant = (f"from pathlib import Path; import time; "
+                              f"held = open({str(locked)!r}, 'wb'); "
                               f"Path({str(ready)!r}).touch(); time.sleep(3); "
                               f"Path({str(survived)!r}).touch()")
                 result = self.child(f'''import subprocess, sys, time
@@ -135,6 +137,7 @@ print('ok descendant started')
 ''', timeout=2 if timeout else 5)
                 self.assertTrue(ready.exists(), 'descendant never started')
                 self.assertEqual(result['failure'], 'timeout' if timeout else None)
+                locked.unlink()  # Windows refuses deletion while the child holds it.
                 time.sleep(3.1)
                 self.assertFalse(survived.exists(), 'descendant escaped runner cleanup')
 

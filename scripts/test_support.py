@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -118,46 +119,101 @@ def configure_output():
             stream.reconfigure(encoding='utf-8', errors='backslashreplace')
 
 
-def windows_child(command, started):
-    """Put the wrapper and all its descendants in a kill-on-close job."""
-    import ctypes
-    from ctypes import wintypes as W
+class WindowsJob:
+    """Owned test tree; wait for termination before deleting locked fixtures."""
 
-    class BasicLimits(ctypes.Structure):
-        _fields_ = [('process_time', ctypes.c_int64), ('job_time', ctypes.c_int64),
-                    ('flags', W.DWORD), ('min_working_set', ctypes.c_size_t),
-                    ('max_working_set', ctypes.c_size_t), ('active_processes', W.DWORD),
-                    ('affinity', ctypes.c_size_t), ('priority', W.DWORD),
-                    ('scheduling', W.DWORD)]
+    def __init__(self, name=None):
+        import ctypes
+        from ctypes import wintypes as W
 
-    class IOCounters(ctypes.Structure):
-        _fields_ = [(name, ctypes.c_uint64) for name in
-                    ('read_ops', 'write_ops', 'other_ops', 'read_bytes', 'write_bytes', 'other_bytes')]
+        class BasicLimits(ctypes.Structure):
+            _fields_ = [('process_time', ctypes.c_int64), ('job_time', ctypes.c_int64),
+                        ('flags', W.DWORD), ('min_working_set', ctypes.c_size_t),
+                        ('max_working_set', ctypes.c_size_t), ('active_processes', W.DWORD),
+                        ('affinity', ctypes.c_size_t), ('priority', W.DWORD),
+                        ('scheduling', W.DWORD)]
 
-    class ExtendedLimits(ctypes.Structure):
-        _fields_ = [('basic', BasicLimits), ('io', IOCounters),
-                    ('process_memory', ctypes.c_size_t), ('job_memory', ctypes.c_size_t),
-                    ('peak_process_memory', ctypes.c_size_t), ('peak_job_memory', ctypes.c_size_t)]
+        class IOCounters(ctypes.Structure):
+            _fields_ = [(field, ctypes.c_uint64) for field in
+                        ('read_ops', 'write_ops', 'other_ops', 'read_bytes', 'write_bytes', 'other_bytes')]
 
-    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
-    kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, W.LPCWSTR]
-    kernel.CreateJobObjectW.restype = W.HANDLE
-    kernel.SetInformationJobObject.argtypes = [W.HANDLE, ctypes.c_int, ctypes.c_void_p, W.DWORD]
-    kernel.SetInformationJobObject.restype = W.BOOL
-    kernel.GetCurrentProcess.restype = W.HANDLE
-    kernel.AssignProcessToJobObject.argtypes = [W.HANDLE, W.HANDLE]
-    kernel.AssignProcessToJobObject.restype = W.BOOL
-    job = kernel.CreateJobObjectW(None, None)
-    if not job:
-        raise ctypes.WinError(ctypes.get_last_error())
-    limits = ExtendedLimits()
-    limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-    if not kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
-        raise ctypes.WinError(ctypes.get_last_error())
-    if not kernel.AssignProcessToJobObject(job, kernel.GetCurrentProcess()):
-        raise ctypes.WinError(ctypes.get_last_error())
-    # Assignment happens before spawning, so even a fast/orphaned grandchild
-    # belongs to the job. The handle is not inherited; wrapper exit closes it.
+        class ExtendedLimits(ctypes.Structure):
+            _fields_ = [('basic', BasicLimits), ('io', IOCounters),
+                        ('process_memory', ctypes.c_size_t), ('job_memory', ctypes.c_size_t),
+                        ('peak_process_memory', ctypes.c_size_t), ('peak_job_memory', ctypes.c_size_t)]
+
+        class Accounting(ctypes.Structure):
+            _fields_ = [(field, ctypes.c_int64) for field in
+                        ('user_time', 'kernel_time', 'period_user_time', 'period_kernel_time')] + [
+                            (field, W.DWORD) for field in
+                            ('page_faults', 'total_processes', 'active_processes', 'terminated_processes')]
+
+        self.ctypes, self.accounting = ctypes, Accounting
+        self.kernel = kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, W.LPCWSTR]
+        kernel.CreateJobObjectW.restype = W.HANDLE
+        kernel.OpenJobObjectW.argtypes = [W.DWORD, W.BOOL, W.LPCWSTR]
+        kernel.OpenJobObjectW.restype = W.HANDLE
+        kernel.SetInformationJobObject.argtypes = [W.HANDLE, ctypes.c_int, ctypes.c_void_p, W.DWORD]
+        kernel.SetInformationJobObject.restype = W.BOOL
+        kernel.GetCurrentProcess.argtypes = []
+        kernel.GetCurrentProcess.restype = W.HANDLE
+        kernel.AssignProcessToJobObject.argtypes = [W.HANDLE, W.HANDLE]
+        kernel.AssignProcessToJobObject.restype = W.BOOL
+        kernel.TerminateJobObject.argtypes = [W.HANDLE, W.UINT]
+        kernel.TerminateJobObject.restype = W.BOOL
+        kernel.QueryInformationJobObject.argtypes = [
+            W.HANDLE, ctypes.c_int, ctypes.c_void_p, W.DWORD, ctypes.c_void_p]
+        kernel.QueryInformationJobObject.restype = W.BOOL
+        kernel.CloseHandle.argtypes = [W.HANDLE]
+        kernel.CloseHandle.restype = W.BOOL
+        self.name = name or f'Local\\ludo-tests-{uuid.uuid4().hex}'
+        self.handle = (kernel.OpenJobObjectW(1, False, name) if name else
+                       kernel.CreateJobObjectW(None, self.name))
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if name is None:
+            limits = ExtendedLimits()
+            limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not kernel.SetInformationJobObject(
+                    self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+                error = ctypes.WinError(ctypes.get_last_error())
+                self.close()
+                raise error
+
+    def join(self):
+        if not self.kernel.AssignProcessToJobObject(self.handle, self.kernel.GetCurrentProcess()):
+            raise self.ctypes.WinError(self.ctypes.get_last_error())
+
+    def terminate(self):
+        if not self.kernel.TerminateJobObject(self.handle, 1):
+            raise self.ctypes.WinError(self.ctypes.get_last_error())
+        deadline = time.monotonic() + 10
+        while True:
+            accounting = self.accounting()
+            if not self.kernel.QueryInformationJobObject(
+                    self.handle, 1, self.ctypes.byref(accounting),
+                    self.ctypes.sizeof(accounting), None):
+                raise self.ctypes.WinError(self.ctypes.get_last_error())
+            if accounting.active_processes == 0:
+                return
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Owned Windows test processes did not terminate')
+            time.sleep(0.01)
+
+    def close(self):
+        if self.handle:
+            if not self.kernel.CloseHandle(self.handle):
+                raise self.ctypes.WinError(self.ctypes.get_last_error())
+            self.handle = None
+
+
+def windows_child(job_name, command, started):
+    job = WindowsJob(job_name)
+    # Join before spawning; if the runner has died, OpenJobObject fails instead
+    # of recreating an orphaned job. The runner retains its handle through cleanup.
+    job.join()
+    job.close()
     child = subprocess.Popen(command)
     started.touch()
     raise SystemExit(child.wait())
@@ -173,10 +229,14 @@ def run_child(command, cwd, profile, *, kind='engine', timeout=300, junit=None,
         env = fixture_environment(profile)
         started = profile / 'process-started'
         started.unlink(missing_ok=True)
-        invocation = ([sys.executable, str(Path(__file__).resolve()), str(started), *command]
-                      if os.name == 'nt' else command)
-        child = None
+        child = job = None
         try:
+            if os.name == 'nt':
+                job = WindowsJob()
+                invocation = [sys.executable, str(Path(__file__).resolve()),
+                              job.name, str(started), *command]
+            else:
+                invocation = command
             child = subprocess.Popen(invocation, cwd=cwd, env=env, stdout=stream,
                                      stderr=subprocess.STDOUT, start_new_session=os.name != 'nt')
             result['exit_code'] = child.wait(timeout=timeout)
@@ -187,16 +247,24 @@ def run_child(command, cwd, profile, *, kind='engine', timeout=300, junit=None,
         except OSError:
             result['failure'] = 'spawn_error'
         finally:
-            if child is not None:
-                if os.name == 'nt':
-                    if child.poll() is None:
-                        child.kill()
-                else:
-                    try:
-                        os.killpg(child.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                child.wait()
+            try:
+                if job is not None:
+                    job.terminate()
+            finally:
+                try:
+                    if child is not None:
+                        if os.name == 'nt':
+                            if child.poll() is None:
+                                child.kill()
+                        else:
+                            try:
+                                os.killpg(child.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                        child.wait()
+                finally:
+                    if job is not None:
+                        job.close()
             started.unlink(missing_ok=True)
         if kind == 'engine':
             evidence, explicit_failure = scan_engine_output(stream)
@@ -350,4 +418,4 @@ def run_suite(suite, patterns=(), native=False, report_dir=None, timeout=300):
 
 
 if __name__ == '__main__':
-    windows_child(sys.argv[2:], Path(sys.argv[1]))
+    windows_child(sys.argv[1], sys.argv[3:], Path(sys.argv[2]))
