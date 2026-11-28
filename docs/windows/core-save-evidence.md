@@ -101,9 +101,11 @@ Source/doc contradictions are recorded in the per-issue documents. No
 authoritative RomM platform ID was available; frontend/database labels are not
 used as RomM metadata. All such mappings and Windows/Linux playable transfers
 remain open. The first pass used integration `7c09876`; the second pass merged
-reviewed integration `1dddcd499ccdaca13fd20c63c0a273b09cdebaff` in `f1754e8`.
-The integration report is now available and the shared paired writer and
-owner-documented native exclusions are retained.
+reviewed integration `d475caa2363eaca645fdc79abdf3bbd79fc07a2a` in `f1754e8`.
+The available integration report ended at `1dddcd4`; the actual merged tip
+also includes subsequent #8 hardlink-cleanup and #11 fixture-process ownership
+fixes. The shared paired writer and owner-documented native exclusions are
+retained.
 
 The integrated runner initially refused all tests because nine pre-existing
 engine scripts were absent from `scripts/test-platforms.json`. They and the
