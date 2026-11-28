@@ -255,7 +255,10 @@ Never infer portable versus installed from the executable's directory.
 Installer offers require GitHub's `sha256:` asset digest. Downloads are staged,
 hash-checked and checked for a PE bootstrap (NSIS may use an x86 bootstrap for
 its x64 payload). Before handoff, the hash is rechecked, owned sync is stopped,
-and all machine/profile settings are copied to
+and existing auto-sync/install process locks are acquired for every profile.
+Still-draining workers or another active instance prevent handoff; bounded
+sync shutdown alone is not proof that writers have stopped. Machine/profile
+settings are then copied to
 `<machine state>/updates/backups/backup-*/state`, with a separate
 `provenance.json` recording source, old/target versions and hash. Failed backup
 prevents installer launch; failed launch leaves the state and running version
@@ -264,6 +267,13 @@ interactively, without a shell command or silent/uninstall flags. The UI asks
 the user to close Ludo; **handoff is not installation success**. Confirm the
 new version after relaunch. No updater service, tray or background lifetime
 policy is introduced.
+
+The installer hash is checked again after backup. AppImage application
+serializes against download publication and verifies the staged replacement,
+not just its source. Both strategies retain pending handoff state until
+relaunch, including across UI reloads, and reject another download/application.
+Snapshots exclude the root updates directory, known sync/install lock files
+and actual sockets, not arbitrary user files ending in `.lock` or `.sock`.
 
 Portable ZIPs are never applied or auto-downloaded by Ludo. Close Ludo, back up
 the machine state and external saves/states, download only the fork's matching
