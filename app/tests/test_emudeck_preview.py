@@ -50,7 +50,7 @@ async def test_preview_does_not_touch_profile_settings_or_restart_sync(
     assert (config.read_bytes() if config.exists() else None) == before
 
 
-async def test_two_profile_previews_do_not_share_results(installation, tmp_path):
+async def test_two_installation_previews_do_not_share_results(installation, tmp_path):
     state, _, _, _ = installation
     other_state, _, _, other_library = _fixture.managed(tmp_path / 'Other account')
     backend = LudoBackend()
@@ -67,6 +67,9 @@ async def test_two_profile_previews_do_not_share_results(installation, tmp_path)
     {'settings_path': 123},
     {'settings_path': ''},
     {'previous_revision': 123},
+    {'settings_path': 'bad\x00path'},
+    {'standalone_roots': ['bad\x00path']},
+    {'settings_path': 'bad\ud800path'},
 ])
 async def test_invalid_rpc_input_returns_an_explicit_error(arguments):
     result = await LudoBackend().preview_emudeck_installations(**arguments)
@@ -80,3 +83,19 @@ async def test_missing_or_reset_manager_state_never_returns_old_paths(installati
     state.unlink()
     result = await backend.preview_emudeck_installations(str(state))
     assert not result['success'] and 'installations' not in result
+
+
+async def test_sharing_violation_returns_an_error_without_stale_installations(
+        installation, monkeypatch):
+    from romm_sync_engine import frontend_installations
+    state, _, _, _ = installation
+    backend = LudoBackend()
+    before = await backend.preview_emudeck_installations(str(state))
+    assert before['success']
+    def locked(*args, **kwargs):
+        raise PermissionError(13, 'sharing violation', str(state))
+    monkeypatch.setattr(frontend_installations.os, 'open', locked)
+    result = await backend.preview_emudeck_installations(str(state),
+                                                       previous_revision=before['revision'])
+    assert not result['success'] and 'sharing violation' in result['error']
+    assert 'installations' not in result and 'revision' not in result

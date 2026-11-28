@@ -5,7 +5,8 @@ from pathlib import Path
 import re
 
 from .frontend_installations import (
-    DiscoveryError, Snapshot, finish_preview, identity, resolve_esde, retroarch_roots,
+    DiscoveryError, Snapshot, checked_path, decode_text, finish_preview, identity,
+    resolve_esde, retroarch_roots,
 )
 
 _PATH_KEYS = {
@@ -18,13 +19,35 @@ _VARIABLE = re.compile(r'\$(?:\{([A-Za-z_][A-Za-z0-9_:]*)\}|([A-Za-z_][A-Za-z0-9
 
 def parse_paths(text, env):
     """Accept only literal path assignments and references to known path values."""
-    values = {}
+    resolved = {}
+    environment = {key.casefold(): value for key, value in env.items()}
+
+    def resolve(key):
+        if key in resolved:
+            return resolved[key]
+        if key in ('home', 'userfolder'):
+            return resolve('env:userprofile')
+        defaults = {
+            'emudeckfolder': '/EmuDeck', 'esdepath': '/EmuDeck/EmulationStation-DE',
+            'emuspath': '/EmuDeck/Emulators',
+        }
+        if key in defaults:
+            return resolve('env:appdata') + defaults[key]
+        if key in ('env:appdata', 'env:userprofile', 'env:localappdata'):
+            value = environment.get(key[4:], '')
+            if not value:
+                raise DiscoveryError(f"Missing environment path: {key}")
+            return value
+        raise DiscoveryError(f"Unknown EmuDeck path reference: {key}")
+
     for line in text.splitlines():
-        match = _ASSIGNMENT.match(line)
-        if not match or match[1].lower() not in _PATH_KEYS:
+        if not line.strip() or line.lstrip().startswith('#'):
             continue
+        match = _ASSIGNMENT.match(line)
+        if not match:
+            raise DiscoveryError("Unsupported EmuDeck settings statement")
         key, expression = match[1].lower(), match[2]
-        if key in values:
+        if key in resolved:
             raise DiscoveryError(f"Duplicate EmuDeck path assignment: {key}")
         quoted = re.fullmatch(r"""('(?:[^']|'')*'|"(?:[^"])*")\s*(?:#.*)?""", expression)
         if quoted:
@@ -34,79 +57,54 @@ def parse_paths(text, env):
                 value = value.replace("''", "'")
         elif _VARIABLE.fullmatch(expression):
             value, expand = expression, True
+        elif key not in _PATH_KEYS and re.fullmatch(
+                r'(?:\$true|\$false|\$null|[+-]?\d+(?:\.\d+)?)\s*(?:#.*)?',
+                expression, re.IGNORECASE):
+            continue
         else:
             raise DiscoveryError(f"Unsupported EmuDeck path expression: {key}")
-        if '`' in value or (expand and '$(' in value):
+        if expand and ('`' in value or '$' in _VARIABLE.sub('', value)):
             raise DiscoveryError(f"Unsupported EmuDeck path expression: {key}")
-        values[key] = (value, expand)
-
-    resolved = {}
-    environment = {key.casefold(): value for key, value in env.items()}
-
-    def resolve(key, visiting):
-        if key in resolved:
-            return resolved[key]
-        if key in visiting:
-            raise DiscoveryError(f"Cyclic EmuDeck path reference: {key}")
-        if key.startswith('env:'):
-            if key not in ('env:appdata', 'env:userprofile', 'env:localappdata'):
-                raise DiscoveryError(f"Unsupported environment path: {key}")
-            result = environment.get(key[4:], '')
-            if not result:
-                raise DiscoveryError(f"Missing environment path: {key}")
-            return result
-        if key not in values:
-            if key in ('home', 'userfolder'):
-                return resolve('env:userprofile', visiting | {key})
-            raise DiscoveryError(f"Unknown EmuDeck path reference: {key}")
-        value, expand = values[key]
+        if key not in _PATH_KEYS:
+            continue
         if expand:
-            value = _VARIABLE.sub(lambda match: resolve(
-                (match[1] or match[2]).lower(), visiting | {key}), value)
-            if '$' in value:
-                raise DiscoveryError(f"Unsupported EmuDeck path expression: {key}")
+            value = _VARIABLE.sub(lambda match: resolve((match[1] or match[2]).lower()), value)
         if not value:
             raise DiscoveryError(f"Empty EmuDeck path: {key}")
         resolved[key] = value
-        return value
-
-    for key in values:
-        resolve(key, set())
     return resolved
 
 
-def default_settings_path(env):
+def default_settings_path(env, snapshot=None):
+    env = {key.upper(): value for key, value in env.items()}
     appdata = env.get('APPDATA')
     home = env.get('USERPROFILE')
     if not appdata or not home:
         raise DiscoveryError("EmuDeck Windows discovery requires APPDATA and USERPROFILE")
-    current = Path(appdata) / 'EmuDeck' / 'settings.ps1'
-    legacy = Path(home) / 'EmuDeck' / 'settings.ps1'
-    return current if current.exists() or not legacy.exists() else legacy
+    current = checked_path(appdata) / 'EmuDeck' / 'settings.ps1'
+    legacy = checked_path(home) / 'EmuDeck' / 'settings.ps1'
+    current_exists = snapshot.read(current) is not None if snapshot else current.exists()
+    return current if current_exists or not legacy.exists() else legacy
 
 
 def preview(settings_path=None, standalone_roots=(), previous_revision=None, env=None):
-    env = os.environ if env is None else env
-    state = Path(settings_path) if settings_path else default_settings_path(env)
-    state = state.resolve()
+    env = {key.upper(): value for key, value in (os.environ if env is None else env).items()}
     snapshot = Snapshot()
+    state = (checked_path(str(settings_path)) if settings_path is not None
+             else default_settings_path(env, snapshot))
+    state = snapshot.path(state)
     data = snapshot.read(state)
     if data is None:
         raise DiscoveryError(f"EmuDeck settings not found: {state}")
-    try:
-        paths = parse_paths(data.decode('utf-8-sig'), env)
-    except UnicodeDecodeError as error:
-        raise DiscoveryError(f"EmuDeck settings are not UTF-8: {state}") from error
+    paths = parse_paths(decode_text(data, state), env)
     for key, value in paths.items():
-        if not Path(value).is_absolute():
+        if not checked_path(value).is_absolute():
             raise DiscoveryError(f"EmuDeck path must be absolute: {key}")
-    # These two defaults are defined in EmuDeck vars.ps1, not storage guesses.
-    manager_root = Path(paths['emudeckfolder']) if 'emudeckfolder' in paths else None
-    if manager_root is None:
-        appdata = env.get('APPDATA')
-        if not appdata and ('esdepath' not in paths or 'emuspath' not in paths):
-            raise DiscoveryError("Default EmuDeck executable roots require APPDATA")
-        manager_root = Path(appdata) / 'EmuDeck' if appdata else None
+    # vars.ps1 assigns executable defaults before settings.ps1 overrides any values.
+    appdata = env.get('APPDATA')
+    if not appdata and ('esdepath' not in paths or 'emuspath' not in paths):
+        raise DiscoveryError("Default EmuDeck executable roots require APPDATA")
+    manager_root = checked_path(appdata) / 'EmuDeck' if appdata else None
     esde_root = (Path(paths['esdepath']) if 'esdepath' in paths
                  else manager_root / 'EmulationStation-DE')
     emulators = (Path(paths['emuspath']) if 'emuspath' in paths
@@ -119,6 +117,7 @@ def preview(settings_path=None, standalone_roots=(), previous_revision=None, env
         ('emulationpath', 'storagepath', 'romspath', 'savespath', 'biospath', 'toolspath')
         if key in paths
     }
+    emulators = snapshot.path(emulators)
     installation['emulators_root'] = str(emulators)
     retroarch_config = emulators / 'RetroArch' / 'retroarch.cfg'
     runtime_roots = retroarch_roots(snapshot, retroarch_config)
