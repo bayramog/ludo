@@ -90,7 +90,7 @@ jobs:
       - name: Fail if the render suite skipped itself
         working-directory: desktop
         run: |
-          if grep -qE "skipping render tests|no build at" test-output.txt; then
+          if grep -qE "skipping render tests|no build at|# SKIP|skipped [1-9]" test-output.txt; then
             echo "::error::The render suite skipped itself -- it must run in CI."
             exit 1
           fi

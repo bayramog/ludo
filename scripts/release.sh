@@ -83,7 +83,7 @@ DRY_RUN=""
 
 # Semver with an optional pre-release. The updater's _version_key parses this
 # shape; anything else compares in ways nobody intends.
-[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] \
+[[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]] \
   || die "'$VERSION' is not semver (1.2.3 or 1.2.3-beta.4)"
 
 preflight strict

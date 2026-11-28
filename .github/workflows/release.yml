@@ -16,9 +16,9 @@ on:
 permissions:
   contents: read
 
-# Serialize retries; never cancel a publication in flight.
+# Different tags share a monotonic-version gate; never publish them concurrently.
 concurrency:
-  group: release-${{ inputs.tag || github.ref_name }}
+  group: release-${{ github.repository }}
   cancel-in-progress: false
 
 jobs:
@@ -47,6 +47,7 @@ jobs:
           echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
           echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Refuse existing release (including drafts)
+        if: github.event_name == 'push' || inputs.publish
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
@@ -110,7 +111,7 @@ jobs:
           npm run build
           npx playwright install chromium
           npm test 2>&1 | tee test-output.txt
-          if grep -qE "skipping render tests|no build at" test-output.txt; then
+          if grep -qE "skipping render tests|no build at|# SKIP|skipped [1-9]" test-output.txt; then
             echo "::error::Windows render tests must not skip."
             exit 1
           fi
@@ -201,6 +202,18 @@ jobs:
           npm ci
           npm run typecheck
           npm run dist
+      - name: Verify packaged AppImage version
+        working-directory: desktop
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          image="$(realpath "release/Ludo-v$VERSION-$ARCH.AppImage")"
+          mkdir .artifact-check
+          (cd .artifact-check && "$image" --appimage-extract >/dev/null)
+          mapfile -t archives < <(find .artifact-check -type f -path '*/resources/app.asar')
+          test "${#archives[@]}" -eq 1
+          node -e 'const a=require("@electron/asar"); const p=JSON.parse(a.extractFile(process.argv[1],"package.json")); if(p.version!==process.argv[2]) throw Error("Embedded package version mismatch");' "${archives[0]}" "$VERSION"
       - uses: actions/upload-artifact@v7
         with:
           name: desktop-${{ matrix.arch }}
@@ -216,7 +229,10 @@ jobs:
       - uses: actions/setup-python@v6
         with: { python-version: '3.13' }
       - uses: actions/download-artifact@v8
-        with: { path: dist, merge-multiple: true }
+        with:
+          pattern: '{windows,decky,desktop-*}'
+          path: dist
+          merge-multiple: true
       - name: Verify complete asset set, identity, formats and checksums
         run: |
           python scripts/release_contract.py \
@@ -248,6 +264,8 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           set -euo pipefail
+          git fetch --no-tags origin "refs/tags/v$VERSION"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "${{ needs.version.outputs.commit }}"
           flags=()
           [[ "$VERSION" != *-* ]] || flags+=(--prerelease)
           gh release create "v$VERSION" --repo "$REPO" --verify-tag --draft \
@@ -260,6 +278,8 @@ jobs:
             --jq ".[] | select(.tag_name == \"v$VERSION\")" > staged.json
           python scripts/release_contract.py --tag "v$VERSION" --assets staged \
             --commit "${{ needs.version.outputs.commit }}" --published staged.json --draft
+          git fetch --no-tags origin "refs/tags/v$VERSION"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "${{ needs.version.outputs.commit }}"
           gh release edit "v$VERSION" --repo "$REPO" --draft=false
           gh api "repos/$REPO/releases/tags/v$VERSION" > published.json
           python3 scripts/release_contract.py --tag "v$VERSION" --assets staged \
