@@ -1,19 +1,21 @@
 name: CI
 
-# The release workflow is a publication gate: it only fires on a v* tag, and it
-# never runs a test. This is the other half — every push and every pull request
-# runs the three suites, so a regression is found before a tag exists rather
-# than after one has been pushed.
+# Also called by release.yml against the exact release commit.
 on:
   push:
     branches: ['**']
     tags-ignore: ['v*']        # tagged builds are release.yml's job
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
 
 # A newer push to the same branch makes an in-flight run irrelevant.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -25,6 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with: { ref: '${{ inputs.ref || github.ref }}' }
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'   # the floor both pyprojects declare
@@ -70,6 +73,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
+        with: { ref: '${{ inputs.ref || github.ref }}' }
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
@@ -128,6 +132,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with: { ref: '${{ inputs.ref || github.ref }}' }
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'

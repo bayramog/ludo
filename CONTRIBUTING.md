@@ -41,7 +41,8 @@ that one class.
 
 ## Setting up
 
-Python 3.11+, Node.js 18+, and `pnpm` 9 for the Deck plugin.
+Python 3.11+ (use 3.13 for Windows work), Node.js 22+, and `pnpm` 10 for
+the Deck plugin's current CI build. Do not use Python 3.15 for this program.
 
 ```bash
 python3 -m venv .venv

@@ -1,248 +1,293 @@
 name: Release
 
-# One release carries every artifact: the Decky zip and one AppImage per
-# architecture. They are named by the suffixes the
-# in-app updater selects on (each shell's HostProfile.asset_suffix — see
-# decky_plugin/main.py and desktop/backend/server.py — plus artifactName in
-# desktop/package.json and tools/dist-appimage.sh), so the names are a contract, not
-# cosmetics — the verify job below enforces that.
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag to build (must already exist)'
+        description: 'Existing tag to rehearse or publish'
         required: true
+      publish:
+        description: 'Publish after all gates (default is a non-publishing rehearsal)'
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
-env:
-  DECKY_SUFFIX: '-decky.zip'
-  # One AppImage per architecture. Keep these in step with the desktop job's
-  # matrix and the suffix lists in verify-updater below.
-  DESKTOP_SUFFIXES: '-x86_64.AppImage -aarch64.AppImage'
-  WINDOWS_SUFFIXES: '-win-x64-setup.exe -win-x64-portable.zip'
+# Different tags share a monotonic-version gate; never publish them concurrently.
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
 
 jobs:
   version:
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.v.outputs.version }}
+      version: ${{ steps.source.outputs.version }}
+      commit: ${{ steps.source.outputs.commit }}
     steps:
       - uses: actions/checkout@v5
-        with: { ref: '${{ inputs.tag || github.ref }}' }
-      - id: v
-        env:
-          RELEASE_REF: ${{ inputs.tag || github.ref_name }}
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with: { python-version: '3.13' }
+      - name: Install shipping version comparator
         run: |
-          # The tag is the source of truth; package.json must agree, or the
-          # updater compares against a version the release does not carry.
-          TAG="${RELEASE_REF#v}"
-          PKG=$(node -p "require('./decky_plugin/package.json').version")
-          DESK=$(node -p "require('./desktop/package.json').version")
-          echo "tag=$TAG plugin=$PKG desktop=$DESK"
-          [ "$TAG" = "$PKG" ]  || { echo "::error::tag v$TAG != decky_plugin/package.json $PKG"; exit 1; }
-          [ "$TAG" = "$DESK" ] || { echo "::error::tag v$TAG != desktop/package.json $DESK"; exit 1; }
-          echo "version=$TAG" >> "$GITHUB_OUTPUT"
+          python -m pip install ./engine
+          python -m pip install ./app
+      - id: source
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          python scripts/release_contract.py --tag "$TAG"
+          test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$(git rev-parse HEAD)"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Refuse existing release (including drafts)
+        if: github.event_name == 'push' || inputs.publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          # Listing errors fail closed, not "no release exists".
+          gh api --paginate "repos/$REPO/releases" --jq '.[].tag_name' > releases.txt
+          if grep -Fxq "$TAG" releases.txt; then
+            echo "::error::Release $TAG already exists; never overwrite its assets."
+            exit 1
+          fi
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from ludo_app.backend import _version_key
+          tags = Path("releases.txt").read_text().splitlines()
+          version = os.environ["TAG"][1:]
+          if tags and _version_key(version) <= max(map(_version_key, tags)):
+              raise SystemExit("Version must exceed existing releases; roll forward.")
+          PY
+
+  tests:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.version.outputs.commit }}
+
+  windows:
+    needs: version
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v5
+        with: { ref: '${{ needs.version.outputs.commit }}' }
+      - uses: actions/setup-python@v6
+        with: { python-version: '3.13' }
+      - uses: actions/setup-node@v5
+        with: { node-version: '22' }
+      - name: Native runtime and focused foundation contracts
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -c "import platform, sys; print(platform.platform()); print(sys.version)"
+          python -m pip install -e engine
+          python -m pip install -e "app[test]"
+          python engine/tests/test_windows_paths.py
+          python engine/tests/test_process_lock.py
+          python -m pytest -q app/tests/test_path_fixture.py app/tests/test_settings_persistence.py app/tests/test_device_installs.py app/tests/test_autosync_restart.py app/tests/test_release_contract.py
+      - name: Require full portable test runners from F1-06
+        shell: bash
+        run: |
+          set -euo pipefail
+          python engine/tests/run.py --native --report-dir test-evidence/engine
+          python scripts/test_backend.py --native --report-dir test-evidence/backend
+      - name: Windows UI and installer/ZIP from F1-05
+        working-directory: desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run typecheck
+          npm run build
+          npx playwright install chromium
+          npm test 2>&1 | tee test-output.txt
+          if grep -qE "skipping render tests|no build at|# SKIP|skipped [1-9]" test-output.txt; then
+            echo "::error::Windows render tests must not skip."
+            exit 1
+          fi
+          # Deliberately no fallback: absent packaging blocks publication.
+          npm run dist:win
+      - name: Verify Windows embedded versions and portable x64 executable
+        working-directory: desktop
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $installer = Get-Item "release/Ludo-v$env:VERSION-windows-x64-setup.exe"
+          if ($installer.VersionInfo.ProductVersion -ne $env:VERSION) {
+            throw "Installer embedded product version disagrees with the tag"
+          }
+          Expand-Archive "release/Ludo-v$env:VERSION-windows-x64.zip" -DestinationPath ".artifact-check"
+          $executables = @(Get-ChildItem ".artifact-check" -Recurse -Filter "Ludo.exe")
+          if ($executables.Count -ne 1) { throw "Portable ZIP must contain exactly one Ludo.exe" }
+          $exe = $executables[0]
+          if ($exe.VersionInfo.ProductVersion -ne $env:VERSION) {
+            throw "Portable executable embedded product version disagrees with the tag"
+          }
+          $reader = [System.IO.BinaryReader]::new([System.IO.File]::OpenRead($exe.FullName))
+          try {
+            $reader.BaseStream.Position = 60
+            $offset = $reader.ReadUInt32()
+            $reader.BaseStream.Position = $offset
+            if ($reader.ReadUInt32() -ne 0x00004550 -or $reader.ReadUInt16() -ne 0x8664) {
+              throw "Portable executable is not a Windows x64 PE"
+            }
+          } finally {
+            $reader.Dispose()
+          }
+          $archive = Join-Path $exe.DirectoryName "resources/app.asar"
+          # electron-builder supplies @electron/asar; inspect the package that ships.
+          node -e 'const a=require("@electron/asar"); const p=JSON.parse(a.extractFile(process.argv[1],"package.json")); if(p.version!==process.argv[2]) throw Error("Embedded package version mismatch");' "$archive" "$env:VERSION"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows
+          path: |
+            desktop/release/Ludo-v${{ needs.version.outputs.version }}-windows-x64-setup.exe
+            desktop/release/Ludo-v${{ needs.version.outputs.version }}-windows-x64.zip
+          if-no-files-found: error
 
   decky:
     needs: version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-        with: { ref: '${{ inputs.tag || github.ref }}' }
+        with: { ref: '${{ needs.version.outputs.commit }}' }
       - uses: actions/setup-node@v5
         with: { node-version: '22' }
       - uses: pnpm/action-setup@v6
         with: { version: 10 }
-      # Decky Loader runs Python 3.11, and decky-build.sh vendors cp311 wheels
-      # into py_modules/. Matching the runner to it lets the build's own check
-      # import those wheels rather than just look for the files.
       - uses: actions/setup-python@v6
         with: { python-version: '3.11' }
-      - name: Build plugin
-        working-directory: decky_plugin
+      - working-directory: decky_plugin
         run: |
           pnpm install --frozen-lockfile
+          pnpm run typecheck
           pnpm run build
           bash decky-build.sh
-      # decky-build.sh emits <repo>/ludo.zip; rename to the versioned asset the
-      # updater looks for.
-      - name: Name the asset
-        run: mv ludo.zip "Ludo-v${{ needs.version.outputs.version }}${{ env.DECKY_SUFFIX }}"
+      - run: mv ludo.zip "Ludo-v${{ needs.version.outputs.version }}-decky.zip"
       - uses: actions/upload-artifact@v7
         with:
           name: decky
-          path: Ludo-v*${{ env.DECKY_SUFFIX }}
+          path: Ludo-v*-decky.zip
           if-no-files-found: error
 
   desktop:
     needs: version
-    # Each AppImage is built on its own arch, not cross-built: prepare-runtime.sh
-    # pip-installs into the bundled interpreter and imports the backend with it,
-    # so that interpreter has to run on the build machine.
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - { arch: x86_64,  runner: ubuntu-latest }
+          - { arch: x86_64, runner: ubuntu-latest }
           - { arch: aarch64, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v5
-        with: { ref: '${{ inputs.tag || github.ref }}' }
+        with: { ref: '${{ needs.version.outputs.commit }}' }
       - uses: actions/setup-node@v5
         with: { node-version: '22' }
-      - name: Build AppImage
-        working-directory: desktop
-        # prepare-runtime.sh downloads a standalone CPython and installs the
-        # engine into it, then verifies the backend imports before packaging.
+      - working-directory: desktop
         run: |
           npm ci
+          npm run typecheck
           npm run dist
+      - name: Verify packaged AppImage version
+        working-directory: desktop
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          image="$(realpath "release/Ludo-v$VERSION-$ARCH.AppImage")"
+          mkdir .artifact-check
+          (cd .artifact-check && "$image" --appimage-extract >/dev/null)
+          mapfile -t archives < <(find .artifact-check -type f -path '*/resources/app.asar')
+          test "${#archives[@]}" -eq 1
+          node -e 'const a=require("@electron/asar"); const p=JSON.parse(a.extractFile(process.argv[1],"package.json")); if(p.version!==process.argv[2]) throw Error("Embedded package version mismatch");' "${archives[0]}" "$VERSION"
       - uses: actions/upload-artifact@v7
         with:
           name: desktop-${{ matrix.arch }}
           path: desktop/release/Ludo-v*-${{ matrix.arch }}.AppImage
           if-no-files-found: error
 
-  windows:
-    needs: version
-    runs-on: windows-latest
-    defaults:
-      run:
-        shell: bash
-    env:
-      PYTHONUTF8: '1'
-      PYTHONIOENCODING: utf-8
+  verify:
+    needs: [version, tests, windows, decky, desktop]
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-        with: { ref: '${{ inputs.tag || github.ref }}' }
+        with: { ref: '${{ needs.version.outputs.commit }}' }
       - uses: actions/setup-python@v6
-        with: { python-version: '3.13', architecture: x64 }
-      - uses: actions/setup-node@v5
-        with: { node-version: '22' }
-      - name: Build and verify Windows artifacts
-        working-directory: desktop
+        with: { python-version: '3.13' }
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: '{windows,decky,desktop-*}'
+          path: dist
+          merge-multiple: true
+      - name: Verify complete asset set, identity, formats and checksums
         run: |
-          python -m pip install setuptools wheel
-          npm ci
-          npm run dist:windows
-          python tools/check-windows-packages.py
+          python scripts/release_contract.py \
+            --tag "v${{ needs.version.outputs.version }}" --assets dist \
+            --commit "${{ needs.version.outputs.commit }}"
       - uses: actions/upload-artifact@v7
         with:
-          name: windows-x64
-          path: |
-            desktop/release/Ludo-v*-win-x64-setup.exe
-            desktop/release/Ludo-v*-win-x64-portable.zip
+          name: verified-release
+          path: dist/*
           if-no-files-found: error
 
-  release:
-    needs: [version, decky, desktop, windows]
+  publish:
+    needs: [version, verify]
+    if: github.event_name == 'push' || inputs.publish
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v8
-        with: { path: dist, merge-multiple: true }
-
-      # Every asset must be present and non-trivial before anything is
-      # published: a release missing one silently breaks that frontend's
-      # updater, and select_release skips releases lacking the asset, so the
-      # failure would look like "no update available" rather than an error.
-      - name: Verify assets
-        run: |
-          V="${{ needs.version.outputs.version }}"
-          FILES=("dist/Ludo-v${V}${{ env.DECKY_SUFFIX }}")
-          for s in ${{ env.DESKTOP_SUFFIXES }}; do FILES+=("dist/Ludo-v${V}${s}"); done
-          for s in ${{ env.WINDOWS_SUFFIXES }}; do FILES+=("dist/Ludo-v${V}${s}"); done
-          ls -lh dist/
-          for f in "${FILES[@]}"; do
-            [ -f "$f" ] || { echo "::error::missing asset $f"; exit 1; }
-            sz=$(stat -c%s "$f")
-            [ "$sz" -gt 1000000 ] || { echo "::error::$f is only $sz bytes"; exit 1; }
-          done
-
-      - name: Publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          V="${{ needs.version.outputs.version }}"
-          gh release create "v${V}" \
-            --repo "${{ github.repository }}" \
-            --title "Ludo v${V}" \
-            --generate-notes \
-            $([ "${V#*-}" != "$V" ] && echo --prerelease) \
-            dist/Ludo-v${V}*
-
-  # Proves the published release is actually consumable by the in-app updater,
-  # rather than assuming it because the files exist.
-  verify-updater:
-    needs: [version, release]
-    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v5
-        with: { ref: '${{ inputs.tag || github.ref }}' }
+        with: { ref: '${{ needs.version.outputs.commit }}' }
+      - uses: actions/download-artifact@v8
+        with: { name: verified-release, path: dist }
       - uses: actions/setup-python@v6
-        with: { python-version: '3.11' }
-      - name: Resolve every asset through select_release
+        with: { python-version: '3.13' }
+      - name: Stage, verify, then expose the whole release
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
-          # Import the real module rather than a copy of its logic, so this
-          # exercises the code the app actually ships.
-          pip install --quiet ./engine
-          pip install --quiet --no-deps ./app
-          VERSION='${{ needs.version.outputs.version }}' python - <<'PY'
-          import os, logging
-          logging.basicConfig(level=logging.INFO)
-          from ludo_app import backend
-          from ludo_app.updates import validate_asset
-
-          # A prerelease is only visible on the beta channel — the stable
-          # channel filters prereleases out, which is correct behaviour and
-          # not something to assert against.
-          version = os.environ['VERSION']
-          repository = '${{ github.repository }}'
-          channel = 'beta' if '-' in version else 'stable'
-          print(f'verifying {version} on the {channel} channel')
-
-          failures = []
-          for suffix in ('-decky.zip', '-x86_64.AppImage', '-aarch64.AppImage'):
-              rel = backend.select_release(channel, suffix, repository)
-              if not rel:
-                  failures.append(suffix)
-                  print(f'FAIL {suffix}: updater cannot resolve a release')
-                  continue
-              asset = backend._release_asset(rel, suffix)
-              validate_asset(rel, asset, repository, backend._release_api(repository))
-              print(f'OK   {suffix} -> {rel["tag_name"]} / {asset["name"]}')
-              if rel['tag_name'].lstrip('v') != version:
-                  failures.append(f'{suffix} (resolved {rel["tag_name"]}, expected v{version})')
-          if failures:
-              raise SystemExit(f'updater cannot resolve: {", ".join(failures)}')
-          PY
-
-      # The step above reads with a token; a shipped install never has one. On a
-      # private repo GitHub answers an anonymous read with 404, so the release
-      # can verify green here and still be invisible to every user. This is a
-      # notice rather than a failure: repository visibility is not something a
-      # release build should block on, but it must not be silent either.
-      - name: Warn if a shipped install cannot see it
+          set -euo pipefail
+          git fetch --no-tags origin "refs/tags/v$VERSION"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "${{ needs.version.outputs.commit }}"
+          flags=()
+          [[ "$VERSION" != *-* ]] || flags+=(--prerelease)
+          gh release create "v$VERSION" --repo "$REPO" --verify-tag --draft \
+            --title "Ludo v$VERSION" --generate-notes "${flags[@]}" dist/*
+          # A failure leaves a draft, never a silently partial public release.
+          gh release download "v$VERSION" --repo "$REPO" --dir staged
+          (cd staged && sha256sum --check SHA256SUMS)
+          cmp dist/release-manifest.json staged/release-manifest.json
+          gh api --paginate "repos/$REPO/releases" \
+            --jq ".[] | select(.tag_name == \"v$VERSION\")" > staged.json
+          python scripts/release_contract.py --tag "v$VERSION" --assets staged \
+            --commit "${{ needs.version.outputs.commit }}" --published staged.json --draft
+          git fetch --no-tags origin "refs/tags/v$VERSION"
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = "${{ needs.version.outputs.commit }}"
+          gh release edit "v$VERSION" --repo "$REPO" --draft=false
+          gh api "repos/$REPO/releases/tags/v$VERSION" > published.json
+          python3 scripts/release_contract.py --tag "v$VERSION" --assets staged \
+            --commit "${{ needs.version.outputs.commit }}" --published published.json
+      - name: Verify anonymous visibility and shipping selector
+        env:
+          RELEASE_REPOSITORY: ${{ github.repository }}
         run: |
-          VERSION='${{ needs.version.outputs.version }}' python - <<'PY'
-          import os, logging
-          logging.basicConfig(level=logging.WARNING)
-          from ludo_app import backend
-
-          version = os.environ['VERSION']
-          repository = '${{ github.repository }}'
-          channel = 'beta' if '-' in version else 'stable'
-          missing = [s for s in ('-decky.zip', '-x86_64.AppImage', '-aarch64.AppImage')
-                     if not backend.select_release(channel, s, repository)]
-          if missing:
-              print(f"::warning::anonymous readers (every shipped install) "
-                    f"cannot resolve {', '.join(missing)} for v{version} — "
-                    f"the repository is most likely private")
-          else:
-              print('anonymous readers can see this release')
-          PY
+          python -m pip install ./engine
+          python -m pip install ./app
+          bash scripts/verify-release.sh "${{ needs.version.outputs.version }}"

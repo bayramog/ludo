@@ -32,7 +32,7 @@ the runtime pins, licenses, writable data paths and manual migration/rollback.
 **They are never released separately, and never at different versions.** There
 is no such thing as an AppImage-only or Decky-only release, and no such thing as
 "desktop is on 1.0.1 while Decky is on 1.0.0". They are one product built from
-one tag: both front-ends run the same `main.py` and the same `sync_core.py`, so a
+one tag: both front-ends use the same `LudoBackend` and sync engine, so a
 version number identifies one set of shared code. A fix that only visibly affects
 one front-end still ships to both.
 
@@ -41,11 +41,22 @@ This is enforced, not just agreed:
 * `scripts/release.sh` bumps both `package.json` files in a single commit — there
   is no supported way to bump one.
 * CI fails the build if either version disagrees with the tag.
-* CI refuses to publish unless **every** asset built and is over 1 MB.
-* Even if a half-release were published, `select_release` skips releases missing
-  the asset a client wants — and because it picks the semver *maximum*, that
-  release would also outrank the last complete one, leaving the other front-end
-  permanently on "no update available".
+* Release CI runs required tests against the exact tag commit, not an earlier
+  branch's green result, and requires all platform builds.
+* `scripts/release_contract.py` rejects missing/extra/wrong-version assets,
+  undersized files, bad ZIP CRCs, wrong AppImage architecture/format and invalid
+  PE installers and non-x64 or unsafe Windows ZIP layouts. It checks the embedded
+  Decky version; native builds check packaged AppImage/Windows versions. It writes
+  source commit, version, sizes and SHA-256 provenance in `release-manifest.json`
+  and `SHA256SUMS`.
+* CI stages a draft, downloads and checks every asset before making it public.
+  An upload failure leaves a visible-to-maintainers draft, not a partial public
+  release. Existing releases (including drafts) are never overwritten.
+* Runs are serialized across versions, and the remote tag's commit is checked
+  again before staging and public exposure.
+* Post-publication verification downloads all five product assets anonymously,
+  checks their sizes/SHA-256, and checks the shipping selector for every suffix.
+  A failed check is a failed release run, not a warning.
 
 ---
 
@@ -58,10 +69,47 @@ gh run watch $(gh run list --workflow=release.yml --limit 1 --json databaseId -q
 scripts/verify-release.sh 1.0.0-beta.8
 ```
 
-Everything after the tag push is CI ([release.yml](.github/workflows/release.yml)):
-it builds every artifact, refuses to publish unless all exist and are over 1 MB,
-marks any `-beta.N` version as a prerelease, and then re-imports the real
-`select_release` to prove the published release is reachable by the updater.
+Everything after the tag push is CI ([release.yml](.github/workflows/release.yml)).
+Workflow dispatch uses its explicit existing `tag`, not the dispatch branch name.
+It defaults to a **non-publishing rehearsal**; only `publish: true` or a tag push
+enables publication. A `-` in the version marks the prerelease channel.
+
+## Non-publishing rehearsal
+
+For an offline fixture rehearsal, run:
+
+```bash
+.venv/bin/python -m pytest -q app/tests/test_release_contract.py
+.venv/bin/python scripts/release_contract.py --tag v<version> \
+  --assets <artifact-directory> --commit "$(git rev-parse HEAD)"
+```
+
+The second command requires all five actual assets. It changes only the two
+provenance files in the artifact directory, not Git tags, settings or a release.
+Fixtures test missing platforms, malformed artifacts, version mismatch and
+withdrawal restoring the previous shipping-selector candidate. Synthetic PE/ZIP
+fixtures are **not** installable Windows evidence.
+
+For real artifacts, dispatch `release.yml` with an existing immutable tag and
+`publish: false`. Rehearsals may rebuild an already released or older tag;
+only publication refuses existing releases and non-increasing versions.
+Download `verified-release`, check `SHA256SUMS`, inspect the
+manifest's commit/version and retain the run URL and native test results.
+Do not create a production release to test rollback. On disposable Windows 11
+x64, back up settings/ROM/save roots, install/unzip the previous and candidate
+builds offline, exercise smoke sync and restore the previous binaries/data.
+Record hashes, OS/runtime/emulator versions, Unicode/read-only/relocation cases,
+failed writes and recovery. No such live evidence was produced on this macOS host.
+
+The Windows job also requires installer and portable executable product versions
+to match the tag, a portable x64 PE, and a matching packaged `app.asar` version.
+Those checks have not run here because F1-05 packaging is absent. Header/filename
+checks alone do not prove license/provenance completeness, bundled DLL imports,
+installer behavior or device rollback. F1-05/F5-02 must supply that evidence.
+`scripts/verify-release.sh <version>` defaults to the shipping backend's release
+source. `RELEASE_REPOSITORY=bayramog/ludo` explicitly targets the fork for an
+anonymous read-only check. Its tool-only source override is not a substitute
+for the shipping release-source and update-strategy changes in F5-02.
 
 ---
 
@@ -104,7 +152,7 @@ knowing when changing anything near it:
   suffix: `-x86_64.AppImage` or `-aarch64.AppImage`, from the bundled Python's
   architecture (`DESKTOP_HOST` in `desktop/backend/server.py`). The x86_64 name
   is `artifactName` in `desktop/package.json`; the aarch64 one is set in
-  `desktop/tools/dist-appimage.sh`. `DESKTOP_SUFFIXES` in the workflow lists both.
+  `desktop/tools/dist-appimage.sh`. `SUFFIXES` in the release checker lists both.
   Renaming an artifact without changing all of these makes every future release
   invisible to existing installs on that arch — which cannot be fixed by a later
   release, since old clients look for the old name.
@@ -135,21 +183,27 @@ knowing when changing anything near it:
 
 ## Before tagging
 
-Blocking:
+Blocking (release CI repeats these at the immutable source commit):
 
-* `cd desktop && npm run typecheck`
+* `cd app && ../.venv/bin/pytest -q`
+* `cd engine && PATH=$PWD/../.venv/bin:$PATH tests/run.sh`
+* `cd desktop && npm run typecheck && npm run build && npm test`
+* `cd decky_plugin && pnpm run typecheck && pnpm run build`
+* Native Windows tests and installer/ZIP build in `release.yml`; missing
+  dependency entry points are failures, not skips.
 * `scripts/release.sh --check` — clean tree, in sync with the remote, `gh`
-  authenticated.
+  authenticated. This is a remote preflight, **not** an offline rehearsal.
 
 Worth doing for anything touching sync, launching, or the updater — the
 automated fixtures cannot exercise a running packaged executable:
 
 * `cd desktop && npm run dist`, then run `desktop/release/Ludo-v*.AppImage` and
   exercise the changed path.
-* To test the update path end to end, publish a beta, install the *previous*
-  beta into `~/Applications`, and let the in-app updater pull the new one. This
-  is the only way to exercise rename-over-running-file, the ELF check, and the
-  detached-respawn restart together.
+* Exercise AppImage update/restart on Linux using rehearsal artifacts and a
+  controlled test release source, not a production beta just for testing.
+  Offline fixtures cannot prove rename-over-running-file and restart behavior.
+* Record Windows install/manual replacement/rollback on Windows 11 x64;
+  never route Windows binaries through the AppImage updater.
 
 ## Fork provenance and Windows update strategies
 
@@ -304,15 +358,22 @@ beta.19:
 
 ## When something goes wrong
 
-**CI failed after the tag was pushed.** The tag exists but nothing was published,
-so no user is affected. Fix, then delete the tag locally and remotely
-(`git tag -d v… && git push origin :refs/tags/v…`) and re-run the script with
-the same version — it was never published, so reusing it is safe.
+**CI failed before publication.** Keep the tag immutable. If no draft exists,
+retry infrastructure failures against that same commit. A code fix requires a
+new version/tag. If staging left a draft, inspect the failed run and its assets;
+remove only the failed draft before a same-commit retry, never overwrite assets
+or move the tag. There is no automatic cleanup that could erase evidence.
 
-**A bad release was published.** Delete the GitHub release *and* its tag
-(`gh release delete v… --cleanup-tag`). Deleting the release is what matters:
-`select_release` only ever sees published releases, so removing it makes the
-previous one the max again, and clients silently fall back. Then roll forward.
+**A bad release was published.** Withdraw the release (delete the release record
+or return it to draft), **preserving its tag**. Verify all five assets of the
+previous complete release. This stops new offers; it does not downgrade users
+already on the bad version. Recover their backed-up data and previous binaries
+using the documented platform procedure, then roll forward with a higher
+patch/beta. Never re-upload, retag, or use `--cleanup-tag` on a published version.
+
+**Post-publication checks failed.** The release run is red; investigate anonymous
+visibility and the verified manifest immediately. Withdraw an incomplete or
+invalid release rather than silently accepting a partial platform release.
 
 **A user reports "no update available".** Run
 `scripts/verify-release.sh <version>`. It resolves every asset through the
