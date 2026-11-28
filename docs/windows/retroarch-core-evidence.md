@@ -3,8 +3,10 @@
 **Automated contracts only; no Windows support acceptance.** Researched
 2026-11-28 on macOS with Python 3.13.16. No emulator binary, commercial
 ROM, Windows device, RomM instance or compatible Linux transfer was used.
-The supplied `integration.result.md` did not exist; the checked-in F0-F5
-status documents and adapter implementations were inspected instead.
+The first pass lacked `integration.result.md`. The second pass read that report
+and merged integration commit `1dddcd499ccdaca13fd20c63c0a273b09cdebaff`;
+the merge retains this batch's resolver and imports the integration-owned
+locked `save_adapters.replace_artifacts` instead of duplicating its writer.
 
 ## Sources and pin boundaries
 
@@ -46,7 +48,10 @@ not guessed from the template or installation profile.
 
 `retroarch_saves.CORE_EVIDENCE` is data, not a parallel installation/runtime
 registry. `core_capability` uses F2's existing `Capability` states and reports
-only automated naming evidence. `resolve_core_artifacts` consumes the existing
+only automated naming evidence. Arduous and BK additionally cite implemented
+serialization source, preserving their conflicting raw core-info values
+separately; a malformed/nonempty flag is never coerced to support.
+`resolve_core_artifacts` consumes the existing
 `InstallationProfile`, `LaunchContext` and F3 `SaveIdentity`, verifies exact
 launched member and installation, and uses the F3-02 directory resolver.
 It requires the actual library name (not the DLL key or guessed `.info`
@@ -60,9 +65,19 @@ with the corresponding state filename plus `.png` for a thumbnail when
 present. The helper returns a companion path; it does not claim a native
 thumbnail exists. The old RomM state-slot aliases/fallback behavior is retained
 for existing Linux/Decky callers; the new installation seam rejects unknown
-slots. Per-content naming does not authorize an archive-member, link/subsystem,
+slots and canonicalizes numeric aliases to the frontend integer spelling.
+Per-content naming does not authorize an archive-member, link/subsystem,
 multi-disc or same-stem collision mapping: unresolved member sets and shared
 ownership are explicitly refused.
+Known DoubleCherryGB linked-player variants and bsnes/bsnes-hd SGB/Sufami
+variants refuse all artifacts, even if the caller asserts exclusive ownership.
+The selected ROM inventory is scanned read-only for case-insensitive
+same-stem collisions in the effective destination. Collisions are refused
+until effective content-directory overrides/sorting separate the roots.
+Enumeration errors propagate; linked ROM directories and linked content or
+destination ancestors cannot provide exclusive ownership evidence. This is
+deliberately conservative, including same-stem auxiliary content files: a
+multi-file set requires a format-aware binding rather than a blanket assertion.
 
 Only specifically documented save extensions are admitted in the table.
 Missing/false `libretro_saves` is **not** proof that a computer cannot write
@@ -84,7 +99,7 @@ configs remain open. Core-specific source metadata cannot lift that gate.
 `engine/tests/test_retroarch_roundtrips.py::CoreEvidenceTests` iterates every
 listed variant (including explicit Dolphin/triforce refusal), exercising
 quick/zero/42/auto names and paired synthetic state/PNG byte round trips or
-explicit native-metadata refusal. Every variant also exercises documented save
+explicit source/ownership refusal for all those slots. Every variant also exercises documented save
 formats or explicit unknown refusal, plus shared-storage/subsystem refusal.
 Additional fixtures cover manifest reconciliation, installation/member
 identity, missing effective roots, append/core/content/game/session precedence,
@@ -109,7 +124,7 @@ The suite's existing pure fixture manager is explicitly idle instead of
 probing real emulators/network endpoints on this shared host; dedicated
 process/guard tests remain in place.
 
-### Recorded verification (2026-11-28)
+### First-pass recorded verification (2026-11-28; superseded below)
 
 | Command | Result |
 | --- | --- |
@@ -154,3 +169,31 @@ runtime, load progress, reject incompatible versions/options, seed unrelated
 shared-storage data, and demonstrate backup, failed-write recovery and
 migration/rollback. Native missing features need binary/version-specific
 authoritative proof; source metadata alone does not close an issue as N/A.
+
+## Second-pass depth and review
+
+The per-core status documents now cite immutable source for these findings:
+
+- Arduous implements CPU/display/EEPROM serialization despite false state
+  metadata/docs, and exposes 1024-byte EEPROM as SAVE_RAM. Frontend state and
+  `.srm` naming are admitted with synthetic envelope/backup fixtures, not native
+  fidelity claims; source timer/interrupt serialization TODOs remain relevant.
+- BK implements state serialization despite malformed metadata/stale docs.
+  Its SAVE_RAM is concatenated floppy storage, so only frontend state naming
+  is admitted; generic disk save restoration remains explicitly refused.
+- bsnes-hd's own source settles exclusive SNES `.srm` naming independently of
+  bsnes. RTC handling is Game Boy-specific in this fork, so SNES `.rtc` is not
+  inherited. SGB remains refused for unresolved member ownership.
+- Ardens uses `ardens_<game_hash>.save` in its frontend save root. A guessed
+  content `.srm` cannot replace this native EEPROM/FX container; hash binding
+  and container ownership remain open and its seeded refusal fixture preserves
+  unrelated native data.
+- DeSmuME 2015's Windows Makefile/path initialization was traced explicitly.
+  No captured installed Windows Battery root was established, so it remains
+  refused rather than silently inheriting the newer core's root.
+
+The shared data table covers 25 cores and all 48 brief variants: 40 admitted
+state-naming variants, eight explicit state refusals, and seven variants with
+source-documented battery naming. Every live Windows/Linux acceptance item
+remains open. No shell, UI, installation-routing or lifetime policy was added
+by this pass. Integration's shell changes are inherited, not batch edits.

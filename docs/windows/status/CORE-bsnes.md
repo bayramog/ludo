@@ -7,9 +7,15 @@ Variants: `gb`, `sgb-msu1`, `snes`, `snes-msu1`, `sufami`.
 reports `115`, states/saves true and subsystem support.
 [Pinned docs](https://github.com/libretro/docs/blob/f25e7dda983271162e4bbb8ca247129d361f8f77/docs/library/bsnes.md)
 document per-content `.srm`, `.rtc`, `.psr` and frontend `.state#`.
+The fork's own
+[pinned storage source](https://github.com/libretro/bsnes-libretro/blob/f9344df74b3a6de49996cd4841038443ef595502/bsnes/target-libretro/program.cpp#L484-L650)
+independently confirms `.srm`/`.rtc` naming in both SNES and Game Boy handlers
+under the effective frontend save root.
 The table admits `.srm`/`.rtc` for single-content `gb`, `snes`, `snes-msu1`
-only. SGB/Sufami member/subsystem ownership is not inferred. `.psr` is
-Satellaview data, not an included manifest variant. Source metadata warns
+only. SGB/Sufami member/subsystem ownership is not inferred: all artifacts for
+`sgb-msu1` and `sufami` are now refused even if the caller claims exclusive
+non-subsystem ownership. `.psr` is documented Satellaview data, not an included
+manifest variant, and is not admitted by this batch. Source metadata warns
 against importing compressed saves; no conversion/compatibility is claimed.
 See [shared evidence](../retroarch-core-evidence.md) for paths, contracts and recovery.
 

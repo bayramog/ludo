@@ -50,7 +50,6 @@ class RoundtripTests(unittest.TestCase):
         self.ra.get_retroarch_directory_name = lambda core: core
         self.ra.emulator_process_running = lambda: False
         self.manager = AutoSyncManager.__new__(AutoSyncManager)
-        self.manager.is_retroarch_running = lambda: False
         self.manager.retroarch = self.ra
         self.manager.is_retroarch_running = lambda: self.ra.emulator_process_running()
         self.manager._save_restore_writing = lambda: self.ra.emulator_process_running()
@@ -504,7 +503,7 @@ class CoreEvidenceTests(unittest.TestCase):
             'sort_savestates_enable = "false"\n', encoding='utf-8')
 
     def inputs(self, core, system, kind='state', slot='slot42', format='retroarch-state'):
-        content = self.root / 'roms' / system / 'Game (USA).rom'
+        content = self.root / 'roms' / system / f'Game {system} (USA).rom'
         content.parent.mkdir(parents=True, exist_ok=True)
         content.write_bytes(b'synthetic content, not a copyrighted ROM')
         context = LaunchContext(system, 'libretro', core, str(content), '', '', ())
@@ -538,14 +537,16 @@ class CoreEvidenceTests(unittest.TestCase):
                 with self.subTest(core=core, system=system):
                     context, identity = self.inputs(core, system)
                     if (row['savestate'] != 'true'
-                            or system in row.get('unmanifested', ())):
-                        with self.assertRaises(NotImplementedError):
-                            self.resolve(context, identity)
+                            or system in row.get('unmanifested', ())
+                            or system in row.get('unresolved_members', ())):
+                        for slot in ('quicksave', 'slot0', 'slot42', 'auto'):
+                            with self.assertRaises(NotImplementedError):
+                                self.resolve(context, replace(identity, slot=slot))
                         continue
                     for slot, suffix in (('quicksave', '.state'), ('slot0', '.state'),
                                          ('slot42', '.state42'), ('auto', '.state.auto')):
                         paths = self.resolve(context, replace(identity, slot=slot))
-                        dest = self.app / 'states' / ('Game (USA)' + suffix)
+                        dest = self.app / 'states' / (Path(context.rom).stem + suffix)
                         self.assertEqual(paths['payload'], dest)
                         self.assertEqual(paths['thumbnail'], Path(str(dest) + '.png'))
                         retroarch_saves.replace_artifacts(
@@ -569,7 +570,8 @@ class CoreEvidenceTests(unittest.TestCase):
                     for slot, extension in formats.items():
                         context, identity = self.inputs(core, system, 'save', slot, extension)
                         dest = self.resolve(context, identity)['payload']
-                        self.assertEqual(dest, self.app / 'saves' / f'Game (USA).{extension}')
+                        self.assertEqual(dest, self.app / 'saves'
+                                         / f'{Path(context.rom).stem}.{extension}')
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         dest.write_bytes(b'original')
                         adapter = FileSaveAdapter(identity, dest, lambda: False, exclusive=True)
@@ -595,16 +597,16 @@ class CoreEvidenceTests(unittest.TestCase):
             'sort_savestates_enable = "true"\n', encoding='utf-8')
         (folder / (context.system + '.cfg')).write_text(
             'sort_savestates_by_content_enable = "true"\n', encoding='utf-8')
-        (folder / 'Game (USA).cfg').write_text(
+        (folder / f'{Path(context.rom).stem}.cfg').write_text(
             'savestate_directory = ":/game-specific"\n', encoding='utf-8')
         before = self.config.read_bytes()
         paths = self.resolve(context, identity, append_configs=(append,))
         self.assertEqual(paths['payload'], self.app / 'game-specific' / context.system
-                         / 'Actual library name' / 'Game (USA).state42')
+                         / 'Actual library name' / f'{Path(context.rom).stem}.state42')
         paths = self.resolve(context, identity, append_configs=(append,),
                              session={'savestate_directory': './session'})
         self.assertEqual(paths['payload'], self.app / 'session' / context.system
-                         / 'Actual library name' / 'Game (USA).state42')
+                         / 'Actual library name' / f'{Path(context.rom).stem}.state42')
         self.assertEqual(self.config.read_bytes(), before)
 
     def test_unknown_directories_never_fall_back_to_profile_or_another_installation(self):
@@ -628,6 +630,121 @@ class CoreEvidenceTests(unittest.TestCase):
                         retroarch_saves.resolve_core_artifacts(
                             self.profile, context, identity, config_file=self.config,
                             core_name='Actual library name', exclusive=False)
+
+    def test_known_linked_variants_cannot_claim_single_member_ownership(self):
+        for core, system in (('DoubleCherryGB', 'gb2players'),
+                             ('DoubleCherryGB', 'gbc2players'),
+                             ('bsnes', 'sgb-msu1'), ('bsnes', 'sufami'),
+                             ('bsnes_hd_beta', 'sgb-msu1')):
+            context, identity = self.inputs(core, system)
+            with self.subTest(core=core, system=system):
+                with self.assertRaisesRegex(NotImplementedError, 'member set'):
+                    self.resolve(context, identity, subsystem=False)
+
+    def test_bk_source_overrides_malformed_metadata_without_enabling_disk_saves(self):
+        context, identity = self.inputs('bk', 'bk')
+        self.assertEqual(self.resolve(context, identity)['payload'],
+                         self.app / 'states' / 'Game bk (USA).state42')
+        context, identity = self.inputs('bk', 'bk', 'save', 'battery', 'srm')
+        with self.assertRaisesRegex(NotImplementedError, 'format-aware'):
+            self.resolve(context, identity)
+
+    def test_hd_snes_sram_roundtrip_does_not_admit_gameboy_rtc(self):
+        for system in ('snes', 'snes-msu1'):
+            context, identity = self.inputs('bsnes_hd_beta', system, 'save', 'battery', 'srm')
+            dest = self.resolve(context, identity)['payload']
+            self.assertEqual(dest.name, f'Game {system} (USA).srm')
+            with self.assertRaises(NotImplementedError):
+                self.resolve(context, replace(identity, slot='rtc', format='rtc'))
+
+    def test_arduous_eeprom_and_source_states_remain_separate_artifacts(self):
+        context, identity = self.inputs('arduous', 'arduboy', 'save', 'battery', 'srm')
+        dest = self.resolve(context, identity)['payload']
+        dest.parent.mkdir(parents=True)
+        original = bytes(range(256)) * 4
+        dest.write_bytes(original)
+        adapter = FileSaveAdapter(identity, dest, lambda: False, exclusive=True)
+        archive = self.root / 'eeprom.zip'
+        adapter.pack(archive)
+        dest.write_bytes(b'\x00' * 1024)
+        adapter.restore(archive)
+        self.assertEqual(dest.read_bytes(), original)
+        context, identity = self.inputs('arduous', 'arduboy')
+        self.assertEqual(self.resolve(context, identity)['payload'].suffix, '.state42')
+        self.assertEqual(dest.read_bytes(), original)
+
+    def test_ardens_hash_container_is_not_misidentified_as_content_sram(self):
+        context, identity = self.inputs('ardens', 'arduboy', 'save', 'battery', 'srm')
+        shared = self.app / 'saves'
+        shared.mkdir()
+        native = shared / 'ardens_0123456789abcdef.save'
+        native.write_bytes(b'EEPROM and FX container')
+        with self.assertRaisesRegex(NotImplementedError, 'game hash'):
+            self.resolve(context, identity)
+        self.assertEqual(native.read_bytes(), b'EEPROM and FX container')
+        self.assertFalse((shared / 'Game arduboy (USA).srm').exists())
+
+    def test_same_stem_collision_is_refused_until_effective_roots_separate_it(self):
+        context, identity = self.inputs('81', 'zx81')
+        other = self.root / 'roms' / 'another-system' / 'GAME ZX81 (usa).bin'
+        other.parent.mkdir(parents=True)
+        other.write_bytes(b'an unrelated content member')
+        with self.assertRaisesRegex(NotImplementedError, 'Same-stem'):
+            self.resolve(context, identity)
+        with self.config.open('a', encoding='utf-8') as config:
+            config.write('sort_savestates_by_content_enable = "true"\n')
+        self.assertEqual(self.resolve(context, identity)['payload'],
+                         self.app / 'states' / 'zx81' / 'Game zx81 (USA).state42')
+        self.assertEqual(other.read_bytes(), b'an unrelated content member')
+
+    def test_content_and_destination_symlinks_cannot_alias_shared_storage(self):
+        context, identity = self.inputs('81', 'zx81')
+        content = Path(context.rom)
+        outside = self.root / 'unowned.rom'
+        outside.write_bytes(content.read_bytes())
+        content.unlink()
+        content.symlink_to(outside)
+        with self.assertRaisesRegex(ValueError, 'escape or alias'):
+            self.resolve(context, identity)
+        content.unlink()
+        content.write_bytes(b'synthetic content')
+        shared = self.root / 'shared-storage'
+        shared.mkdir()
+        (shared / 'Game zx81 (USA).state42').write_bytes(b'unrelated state')
+        (self.app / 'states').symlink_to(shared, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, 'shared storage'):
+            self.resolve(context, identity)
+        self.assertEqual((shared / 'Game zx81 (USA).state42').read_bytes(), b'unrelated state')
+
+    def test_incomplete_rom_inventory_is_not_exclusive_ownership_evidence(self):
+        context, identity = self.inputs('81', 'zx81')
+        scandir = os.scandir
+
+        def inaccessible(path):
+            if Path(path) == self.root / 'roms':
+                raise PermissionError('cannot enumerate owned content')
+            return scandir(path)
+
+        with patch.object(os, 'scandir', side_effect=inaccessible):
+            with self.assertRaisesRegex(PermissionError, 'enumerate'):
+                self.resolve(context, identity)
+        unowned = self.root / 'unowned-roms'
+        unowned.mkdir()
+        (self.root / 'roms' / 'linked-system').symlink_to(unowned, target_is_directory=True)
+        with self.assertRaisesRegex(NotImplementedError, 'Linked ROM directories'):
+            self.resolve(context, identity)
+
+    def test_strict_slots_match_integer_frontend_naming_without_changing_legacy(self):
+        context, identity = self.inputs('81', 'zx81')
+        for slot, suffix in (('000', '.state'), ('slot000', '.state'),
+                             ('slot0042', '.state42'), ('0042', '.state42'),
+                             ('autosave', '.state.auto')):
+            self.assertEqual(self.resolve(context, replace(identity, slot=slot))['payload'].name,
+                             'Game zx81 (USA)' + suffix)
+        for slot in ('slot-1', '-2', 'slot\u0661', '\u00b2'):
+            with self.assertRaisesRegex(ValueError, 'Unknown.*slot'):
+                self.resolve(context, replace(identity, slot=slot))
+        self.assertEqual(retroarch_saves.state_filename('Game', 'slot0042'), 'Game.state0042')
 
 
 if __name__ == '__main__':

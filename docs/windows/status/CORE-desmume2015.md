@@ -12,6 +12,16 @@ requests the frontend save root but contains compile-dependent Windows
 path-setting branches. The installed Windows build flags/effective Battery
 settings were not established, so the newer core's directory table is not
 silently inherited. No `.sav` migration or `.srm` guess.
+The second pass traced the
+[libretro Makefile](https://github.com/libretro/desmume2015/blob/422b688009ccb9f2917c086a8fe79c8cecb030ae/desmume/Makefile.libretro):
+its Windows targets define `WIN32`, so `PathInfo::init` skips
+`ReadPathSettings`. The
+[load entry point](https://github.com/libretro/desmume2015/blob/422b688009ccb9f2917c086a8fe79c8cecb030ae/desmume/src/libretro/libretro.cpp#L1702-L1740)
+calls `NDS_LoadROM`, whose
+[path initialization](https://github.com/libretro/desmume2015/blob/422b688009ccb9f2917c086a8fe79c8cecb030ae/desmume/src/NDSSystem.cpp#L552)
+reaches that branch. This does not establish a captured, installed Windows
+Battery path, so the conservative refusal remains; source differences are not
+hidden behind a claim that both DeSmuME cores share one root.
 See [shared evidence](../retroarch-core-evidence.md).
 
 | Acceptance item | Status | Evidence / remaining requirement |

@@ -1,5 +1,6 @@
 """Read-only RetroArch directory resolution and recoverable artifact writes."""
 
+import os
 import re
 from pathlib import Path
 from .installations import Capability
@@ -13,6 +14,7 @@ CORE_EVIDENCE = {
     '81': {'systems': ('zx81',), 'savestate': 'true', 'libretro_saves': 'false'},
     'DoubleCherryGB': {
         'systems': ('gb', 'gb2players', 'gbc', 'gbc2players'),
+        'unresolved_members': ('gb2players', 'gbc2players'),
         'savestate': 'true', 'libretro_saves': 'true',
     },
     'a5200': {'systems': ('atari5200',), 'savestate': 'true', 'libretro_saves': None},
@@ -24,20 +26,38 @@ CORE_EVIDENCE = {
         'savestate': 'true', 'libretro_saves': None,
     },
     'applewin': {'systems': ('apple2',), 'savestate': 'true', 'libretro_saves': 'true'},
-    'ardens': {'systems': ('arduboy',), 'savestate': 'true', 'libretro_saves': None},
-    'arduous': {'systems': ('arduboy',), 'savestate': 'false', 'libretro_saves': None},
+    'ardens': {
+        'systems': ('arduboy',), 'savestate': 'true', 'libretro_saves': None,
+        'save_refusal': 'Ardens uses ardens_<game_hash>.save for EEPROM/FX data; '
+                        'the runtime game hash and container ownership are unproven',
+    },
+    'arduous': {
+        'systems': ('arduboy',), 'savestate': 'true', 'libretro_saves': None,
+        'core_info_savestate': 'false',
+        'state_source': 'https://github.com/libretro/arduous/blob/'
+                        '831b83e67ad46e8c86b8165649ff81bc6fc6c157/src/arduous/arduous.cpp',
+        'save_formats': {'arduboy': {'battery': 'srm'}},
+    },
     'atari800': {
         'systems': ('atari5200', 'atari800'), 'savestate': 'true', 'libretro_saves': 'false',
     },
     'azahar': {'systems': ('3ds',), 'savestate': 'true', 'libretro_saves': 'true'},
     'b2': {'systems': ('bbcmicro',), 'savestate': 'false', 'libretro_saves': 'false'},
-    'bk': {'systems': ('bk',), 'savestate': 'serialized', 'libretro_saves': 'false'},
+    'bk': {
+        'systems': ('bk',), 'savestate': 'true', 'libretro_saves': 'false',
+        'core_info_savestate': 'serialized',
+        'state_source': 'https://github.com/libretro/bk-emulator/blob/'
+                        '92042a753289cedf05e7e6bd8e75849f83e48966/libretro.c#L863-L882',
+        'save_refusal': 'BK exports concatenated floppy buffers as SAVE_RAM; '
+                        'disk/member ownership requires a format-aware adapter',
+    },
     'bluemsx': {
         'systems': ('colecovision', 'msx1', 'msx2', 'msx2+', 'msxturbor', 'spectravideo'),
         'savestate': 'true', 'libretro_saves': 'false',
     },
     'bsnes': {
         'systems': ('gb', 'sgb-msu1', 'snes', 'snes-msu1', 'sufami'),
+        'unresolved_members': ('sgb-msu1', 'sufami'),
         'savestate': 'true', 'libretro_saves': 'true',
         'save_formats': {
             'gb': {'battery': 'srm', 'rtc': 'rtc'},
@@ -48,7 +68,12 @@ CORE_EVIDENCE = {
     'bsnes-jg': {'systems': ('snes',), 'savestate': 'true', 'libretro_saves': 'true'},
     'bsnes_hd_beta': {
         'systems': ('sgb-msu1', 'snes', 'snes-msu1'),
+        'unresolved_members': ('sgb-msu1',),
         'savestate': 'true', 'libretro_saves': 'true',
+        'save_formats': {
+            'snes': {'battery': 'srm'},
+            'snes-msu1': {'battery': 'srm'},
+        },
     },
     'cap32': {
         'systems': ('amstradcpc', 'gx4000'), 'savestate': 'true', 'libretro_saves': 'true',
@@ -81,6 +106,9 @@ def core_capability(core, system, kind, slot):
         return Capability(reason=f'No researched libretro assignment for {core}/{system}')
     if system in row.get('unmanifested', ()):
         return Capability(reason=f'{core}/{system} is absent from the pinned libretro manifest')
+    if system in row.get('unresolved_members', ()):
+        return Capability(reason=f'{core}/{system}: unresolved linked/subsystem member set '
+                          'requires a format-aware adapter')
     if kind == 'state':
         value = row['savestate']
         if value == 'false':
@@ -90,12 +118,15 @@ def core_capability(core, system, kind, slot):
         if value != 'true':
             return Capability(reason=f'{core} savestate metadata is missing or malformed')
         return Capability('available', 'automated',
-                          'RetroArch state naming only; native load/compatibility is open')
+                          'Source-evidenced RetroArch state naming only; '
+                          'native load/compatibility is open')
     if kind == 'save':
         formats = row.get('save_formats', {}).get(system, {})
         if slot in formats:
             return Capability('available', 'automated',
                               'Documented per-content filename only; native loading is open')
+        if 'save_refusal' in row:
+            return Capability(reason=row['save_refusal'])
         return Capability(reason=f'{core}/{system}: no evidenced exclusive {slot} save format '
                           f"(core-info libretro_saves={row['libretro_saves']!r}); "
                           'shared cards, disks, NAND and containers need a format-aware adapter')
@@ -104,17 +135,23 @@ def core_capability(core, system, kind, slot):
 
 def state_filename(base_name, slot, *, strict=False):
     """Preserve legacy slot aliases; installation-bound callers reject unknowns."""
+    if strict:
+        if slot in ('auto', 'autosave'):
+            return f'{base_name}.state.auto'
+        if slot == 'quicksave':
+            return f'{base_name}.state'
+        match = re.fullmatch(r'(?:slot)?([0-9]+)', slot)
+        if not match:
+            raise ValueError(f'Unknown RetroArch state slot: {slot}')
+        number = int(match[1])
+        return f'{base_name}.state{number}' if number else f'{base_name}.state'
     if slot in ('auto', 'autosave'):
         return f'{base_name}.state.auto'
     if str(slot).isdigit():
         return f'{base_name}.state{slot}' if int(slot) else f'{base_name}.state'
     match = re.fullmatch(r'slot(\d+)', slot)
     if match:
-        if strict and int(match[1]) == 0:
-            return f'{base_name}.state'
         return f'{base_name}.state{match[1]}'
-    if strict and slot != 'quicksave':
-        raise ValueError(f'Unknown RetroArch state slot: {slot}')
     return f'{base_name}.state'
 
 
@@ -203,6 +240,10 @@ def effective_directories(config_file, content_path, core_name, defaults,
     return result
 
 
+def _raise_scan_error(error):
+    raise error
+
+
 def resolve_core_artifacts(profile, context, identity, *, config_file,
                            core_name, exclusive=False, subsystem=False,
                            append_configs=(), session=None, home=None,
@@ -225,6 +266,10 @@ def resolve_core_artifacts(profile, context, identity, *, config_file,
     member = portable_member(identity.member)
     if content.resolve(strict=True) != roms.joinpath(*member.parts).resolve():
         raise ValueError('Artifact member differs from the exact launched content')
+    if (not content.resolve().is_relative_to(roms.resolve())
+            or any(path.is_symlink() for path in (content, *content.parents)
+                   if path == roms or roms in path.parents)):
+        raise ValueError('Artifact content must not escape or alias the selected ROM root')
     if not exclusive or subsystem:
         raise NotImplementedError('Shared storage and subsystem/member sets require '
                                   'a format-aware adapter; whole-file fallback is refused')
@@ -264,6 +309,25 @@ def resolve_core_artifacts(profile, context, identity, *, config_file,
         raise NotImplementedError(f'Effective RetroArch {kind} directory is unknown; '
                                   'provide the generated launch configuration')
     destination = directories[kind] / name
+    if any(path.is_symlink() for path in (destination, *destination.parents)):
+        raise ValueError('Artifact destination must not alias shared storage through symlinks')
+    for folder, subfolders, files in os.walk(roms, onerror=_raise_scan_error):
+        if any((Path(folder) / child).is_symlink() for child in subfolders):
+            raise NotImplementedError('Linked ROM directories prevent exclusive '
+                                      'artifact ownership verification')
+        for filename in files:
+            other = Path(folder) / filename
+            if other == content or other.stem.casefold() != content.stem.casefold():
+                continue
+            other_directories = effective_directories(
+                config_file, other, core_name, {}, application_dir, session,
+                append_configs=append_configs, home=home, working_dir=working_dir)
+            other_directory = other_directories.get(kind)
+            if (other_directory is not None
+                    and str(other_directory.resolve()).casefold()
+                    == str(directories[kind].resolve()).casefold()):
+                raise NotImplementedError('Same-stem content shares the effective artifact '
+                                          'directory; exclusive ownership is unproven')
     result = {'payload': destination}
     if identity.kind == 'state':
         result['thumbnail'] = destination.with_name(destination.name + '.png')
