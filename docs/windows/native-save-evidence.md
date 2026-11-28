@@ -3,8 +3,10 @@
 Research and fixture execution: 2026-11-28, macOS arm64, Python 3.13.16.
 **Partial, automated only. No Windows device, emulator binary, RomM upload or
 playable round trip was used.** Installation capabilities remain unknown.
-The requested `_logs/integration.result.md` was absent; the checkout starts at
-`7c098769c2dc011be76e6011bee74c65ae197a2c`.
+The first pass started at `7c098769c2dc011be76e6011bee74c65ae197a2c`.
+The second pass merged integration snapshot
+`1dddcd499ccdaca13fd20c63c0a273b09cdebaff` in `72d6b7c`, preserving both
+test intents and resolving one duplicate classification conflict.
 
 ## Evidence boundaries
 
@@ -38,7 +40,8 @@ sync, RPC uploads or frontend capability promotion**. Existing RomM payloads
 are unchanged; the versioned envelope is not the legacy RomM save wire format.
 Completing that integration remains open for every issue.
 
-The table covers mGBA 0.10.5, Mesen 2.1.1 and melonDS 1.0 only. Numeric state
+The table covers mGBA 0.10.5, Mesen 2.1.1, melonDS 1.0 and a deliberately
+restricted Mednafen 1.32.1 explicit-template configuration. Numeric state
 slots are canonical ASCII and bounded to the researched ranges. Only explicit
 absolute save/state overrides are resolved; missing, relative, default/home
 paths and unreadable/malformed configs do not fall back to another installation.
@@ -51,6 +54,10 @@ admitted. Archives, playlists, NAND launches and ambiguous same-stem members
 escaping the ROM root through a symlink is refused. The complete ownership
 inventory is a required caller fact, not inferred by scanning ROM filenames.
 No shared memory card, HDD, NAND, SD image or directory is copied.
+Second-pass refusals also cover different-stem component filename collisions
+and existing symlink/junction aliases in effective output roots or ancestors.
+Root checks happen at resolution; they are not an OS-level sandbox against a
+concurrent external directory swap. Caller ownership remains necessary.
 
 The existing envelope stages beside the destination, fsyncs, retains unique
 backups and refuses restore/discovery while the supplied owner is writing.
@@ -68,7 +75,7 @@ or garbage-collected by this work. Multi-component saves are independent file
 artifacts, not an atomic complete-game bundle. Real crash, NTFS sharing,
 power-loss recovery and external-launch ownership remain open.
 
-## Verification
+## First-pass verification (historical, superseded below)
 
 | Command | Result |
 | --- | --- |
@@ -91,6 +98,55 @@ script failures cannot be assessed through the blocked runner.
 No desktop/UI files changed, so npm validation was not required. No GitHub
 commands, pushes, network writes, other worktree changes or lifetime changes
 were made.
+
+## Second-pass verification and depth
+
+The merge repaired all six first-pass shared-adapter failures and the runner's
+unclassified-file gate; no batch-specific changes to those shared mechanisms
+were needed. The backend's first-pass 29 failures also disappeared.
+Fresh verification on macOS arm64 / Python 3.13.16:
+
+| Exact command | Result |
+| --- | --- |
+| `cd app && ../.venv/bin/pytest -q` | Passed: 717 tests, zero failures/skips, 136.76 seconds |
+| `.venv/bin/python engine/tests/test_save_adapters.py NativeRetroBatTests` | Passed: 8 methods; all 114 pinned variants plus 6 actual brief-only alternatives; 31 supported state variants / 275 slot mappings and 18 save variants / 27 component mappings |
+| `.venv/bin/python engine/tests/test_save_adapters.py` | Passed: 34 methods |
+| `cd engine && PATH=$PWD/../.venv/bin:$PATH tests/run.sh` | Exit 1: 99 selected files, 93 passed, exactly 6 inherited macOS failed groups and 2 documented native-library exclusions; adapter file passed all 34 methods |
+| `.venv/bin/python -m unittest discover -s scripts/tests -q` | Passed: 53 tests; merged exhaustive classification remains valid |
+| `git diff --check` | Passed |
+
+The six failures are `test_bios_readiness_sigil.py`, `test_dreamcast_sync.py`,
+`test_emulator_saves_process.py`, `test_play_sessions_linux_boot.py`,
+`test_switch_content_sigil.py`, `test_title_ids_sigil.py`. They match the
+integration report exactly; these tests and the examined Sigil/title/process
+implementations are unchanged against the **merged** integration snapshot.
+No failing file is owned by this batch; no own failure remains.
+The integration branch advanced externally after the merge; its newer
+`test_emulator_saves_process.py` differs, but this batch did not change that file.
+No other worktree or branch was modified or used for write-producing tests.
+Desktop/UI changes are integration imports only; this pass changed neither.
+
+New source-backed mappings: Mednafen's explicit `%f.%x` / `%f.%X` overrides,
+15 direct-cartridge state variants (slots 0-9), and 11 variants' file components.
+Default hash-dependent templates remain refused, never reconfigured.
+See [EMU-mednafen](status/EMU-mednafen.md) for the official source archive hash,
+module call sites and precise boundaries.
+
+Fixed review findings: Mesen cross-component filename collisions, mGBA global
+player-ID config precedence, output-root aliases, incomplete per-variant
+slot/component round trips, and the incorrect first-pass `gbc: gb` brief claim.
+The six real brief-only alternatives are Kega's sega32x core and Mednafen's
+mastersystem, megadrive, nes, saturn and segastv cores.
+MAME 0.280, PCSX2 v2.4.0 and immutable Oricutron source settle additional
+filename/header facts in their receipts, but missing native identity/version
+binding still makes adapter activation unsafe. Those receipts remain unknown.
+The author's Jynx source establishes `.lynxsnapshot`/`.tap` dialog outputs,
+and the recovered NO$GBA publisher site establishes snapshot/multiplayer and
+SAV/SNA compression facts. Neither provides this launch's output identity,
+so both remain explicit unknown refusals. Further MagicEngine and jzintv
+author-documentation retrieval attempts remained unavailable.
+Native codec validation, production RomM integration and all live/cross-OS
+acceptance remain open; synthetic byte round trips are not native loading.
 
 ## Live acceptance
 

@@ -13,8 +13,15 @@ import tomllib
 
 from .installations import InstallationProfile
 from .retrobat_launcher import LaunchContext
-from .save_adapters import FileSaveAdapter, SaveIdentity, portable_member
+from .save_adapters import FileSaveAdapter, SaveIdentity, _is_link, portable_member
 
+
+MEDNAFEN_CORES = {
+    'gamegear': 'gg', 'gb': 'gb', 'gba': 'gba', 'gbc': 'gbc', 'lynx': 'lynx',
+    'mastersystem': '', 'megadrive': '', 'nes': '', 'ngp': 'ngp', 'ngpc': 'ngp',
+    'pcengine': 'pce', 'snes': 'snes', 'supergrafx': 'pce',
+    'wswan': 'wswan', 'wswanc': 'wswan',
+}
 
 LAYOUTS = {
     'mgba': {
@@ -38,6 +45,21 @@ LAYOUTS = {
         'state': (1, 8, '.ml{slot}'),
         'saves': {'battery': '.sav'},
     },
+    'mednafen': {
+        'version': '1.32.1', 'config': 'mednafen.cfg',
+        'systems': frozenset(MEDNAFEN_CORES), 'cores': MEDNAFEN_CORES,
+        'state': (0, 9, '.mc{slot}'),
+        'save_systems': frozenset(('gamegear', 'gb', 'gba', 'gbc',
+                                   'mastersystem', 'megadrive', 'nes',
+                                   'ngp', 'ngpc', 'wswan', 'wswanc')),
+        'saves': {'battery': '.sav'},
+        'components': {
+            'gba': {'battery': '.sav', 'eeprom': '.eep'},
+            'ngp': {'flash': '.flash'}, 'ngpc': {'flash': '.flash'},
+            'wswan': {'battery': '.sav', 'flash': '.flash'},
+            'wswanc': {'battery': '.sav', 'flash': '.flash'},
+        },
+    },
 }
 
 CONTENT_SUFFIXES = {
@@ -45,18 +67,40 @@ CONTENT_SUFFIXES = {
     'nds': ('.nds',), 'nes': ('.nes',), 'fds': ('.fds',),
     'snes': ('.sfc', '.smc'), 'mastersystem': ('.sms',),
     'pcengine': ('.pce',), 'supergrafx': ('.pce',), 'pcenginecd': ('.cue',),
+    'gamegear': ('.gg',), 'lynx': ('.lnx',),
+    'megadrive': ('.md', '.gen'), 'ngp': ('.ngp', '.ngc'),
+    'ngpc': ('.ngc', '.ngp'), 'wswan': ('.ws',), 'wswanc': ('.wsc', '.ws'),
 }
 
 
 def _directories(emulator, config_file):
     if emulator == 'mgba':
         parser = configparser.ConfigParser(interpolation=None)
-        with config_file.open(encoding='utf-8-sig') as stream:
-            parser.read_file(stream)
+        parser.optionxform = str
+        parser.read_string('[General]\n' + config_file.read_text(encoding='utf-8-sig'))
+        if parser.defaults():
+            raise ValueError('mGBA config has non-native DEFAULT inheritance')
         section = parser['ports.qt']
-        if section.getint('savePlayerId', fallback=0) > 1:
+        player = section.get('savePlayerId', parser['General'].get('savePlayerId', '0'))
+        if int(player) > 1:
             raise NotImplementedError('mGBA multiplayer save ownership is unknown')
         return section['savegamePath'], section['savestatePath']
+    if emulator == 'mednafen':
+        settings = {}
+        for line in config_file.read_text(encoding='utf-8-sig').splitlines():
+            line = line.strip()
+            if not line or line.startswith(';'):
+                continue
+            key, value = line.split(None, 1)
+            if key in settings:
+                raise ValueError('Duplicate effective Mednafen setting')
+            settings[key] = value
+        if (settings['filesys.fname_sav'] != '%f.%x'
+                or settings['filesys.fname_state'] != '%f.%X'):
+            raise NotImplementedError('Mednafen hash/template identity is unresolved')
+        if not -1 <= int(settings['filesys.state_comp_level']) <= 9:
+            raise ValueError('Invalid Mednafen state compression level')
+        return settings['filesys.path_sav'], settings['filesys.path_state']
     if emulator == 'mesen':
         preferences = json.loads(config_file.read_text(encoding='utf-8-sig'))['Preferences']
         if (preferences.get('OverrideSaveDataFolder') is not True
@@ -75,6 +119,10 @@ def _directories(emulator, config_file):
             or config.get('DSi', {}).get('SD', {}).get('Enable', False)):
         raise NotImplementedError('SD/HDD containers need a format-aware adapter')
     return config['Instance0']['SaveFilePath'], config['Instance0']['SavestatePath']
+
+
+def _save_suffixes(layout, system):
+    return layout.get('components', {}).get(system, layout['saves'])
 
 
 def file_adapter(profile: InstallationProfile, context: LaunchContext,
@@ -99,7 +147,8 @@ def file_adapter(profile: InstallationProfile, context: LaunchContext,
         raise ValueError('Native artifact identity differs from the selected launch')
     if identity.runtime_version != layout['version']:
         raise NotImplementedError('Native runtime version has no layout evidence')
-    expected_core = 'mgba' if context.emulator == 'mgba' else ''
+    expected_core = layout.get('cores', {}).get(
+        context.system, 'mgba' if context.emulator == 'mgba' else '')
     if context.core != expected_core:
         raise NotImplementedError('Native core variant has no layout evidence')
     rom = Path(context.rom)
@@ -136,7 +185,7 @@ def file_adapter(profile: InstallationProfile, context: LaunchContext,
     else:
         if context.system not in layout.get('save_systems', layout['systems']):
             raise NotImplementedError('Native save components have incomplete format evidence')
-        suffix = layout['saves'].get(identity.slot)
+        suffix = _save_suffixes(layout, context.system).get(identity.slot)
         if suffix is None:
             raise NotImplementedError('Native save component needs format/ownership evidence')
     config_file = Path(config_file)
@@ -150,5 +199,17 @@ def file_adapter(profile: InstallationProfile, context: LaunchContext,
     root = Path(root)
     if root.exists() and not root.is_dir():
         raise ValueError('Native effective save path is not a directory')
+    if any(_is_link(path) for path in (root, *root.parents)):
+        raise ValueError('Native effective directory has a storage alias')
     name = str(portable_member(stem + suffix))
+    # Distinct stems can collide across components: Game.chr.sav is also the
+    # battery of Game.chr.nes. Inventory uniqueness must cover output names.
+    suffixes = {value for system in layout['systems']
+                for value in _save_suffixes(layout, system).values()}
+    minimum, maximum, state_suffix = layout['state']
+    suffixes.update(state_suffix.format(slot=slot)
+                    for slot in range(minimum, maximum + 1))
+    if any((PurePosixPath(member).stem + other).casefold() == name.casefold()
+           for member in owned if member != identity.member for other in suffixes):
+        raise ValueError('Ambiguous native component filename; refusing shared storage')
     return FileSaveAdapter(identity, root / name, writing, exclusive=True)

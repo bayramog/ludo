@@ -18,6 +18,10 @@ The researched generator proposes `saves/<system>` and
 Those defaults are not assumed by the resolver. mGBA 0.10.5 source uses
 `<baseName>.sav` and `<baseName>.ss<slot>`. Multiplayer can use `.saN`;
 multiplayer ownership is explicitly refused, not mapped to player one's save.
+The second pass checks global `savePlayerId` as well as `[ports.qt]`, with Qt
+precedence from `_lookupValue`; it rejects Python-only `[DEFAULT]` inheritance.
+Unconfigured/runtime multiplayer still requires caller-established ownership;
+the config alone is not evidence that no second window is running.
 Slot zero is a filename mapping, not a claim about automatic-save UI semantics.
 
 | Acceptance item | Status | Evidence / gap |
@@ -33,8 +37,9 @@ Sources: [mGBA 0.10.5 core naming](https://github.com/mgba-emu/mgba/blob/0.10.5/
 [state serialization](https://github.com/mgba-emu/mgba/blob/0.10.5/src/core/serialize.c),
 [Qt slots](https://github.com/mgba-emu/mgba/blob/0.10.5/src/platform/qt/Window.cpp),
 [multiplayer ownership](https://github.com/mgba-emu/mgba/blob/0.10.5/src/platform/qt/CoreController.cpp),
+[global/Qt config precedence](https://github.com/mgba-emu/mgba/blob/0.10.5/src/core/config.c),
 [researched generator](https://github.com/RetroBat-Official/emulatorlauncher/blob/4b51a563bd95e55955c6590706eae4b4c0f089f9/emulatorLauncher/Generators/mGBA.Generator.cs).
 
 See [shared evidence and verification](../native-save-evidence.md) for the
 8.3.1 pin, unverified launcher-release correspondence, opt-in contract,
-backup/rollback and actual failing full-suite results.
+backup/rollback and current second-pass verification.

@@ -32,4 +32,5 @@ Sources: [melonDS 1.0 filenames, instance suffixes and NAND](https://github.com/
 
 See [shared evidence and verification](../native-save-evidence.md) for the
 manifest pin, unverified launcher correspondence, opt-in seam and recovery
-limits. Actual verification is partial, not a passing full integration suite.
+limits. See the second-pass verification: all shared adapter cases now pass;
+the full engine suite retains six inherited macOS failures.

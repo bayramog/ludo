@@ -521,13 +521,12 @@ class NativeRetroBatTests(unittest.TestCase):
         ('nes', 'mednafen', 'nes'),
         ('saturn', 'mednafen', 'saturn'),
         ('segastv', 'mednafen', 'saturn'),
-        ('gbc', 'mednafen', 'gb'),
     )
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.temp.name).resolve()
         self.profile = InstallationProfile(
             'native-a', 'Native A', 'retrobat', 'retrobat', 'emulatorlauncher',
             str(self.root), str(self.root / 'roms'), str(self.root / 'saves'),
@@ -568,6 +567,12 @@ class NativeRetroBatTests(unittest.TestCase):
                 '[Emu]\nConsoleType=0\n[Savestate]\nRelocSRAM=false\n'
                 '[Instance0]\nSaveFilePath=' + json.dumps(str(self.save_root))
                 + '\nSavestatePath=' + json.dumps(str(self.state_root)) + '\n')
+        elif emulator == 'mednafen':
+            config.write_text(
+                '; Explicit effective filename overrides, not native defaults\n'
+                'filesys.fname_sav %f.%x\nfilesys.fname_state %f.%X\n'
+                'filesys.state_comp_level 6\nfilesys.path_sav ' + str(self.save_root)
+                + '\nfilesys.path_state ' + str(self.state_root) + '\n')
         else:
             config.write_text('unverified config')
         return context, ident, config
@@ -595,32 +600,48 @@ class NativeRetroBatTests(unittest.TestCase):
                         layout = retrobat_saves.LAYOUTS.get(runtime)
                         if layout is None or name not in layout['systems']:
                             for kind in ('save', 'state'):
-                                with self.assertRaisesRegex(NotImplementedError, 'unknown'):
+                                with self.assertRaisesRegex(NotImplementedError, 'unknown|no layout evidence'):
                                     self.adapter(context, replace(ident, kind=kind), config)
                         else:
-                            adapter = self.adapter(context, ident, config)
-                            expected = {'mgba': '.ss1', 'mesen': '_1.mss',
-                                        'melonds': '.ml1'}[runtime]
-                            self.assertEqual(adapter.path,
-                                             self.state_root / ('Game (USA)' + expected))
-                            adapter.path.write_bytes(b'native fixture bytes')
                             packed = self.root / 'artifact.zip'
-                            adapter.pack(packed)
-                            adapter.path.write_bytes(b'new progress')
-                            adapter.restore(packed)
-                            self.assertEqual(adapter.path.read_bytes(), b'native fixture bytes')
-                            self.assertTrue(any(
-                                p.read_bytes() == b'new progress'
-                                for p in self.state_root.glob('*.backup-*')))
+                            slots = {'mgba': range(10), 'mesen': range(1, 8),
+                                     'melonds': range(1, 9), 'mednafen': range(10)}[runtime]
+                            for slot in slots:
+                                with self.subTest(slot=slot):
+                                    adapter = self.adapter(
+                                        context, replace(ident, slot=str(slot)), config)
+                                    expected = {'mgba': f'.ss{slot}',
+                                                'mesen': f'_{slot}.mss',
+                                                'melonds': f'.ml{slot}',
+                                                'mednafen': f'.mc{slot}'}[runtime]
+                                    self.assertEqual(adapter.path, self.state_root / (
+                                        'Game (USA)' + expected))
+                                    adapter.path.write_bytes(b'native fixture bytes')
+                                    adapter.pack(packed)
+                                    adapter.path.write_bytes(b'new progress')
+                                    adapter.restore(packed)
+                                    self.assertEqual(adapter.path.read_bytes(),
+                                                     b'native fixture bytes')
+                                    self.assertTrue(any(
+                                        p.read_bytes() == b'new progress'
+                                        for p in self.state_root.glob('*.backup-*')))
                             battery = replace(ident, kind='save', slot='battery',
                                               format=f'{runtime}-save')
                             if name in layout.get('save_systems', layout['systems']):
-                                save = self.adapter(context, battery, config)
-                                save.path.write_bytes(b'battery fixture')
-                                save.pack(packed)
-                                save.path.write_bytes(b'new battery')
-                                save.restore(packed)
-                                self.assertEqual(save.path.read_bytes(), b'battery fixture')
+                                components = layout.get('components', {}).get(
+                                    name, layout['saves'])
+                                for component, suffix in components.items():
+                                    with self.subTest(component=component):
+                                        save = self.adapter(context, replace(
+                                            battery, slot=component), config)
+                                        self.assertEqual(save.path, self.save_root / (
+                                            'Game (USA)' + suffix))
+                                        save.path.write_bytes(b'battery fixture')
+                                        save.pack(packed)
+                                        save.path.write_bytes(b'new battery')
+                                        save.restore(packed)
+                                        self.assertEqual(save.path.read_bytes(),
+                                                         b'battery fixture')
                             else:
                                 with self.assertRaisesRegex(NotImplementedError, 'incomplete'):
                                     self.adapter(context, battery, config)
@@ -631,7 +652,7 @@ class NativeRetroBatTests(unittest.TestCase):
             with self.subTest(brief_variant=(system, runtime, core)):
                 context, ident, config = self.fixture(system, runtime, core)
                 for kind in ('save', 'state'):
-                    with self.assertRaisesRegex(NotImplementedError, 'unknown'):
+                    with self.assertRaisesRegex(NotImplementedError, 'unknown|no layout evidence'):
                         self.adapter(context, replace(ident, kind=kind), config)
 
     def test_battery_and_all_numbered_slots_use_effective_overrides(self):
@@ -710,6 +731,96 @@ class NativeRetroBatTests(unittest.TestCase):
         context, ident, config = self.fixture('nes', 'mesen')
         config.write_text('{"Preferences": {"OverrideSaveStateFolder": false}}')
         with self.assertRaisesRegex(NotImplementedError, 'ownership'):
+            self.adapter(context, ident, config)
+
+    def test_component_collisions_and_linked_roots_refuse_without_writes(self):
+        context, ident, config = self.fixture('nes', 'mesen')
+        for component, other in (
+                ('chr-battery', 'nes/Game (USA).chr.nes'),
+                ('chr-disk-patch', 'nes/GAME (USA).CHR.nes')):
+            with self.subTest(component=component):
+                battery = replace(ident, kind='save', slot=component, format='mesen-save')
+                with self.assertRaisesRegex(ValueError, 'component filename'):
+                    retrobat_saves.file_adapter(
+                        self.profile, context, battery, config, lambda: False,
+                        members=(ident.member, other))
+                # Test the inverse ownership direction as well.
+                other_context = replace(context, rom=str(Path(self.profile.roms) / other))
+                Path(other_context.rom).write_bytes(b'other game')
+                other_identity = replace(battery, member=other, slot=(
+                    'battery' if component == 'chr-battery' else 'disk-patch'))
+                with self.assertRaisesRegex(ValueError, 'component filename'):
+                    retrobat_saves.file_adapter(
+                        self.profile, other_context, other_identity, config, lambda: False,
+                        members=(ident.member, other))
+        alias = self.root / 'save alias'
+        alias.symlink_to(self.save_root, target_is_directory=True)
+        config.write_text(json.dumps({'Preferences': {
+            'OverrideSaveDataFolder': True, 'SaveDataFolder': str(alias),
+            'OverrideSaveStateFolder': True, 'SaveStateFolder': str(self.state_root),
+        }}))
+        with self.assertRaisesRegex(ValueError, 'storage alias'):
+            self.adapter(context, replace(
+                ident, kind='save', slot='battery', format='mesen-save'), config)
+        self.assertEqual(list(self.save_root.iterdir()), [self.save_root / 'unrelated.card'])
+        self.assertEqual((self.save_root / 'unrelated.card').read_bytes(), b'other game')
+
+    def test_mgba_global_player_override_cannot_select_another_players_save(self):
+        context, ident, config = self.fixture('gba', 'mgba', 'mgba')
+        original = config.read_text(encoding='utf-8-sig')
+        config.write_text('savePlayerId=2\n' + original)
+        with self.assertRaisesRegex(NotImplementedError, 'multiplayer'):
+            self.adapter(context, ident, config)
+        config.write_text('savePlayerId=2\n' + original + 'savePlayerId=1\n')
+        self.assertEqual(self.adapter(context, ident, config).path,
+                         self.state_root / 'Game (USA).ss1')
+        config.write_text(original + '[DEFAULT]\nsavePlayerId=2\n')
+        with self.assertRaisesRegex(ValueError, 'DEFAULT'):
+            self.adapter(context, ident, config)
+
+    def test_mednafen_templates_compression_and_component_identity(self):
+        context, ident, config = self.fixture('gba', 'mednafen', 'gba')
+        original = config.read_text()
+        for level in range(-1, 10):
+            config.write_text(original.replace('state_comp_level 6',
+                                               f'state_comp_level {level}'))
+            adapter = self.adapter(context, ident, config)
+            self.assertEqual(adapter.path, self.state_root / 'Game (USA).mc1')
+            # Opaque compressed and uncompressed fixtures must survive unchanged.
+            data = b'\x1f\x8bfixture' if level >= 0 else b'raw fixture'
+            adapter.path.write_bytes(data)
+            packed = self.root / 'mednafen.zip'
+            adapter.pack(packed)
+            adapter.path.write_bytes(b'progress')
+            adapter.restore(packed)
+            self.assertEqual(adapter.path.read_bytes(), data)
+        for setting, value in (
+                ('fname_state %f.%X', 'fname_state %f.%M%X'),
+                ('fname_sav %f.%x', 'fname_sav %f.%M%x'),
+                ('fname_state %f.%X', 'fname_state shared.mc0'),
+                ('fname_sav %f.%x', 'fname_sav %f.sav')):
+            with self.subTest(value=value):
+                config.write_text(original.replace(setting, value))
+                with self.assertRaisesRegex(NotImplementedError, 'hash/template'):
+                    self.adapter(context, ident, config)
+        config.write_text(original + 'filesys.fname_state %f.%X\n')
+        with self.assertRaisesRegex(ValueError, 'Duplicate'):
+            self.adapter(context, ident, config)
+        for level in (-2, 10):
+            config.write_text(original.replace('state_comp_level 6',
+                                               f'state_comp_level {level}'))
+            with self.assertRaisesRegex(ValueError, 'compression'):
+                self.adapter(context, ident, config)
+        config.write_text(original)
+        for component, suffix in (('battery', '.sav'), ('eeprom', '.eep')):
+            self.assertEqual(self.adapter(context, replace(
+                ident, kind='save', slot=component, format='mednafen-save'), config).path,
+                self.save_root / ('Game (USA)' + suffix))
+        for slot in ('10', '01', 'auto'):
+            with self.assertRaises((ValueError, NotImplementedError)):
+                self.adapter(context, replace(ident, slot=slot), config)
+        context, ident, config = self.fixture('gbc', 'mednafen', 'gb')
+        with self.assertRaisesRegex(NotImplementedError, 'core variant'):
             self.adapter(context, ident, config)
 
     def test_two_installations_use_their_own_configs_and_restore_destinations(self):

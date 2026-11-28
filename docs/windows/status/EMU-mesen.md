@@ -26,6 +26,9 @@ must be explicit. The researched generator proposes `saves/<system>` and
 `saves/<system>/mesen/SaveStates`. Its `GetMesenSystem` lacks `snes-msu1`
 and newer Coleco behavior cannot be inferred for the pinned 2.1.1 template.
 No stale paths from a prior system launch are treated as proof of alias support.
+The second pass refuses cross-component output collisions in both ownership
+directions, including `Game.nes`'s `.chr.sav` versus `Game.chr.nes`'s `.sav`
+and corresponding IPS components. Same-stem checks alone were insufficient.
 
 | Acceptance item | Status | Evidence / gap |
 | --- | --- | --- |
@@ -45,4 +48,4 @@ Sources: [pinned 8.3.1 template](https://github.com/RetroBat-Official/retrobat/b
 [researched generator](https://github.com/RetroBat-Official/emulatorlauncher/blob/4b51a563bd95e55955c6590706eae4b4c0f089f9/emulatorLauncher/Generators/Mesen.Generator.cs).
 
 See [shared evidence and verification](../native-save-evidence.md) for fixture
-commands, full-suite failures, source-release uncertainty and recovery limits.
+commands, current second-pass verification, source-release uncertainty and recovery limits.
