@@ -88,16 +88,16 @@ def test_invalid_artifacts_block_publication(assets, mutation):
             archive.writestr("Ludo/package.json", '{"version":"0.0.0"}')
             archive.writestr("Ludo/payload", b"x" * 1_000_001)
     elif mutation == "extra":
-        (assets / "Ludo-v0.0.0-windows-x64.zip").write_bytes(b"old")
+        (assets / "Ludo-v0.0.0-win-x64-portable.zip").write_bytes(b"old")
     elif mutation == "unprefixed-extra":
         (assets / "unexpected.zip").write_bytes(b"old")
     elif mutation == "bad-pe-offset":
-        installer = assets / f"Ludo-v{VERSION}-windows-x64-setup.exe"
+        installer = assets / f"Ludo-v{VERSION}-win-x64-setup.exe"
         data = bytearray(installer.read_bytes())
         struct.pack_into("<I", data, 60, 0)
         installer.write_bytes(data)
     else:
-        (assets / f"Ludo-v{VERSION}-windows-x64-setup.exe").write_bytes(b"x" * 1_000_001)
+        (assets / f"Ludo-v{VERSION}-win-x64-setup.exe").write_bytes(b"x" * 1_000_001)
     with pytest.raises(ValueError):
         contract.verify_assets(assets, VERSION, COMMIT)
 
@@ -157,7 +157,7 @@ def test_withdrawing_release_restores_previous_updater_candidate(monkeypatch):
     previous = release("1.2.3-beta.3")
     current = release(VERSION)
     catalog = [previous, current]
-    monkeypatch.setattr(backend, "_iter_releases", lambda: iter(catalog))
+    monkeypatch.setattr(backend, "_iter_releases", lambda repository=None: iter(catalog))
     for suffix in contract.SUFFIXES:
         assert backend.select_release("beta", suffix) is current
     catalog.remove(current)
@@ -172,7 +172,7 @@ def test_withdrawing_release_restores_previous_updater_candidate(monkeypatch):
     "ludo/LUDO.EXE", "Ludo/resources", "Ludo/control\x01",
 ])
 def test_windows_archive_rejects_unsafe_or_colliding_paths(assets, path):
-    archive_path = assets / f"Ludo-v{VERSION}-windows-x64.zip"
+    archive_path = assets / f"Ludo-v{VERSION}-win-x64-portable.zip"
     with zipfile.ZipFile(archive_path, "a") as archive:
         archive.writestr(path, b"invalid")
     with pytest.raises(ValueError, match="Windows ZIP"):
@@ -181,7 +181,7 @@ def test_windows_archive_rejects_unsafe_or_colliding_paths(assets, path):
 
 @pytest.mark.parametrize("problem", ["missing-exe", "x86", "bad-pe", "missing-asar", "symlink"])
 def test_windows_archive_requires_usable_x64_layout(assets, problem):
-    archive_path = assets / f"Ludo-v{VERSION}-windows-x64.zip"
+    archive_path = assets / f"Ludo-v{VERSION}-win-x64-portable.zip"
     with zipfile.ZipFile(archive_path, "w") as archive:
         if problem != "missing-exe":
             if problem == "symlink":
@@ -200,7 +200,7 @@ def test_windows_archive_requires_usable_x64_layout(assets, problem):
 
 
 def test_portable_unicode_root_and_case_insensitive_layout(assets):
-    archive_path = assets / f"Ludo-v{VERSION}-windows-x64.zip"
+    archive_path = assets / f"Ludo-v{VERSION}-win-x64-portable.zip"
     with zipfile.ZipFile(archive_path, "w") as archive:
         archive.writestr("Lud\u00f6/LUDO.EXE", pe())
         archive.writestr("Lud\u00f6/Resources/App.Asar", b"fixture")
@@ -301,7 +301,7 @@ def test_anonymous_script_preserves_shipping_source_unless_overridden(assets, mo
                    {"name": "release-manifest.json", "size": 1000,
                     "browser_download_url": "https://example.test/manifest"}]}
     root = Path(__file__).resolve().parents[2]
-    monkeypatch.setattr(backend, "GITHUB_API", "https://api.github.com/repos/rommapp/ludo")
+    monkeypatch.setattr(backend, "GITHUB_API", "https://api.github.com/repos/bayramog/ludo")
     monkeypatch.chdir(root)
     monkeypatch.setattr(sys, "path", [str(root), *sys.path])
     monkeypatch.setattr(backend, "release_token", lambda: "must-not-be-used")
@@ -335,17 +335,19 @@ def test_anonymous_script_preserves_shipping_source_unless_overridden(assets, mo
         requested.append(url)
         return Response(url)
 
-    def select(channel, suffix):
+    def select(channel, suffix, selected_repository=None):
         assert backend.release_token() == ""
+        assert selected_repository == (repository or "bayramog/ludo")
         selected.append(suffix)
         return release
 
     monkeypatch.setattr(requests, "get", get)
     monkeypatch.setattr(backend, "select_release", select)
+    monkeypatch.setattr("ludo_app.updates.validate_asset", lambda *args: None)
     source = (root / "scripts/verify-release.sh").read_text()
     code = source.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
     exec(compile(code, "scripts/verify-release.sh", "exec"), {})
-    expected = repository or "rommapp/ludo"
+    expected = repository or "bayramog/ludo"
     assert requested[0] == f"https://api.github.com/repos/{expected}/releases/tags/v{VERSION}"
     assert set(selected) == set(contract.SUFFIXES)
     assert len(requested) == 7

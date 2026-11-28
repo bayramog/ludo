@@ -114,6 +114,16 @@ class RuntimeTests(unittest.TestCase):
             manifest = notices / "provenance.json"
             manifest.write_text(json.dumps(provenance), encoding="utf-8")
             checker.verify_files(package, "1.2.3")
+            with self.assertRaisesRegex(AssertionError, "marker"):
+                checker.verify_files(package, "1.2.3", "portable")
+            marker = resources / "app-src" / "desktop" / "update-distribution.json"
+            marker.parent.mkdir(parents=True)
+            marker.write_text(json.dumps({"version": "1.2.3", "distribution": "portable"}))
+            provenance["files"]["app-src/desktop/update-distribution.json"] = runtime.sha256(marker)
+            manifest.write_text(json.dumps(provenance), encoding="utf-8")
+            checker.verify_files(package, "1.2.3", "portable")
+            with self.assertRaises(AssertionError):
+                checker.verify_files(package, "1.2.3", "nsis")
             with self.assertRaises(AssertionError):
                 checker.verify_files(package, "1.2.4")
             payload.write_bytes(b"changed backend")

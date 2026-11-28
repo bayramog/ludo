@@ -46,6 +46,10 @@ class AdapterTests(unittest.TestCase):
         self.source = self.root / 'a' / 'Game.state10'
         self.source.parent.mkdir()
         self.source.write_bytes(b'progress')
+        guard = patch.object(emulator_saves, 'runtime_pids', return_value=[])
+        self.idle_processes = guard
+        self.idle_processes.start()
+        self.addCleanup(guard.stop)
         self.adapter = A.FileSaveAdapter(identity(), self.source, lambda: False,
                                          exclusive=True, compatible_os={'windows', 'linux'})
         self.pack = self.root / 'state.zip'
@@ -357,6 +361,7 @@ with zipfile.ZipFile(packed) as z:
         manager.log = lambda message: None
         for result in (True, False, OSError('conversion failed')):
             with self.subTest(result=result):
+                self.source.write_bytes(b'raw')
                 def convert(unit, output, *args):
                     if isinstance(result, Exception):
                         raise result
@@ -366,8 +371,8 @@ with zipfile.ZipFile(packed) as z:
 
                 with patch.object(sync_core.save_convert, 'needs_conversion', return_value=True), \
                         patch.object(sync_core.save_convert, 'convert_into_core', side_effect=convert):
-                    if isinstance(result, Exception):
-                        with self.assertRaises(OSError):
+                    if isinstance(result, Exception) or result is False:
+                        with self.assertRaises(OSError if isinstance(result, Exception) else ValueError):
                             with A.staged_file(self.source) as staged:
                                 staged.write_bytes(b'raw')
                                 manager._convert_channel_save(staged, self.source,
@@ -379,8 +384,7 @@ with zipfile.ZipFile(packed) as z:
                                                           {'file_name': 'remote.zip'}, {})
                 self.assertEqual(list(self.source.parent.glob('.convert-*')), [])
                 self.assertEqual(list(self.source.parent.glob('*.zip')), [])
-                if not isinstance(result, Exception):
-                    self.assertEqual(self.source.read_bytes(), b'converted' if result else b'raw')
+                self.assertEqual(self.source.read_bytes(), b'converted' if result is True else b'raw')
         self.assertEqual(self.source.read_bytes(), b'raw')
 
     def test_overlapping_downloads_with_same_remote_name_are_isolated_and_cleaned(self):
@@ -426,6 +430,7 @@ with zipfile.ZipFile(packed) as z:
         self.assertEqual((old / 'slot').read_bytes(), b'keep')
 
     def test_native_windows_process_names_and_scan_errors(self):
+        self.idle_processes.stop()
         class Process:
             info = {'pid': -1, 'name': 'renamed-core', 'status': 'running',
                     'cmdline': [r'C:\RetroBat\RetroArch.exe']}

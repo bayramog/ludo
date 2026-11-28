@@ -383,3 +383,100 @@ class DirectorySaveAdapter(FileSaveAdapter):
         with zipfile.ZipFile(io.BytesIO(artifact.payload)) as archive:
             restore_roots(archive, {'save': self.path}, writing=self.writing)
         return self.path
+
+
+def replace_artifacts(artifacts, backup=False, overwrite=True, writing=lambda: False):
+    """Stage every byte before replacement; roll back a failed paired write.
+
+    Each rename is atomic, but a state and its PNG are not a filesystem
+    transaction. Recovery copies remain available if rollback itself fails.
+    None removes an obsolete artifact; overwrite=False exclusively creates
+    copies. Failed rollback retains the staging directories with originals.
+    """
+    destinations = [Path(p) for p in artifacts]
+    if not destinations:
+        return
+    require_idle(writing)
+    if len({_path_key(dest) for dest in destinations}) != len(destinations):
+        raise ValueError('duplicate artifact destinations')
+    for dest in destinations:
+        portable_member(dest.name)
+    for dest in destinations:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+    folders, staged, originals, written = {}, {}, {}, []
+    keep_recovery = False
+    locks = contextlib.ExitStack()
+    try:
+        for dest in sorted(destinations, key=_path_key):
+            lock = _restore_lock(dest)
+            if not lock.acquire():
+                raise RuntimeError(f'Another restore owns {dest}')
+            locks.callback(lock.release)
+        for i, (dest, data) in enumerate(zip(destinations, artifacts.values())):
+            if _is_link(dest):
+                raise ValueError(f'refusing symlink restore destination: {dest}')
+            if dest.parent not in folders:
+                folders[dest.parent] = Path(tempfile.mkdtemp(
+                    prefix='.ludo-restore-', dir=dest.parent))
+            stage = folders[dest.parent]
+            if dest.exists():
+                if not overwrite:
+                    raise FileExistsError(f"Restore copy already exists: {dest}")
+                originals[dest] = stage / f'{i}.original'
+                shutil.copy2(dest, originals[dest])
+            if data is not None:
+                staged[dest] = stage / f'{i}.new'
+                with staged[dest].open('wb') as f:
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
+                if dest in originals:
+                    shutil.copymode(originals[dest], staged[dest])
+        for dest, original in originals.items():
+            prefix = '.local-' if backup else '.backup-'
+            with tempfile.NamedTemporaryFile(prefix=_auxiliary_name(dest)[:30] + prefix,
+                                             dir=dest.parent, delete=False) as f:
+                recovery = Path(f.name)
+            shutil.copy2(original, recovery)
+            with recovery.open('rb+') as stream:
+                os.fsync(stream.fileno())
+        try:
+            require_idle(writing)
+            for dest, data in zip(destinations, artifacts.values()):
+                if _is_link(dest):
+                    raise ValueError(f'refusing symlink restore destination: {dest}')
+                if data is None:
+                    if not overwrite:
+                        continue
+                    dest.unlink(missing_ok=True)
+                elif not overwrite:
+                    if os.name == 'nt':
+                        # Windows rename refuses an existing destination, even on FAT.
+                        os.rename(staged[dest], dest)
+                    else:
+                        os.link(staged[dest], dest)
+                else:
+                    os.replace(staged[dest], dest)
+                written.append(dest)
+        except (OSError, RuntimeError, ValueError) as write_error:
+            failures = []
+            for dest in reversed(written):
+                try:
+                    if dest in originals:
+                        os.replace(originals[dest], dest)
+                    else:
+                        dest.unlink(missing_ok=True)
+                except OSError as error:
+                    failures.append(f"{dest}: {error}; original: {originals.get(dest)}")
+            if failures:
+                keep_recovery = True
+                raise OSError("Restore rollback failed; retained recovery directories "
+                              f"{list(folders.values())}: {'; '.join(failures)}") from write_error
+            raise
+    finally:
+        try:
+            if not keep_recovery:
+                for folder in folders.values():
+                    shutil.rmtree(folder)
+        finally:
+            locks.close()

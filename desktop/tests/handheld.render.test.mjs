@@ -7,9 +7,10 @@ import { POPULATED_FIXTURES, RPC_FIXTURES } from "./support/fixtures.mjs";
 const playwright = await import("playwright");
 const preload = readFileSync(new URL("../electron/preload.cjs", import.meta.url), "utf8");
 
-describe("desktop handheld interaction", { skip: !distIsBuilt() ? "run npm run build first" : false }, () => {
+describe("desktop handheld interaction", () => {
   let browser, server;
   before(async () => {
+    assert.ok(distIsBuilt(), "run npm run build first");
     browser = await launchBrowser(playwright);
     console.log(`[desktop-interaction] Chromium ${browser.version()}`);
     server = await startServer({ fixtures: POPULATED_FIXTURES });
@@ -24,24 +25,32 @@ describe("desktop handheld interaction", { skip: !distIsBuilt() ? "run npm run b
         const r = await openRoute(browser, server.origin, path, { viewport: { width, height }, deviceScaleFactor: dpr });
         try {
           await r.page.mouse.move(0, 0);
+          if (path === "/romm-sync-setup") {
+            await r.activateText("Get started");
+            await r.page.getByText("Username & password", { exact: true }).click();
+          }
+          const visited = new Set();
           for (let i = 0; i < 6; i++) {
-            if (i % 2) await r.page.keyboard.press("ArrowDown");
-            else await r.page.evaluate(() => {
-              window.__rommGamepad.direction("down");
+            const dir = i < 3 ? "down" : "up";
+            if (i % 2) await r.page.keyboard.press(path === "/romm-sync-setup" ? "Tab" : dir === "down" ? "ArrowDown" : "ArrowUp");
+            else await r.page.evaluate((direction) => {
+              window.__rommGamepad.direction(direction);
               window.__rommGamepad.direction(null);
-            });
+            }, dir);
             await r.page.waitForTimeout(350);
             const target = await r.page.evaluate(() => {
               const el = document.activeElement;
               if (!el || el === document.body) return null;
               const box = el.getBoundingClientRect();
               return { width: box.width, height: box.height, left: box.left, top: box.top, right: box.right, bottom: box.bottom,
-                viewport: [innerWidth, innerHeight], font: parseFloat(getComputedStyle(el).fontSize) };
+                text: el.textContent, viewport: [innerWidth, innerHeight], font: parseFloat(getComputedStyle(el).fontSize) };
             });
             assert.ok(target, "navigation has a focused target");
             assert.ok(target.width > 0 && target.height > 0 && target.font >= 10, JSON.stringify(target));
             assert.ok(target.left >= -1 && target.right <= width + 1 && target.top >= -1 && target.bottom <= height + 1, JSON.stringify(target));
+            visited.add(target.text);
           }
+          assert.ok(visited.size > 1, `navigation reaches more than one control: ${JSON.stringify([...visited])}`);
           assert.deepEqual(r.errors, []);
         } finally { await r.close(); }
       });
@@ -63,7 +72,7 @@ describe("desktop handheld interaction", { skip: !distIsBuilt() ? "run npm run b
         window.__clicks = 0;
         button.focus();
       });
-      await r.page.addScriptTag({ content: `(() => { const require = () => ({ ipcRenderer: { on() {}, sendSync() { return null; } } }); ${preload} })();` });
+      await r.page.addScriptTag({ content: `(() => { const process = { platform: "linux" }; const require = () => ({ ipcRenderer: { on() {}, sendSync() { return null; } } }); ${preload} })();` });
       const setPad = async (buttons) => {
         await r.page.evaluate((indices) => {
           window.__padState.pads = [{ id: "Xbox", connected: true, mapping: "standard", axes: [0, 0],
@@ -110,17 +119,29 @@ describe("desktop handheld interaction", { skip: !distIsBuilt() ? "run npm run b
     const r = await openRoute(browser, srv.origin, "/romm-sync-library");
     try {
       await r.activateText("Platforms");
-      await r.page.getByText("Test Platform", { exact: true }).first().evaluate((el) => el.closest(".desk-focusable").focus());
+      await r.page.locator(".romm-ptile-wrap:visible").filter({ hasText: "Test Platform" }).first().focus();
       await r.page.evaluate(() => { window.__rommGamepad.button(1, true); window.__rommGamepad.cancel(); });
       await r.page.waitForTimeout(650);
       assert.equal(await r.page.locator(".desk-modal").count(), 0, "a cancelled platform hold never opens its menu");
+      await r.page.evaluate(() => window.__rommGamepad.button(1, true));
+      await r.page.getByText("Platforms", { exact: true }).first().evaluate((el) => el.closest(".desk-focusable").focus());
+      await r.page.waitForTimeout(650);
+      await r.page.evaluate(() => window.__rommGamepad.button(1, false));
+      assert.equal(await r.page.locator(".desk-modal").count(), 0, "leaving a held platform cancels its timer before release");
       await r.activateText("Test Platform");
+      assert.ok(await r.page.getByText("Harness Test Game", { exact: true }).count(), JSON.stringify(await r.probe()));
       const tileSiblings = srv.calls.filter((c) => c === "get_local_siblings").length;
-      await r.page.getByText("Harness Test Game", { exact: true }).first().evaluate((el) => el.closest(".desk-focusable").focus());
+      await r.page.locator(".romm-gt-wrap:visible").filter({ hasText: "Harness Test Game" }).first().focus();
       await r.page.evaluate(() => { window.__rommGamepad.button(1, true); window.__rommGamepad.cancel(); });
       await r.page.waitForTimeout(650);
       assert.ok(!srv.calls.includes("launch_game"), "a cancelled game tile hold never launches");
       assert.equal(srv.calls.filter((c) => c === "get_local_siblings").length, tileSiblings, "a cancelled game tile hold never opens its picker");
+      await r.page.keyboard.down("Enter");
+      await r.page.evaluate(() => window.dispatchEvent(new Event("blur")));
+      await r.page.waitForTimeout(650);
+      await r.page.keyboard.up("Enter");
+      assert.ok(!srv.calls.includes("launch_game"), "a background keyboard hold never launches");
+      assert.equal(srv.calls.filter((c) => c === "get_local_siblings").length, tileSiblings, "a background keyboard hold never opens its picker");
       await r.activateText("Harness Test Game", { key: "Shift+Enter" });
       await r.page.getByText("Play", { exact: true }).first().evaluate((el) => el.closest(".desk-focusable").focus());
       const playFocus = await r.page.evaluate(() => document.activeElement?.textContent.trim());
@@ -132,6 +153,12 @@ describe("desktop handheld interaction", { skip: !distIsBuilt() ? "run npm run b
       await r.page.waitForTimeout(650);
       assert.equal(srv.calls.filter((c) => c === "get_local_siblings").length, detailSiblings, "a cancelled hold never fires later");
       assert.ok(!srv.calls.includes("launch_game"), "cancellation is not a tap");
+      await r.page.keyboard.down("Enter");
+      await r.page.evaluate(() => window.dispatchEvent(new Event("blur")));
+      await r.page.waitForTimeout(650);
+      await r.page.keyboard.up("Enter");
+      assert.equal(srv.calls.filter((c) => c === "get_local_siblings").length, detailSiblings, "a cancelled keyboard hold never fires later");
+      assert.ok(!srv.calls.includes("launch_game"), "the late keyup after blur is not a tap");
       await r.pressPad(1);
       assert.equal(srv.calls.filter((c) => c === "launch_game").length, 1);
       await r.page.waitForFunction(() => document.body.innerText.includes("Fixture emulator unavailable"));
@@ -167,6 +194,34 @@ describe("desktop handheld interaction", { skip: !distIsBuilt() ? "run npm run b
       await r.page.waitForTimeout(400);
       assert.ok(await r.page.evaluate(() => document.activeElement !== document.body));
       await r.page.keyboard.press("Escape");
+      assert.deepEqual(r.errors, []);
+    } finally { await r.close(); await srv.close(); }
+  });
+
+  test("collection holds open actions normally but cancellation neither opens nor navigates", async () => {
+    const collection = { key: "fixture-collection", label: "Fixture collection", count: 1, covers: [] };
+    const srv = await startServer({ fixtures: {
+      ...POPULATED_FIXTURES,
+      get_home_data: { ...POPULATED_FIXTURES.get_home_data, collections: [collection] },
+      get_library_groups: { success: true, groups: [collection] },
+    } });
+    const r = await openRoute(browser, srv.origin, "/romm-sync-library");
+    try {
+      const tile = r.page.locator(".romm-ct-wrap:visible").filter({ hasText: collection.label });
+      await tile.focus();
+      await r.page.evaluate(() => window.__rommGamepad.button(1, true));
+      await r.page.locator(".desk-context-menu").waitFor();
+      await r.page.evaluate(() => window.__rommGamepad.button(1, false));
+      await r.page.keyboard.press("Escape");
+      await r.page.locator(".desk-context-menu").waitFor({ state: "hidden" });
+      await tile.focus();
+      const opens = srv.calls.filter((c) => c === "get_library_games").length;
+      await r.page.evaluate(() => { window.__rommGamepad.button(1, true); window.__rommGamepad.cancel(); });
+      await r.page.waitForTimeout(650);
+      assert.equal(await r.page.locator(".desk-context-menu").count(), 0);
+      assert.equal(srv.calls.filter((c) => c === "get_library_games").length, opens);
+      await r.pressPad(1);
+      assert.ok(srv.calls.filter((c) => c === "get_library_games").length > opens, "a fresh collection tap still navigates");
       assert.deepEqual(r.errors, []);
     } finally { await r.close(); await srv.close(); }
   });

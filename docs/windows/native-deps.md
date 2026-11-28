@@ -91,24 +91,51 @@ an unreviewed download just to make a failed integrity check pass.
 
 Both shells use the engine's shared archive transaction. ZIP streams in checked
 chunks; 7z is a child process, using packaged py7zr on Windows and a CLI when
-available on Linux. Names are validated for traversal, absolute/UNC/drive paths,
-Windows alternate streams/reserved names, links and case-insensitive duplicates.
+available on Linux. Normal Python workers exec a fresh interpreter with the
+parent's engine package and import paths; a POSIX frozen runtime forks without
+relaunching its loader. No shared code branches on a shell name. POSIX CLI
+process groups are terminated on cancellation, not just their parent process.
+Names are validated for traversal, absolute/UNC/drive paths,
+Windows alternate streams/reserved names and forbidden characters, links,
+case/Unicode-normalization aliases and file/directory conflicts. ZIP validation
+uses the original filename rather than zipfile's NUL-truncated filename.
 Files decompress into a private sibling staging directory. A failed commit
 restores overwritten files from temporary backups and removes newly made output.
+Destination links/reparse points are checked again immediately before commit
+and rollback operations, not just before decompression.
+Restrictive 7z Unix modes are normalized for owner read/traversal in staging;
+file execute/read-only flags are preserved. This also handles py7zr 1.1.0's
+mode-000 in-memory entries. Discarded staging content is made owner-writable
+for cleanup, without following links or modifying retained recovery backups.
 Cancellation reaps the child, rolls back output and retains the source archive.
 If restoring a backup is itself blocked, the backup directory is retained and
 the diagnostic gives its exact recovery path; original backups are never
 silently deleted by staging cleanup.
 These backups are extraction-local, not a new user-data migration format.
 
-NSZ/XCZ keeps its original until conversion succeeds and removes partial output
-on corruption/cancellation. Tests use generated data and a public AES-CTR test
-vector, never user ROMs or keys. No database/settings migration is introduced;
+NSZ/XCZ keeps its original until conversion succeeds and removes its own unique
+temporary output on corruption/cancellation; it never truncates a pre-existing
+`.part` file. Windows zstd decoding handles concatenated frames, including
+boundaries split across input chunks. Tests use generated data and a public
+AES-CTR test vector, never user ROMs or keys. No database/settings migration is introduced;
 rollback is reverting these code/artifact commits, with source archives retained
 after failures.
 
 `native-deps.yml` installs the engine **wheel**, checks committed native imports,
 versions and hashes, exercises fixture extraction on Windows/Linux, and rebuilds
-Sigil with native upstream tests on Windows. It does not publish a release.
+Sigil with native upstream tests on Windows. `verify_native_contracts.py` requires
+an installed package, working identification/collect/restore and a C compiler;
+its Unicode/long-path and standalone contract checks cannot pass with missing
+Sigil. Windows CTest fails when no tests are discovered. The rebuilt DLL is
+also installed and exercised, and its wheel is kept separate from the committed
+payload's wheel. It does not publish a release.
 It has been authored but not run from this offline worktree. Exact live evidence
 still required is listed in [F1-04 status](status/F1-04.md).
+
+The second review pass exercised the native-contract runner on macOS using an
+isolated, host-built Sigil library substituted only in an ignored test install.
+That validates the runner, not the shipped Windows DLL or Linux `.so` files.
+The full backend run also reports CPython's multithreaded-fork deprecation
+warning for the simulated frozen-host test; it is not suppressed. Normal Python
+workers do not fork. Real frozen Decky execution remains Linux-device evidence,
+not a claim made from the macOS simulation.

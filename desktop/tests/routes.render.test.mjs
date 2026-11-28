@@ -398,13 +398,14 @@ describe("update strategies", () => {
 
   for (const strategy of ["appimage", "windows-installer", "manual"]) {
     test(`built Settings dispatches ${strategy} without direct AppImage RPC`, async () => {
+      const checkResult = {
+        success: true, available: true, current: "1.0.0", latest: "1.1.0",
+        channel: "stable", strategy, repository: "bayramog/ludo",
+        url: "https://github.com/bayramog/ludo/releases/download/v1.1.0/artifact",
+        asset_name: "artifact", release_page: "https://github.com/bayramog/ludo/releases/tag/v1.1.0",
+      };
       const srv = await startServer({ fixtures: {
-        check_for_update: {
-          success: true, available: true, current: "1.0.0", latest: "1.1.0",
-          channel: "stable", strategy, repository: "bayramog/ludo",
-          url: "https://github.com/bayramog/ludo/releases/download/v1.1.0/artifact",
-          asset_name: "artifact", release_page: "https://github.com/bayramog/ludo/releases/tag/v1.1.0",
-        },
+        check_for_update: checkResult,
         download_update: { success: true, path: "fixture-update" },
         apply_update: strategy === "windows-installer"
           ? { success: true, installer_started: true, backup_path: "fixture-backup" }
@@ -436,10 +437,17 @@ describe("update strategies", () => {
         } else {
           assert.ok(srv.calls.includes("download_update"));
           assert.ok(srv.calls.includes("apply_update"));
-          await r.activateText(strategy === "appimage"
-            ? "Restart to finish updating" : "Close Ludo to finish installing");
+          Object.assign(checkResult, { available: false,
+            installer_started: strategy === "windows-installer",
+            restart_required: strategy === "appimage" });
+          await r.page.reload();
+          const finishLabel = strategy === "appimage"
+            ? "Restart to finish updating" : "Close Ludo to finish installing";
+          await r.page.getByText(finishLabel, { exact: true }).waitFor();
+          await r.activateText(finishLabel);
           assert.deepEqual(await r.page.evaluate(() => window.__shellCalls),
             [strategy === "appimage" ? "restart" : "quit"]);
+          assert.equal(srv.calls.filter((method) => method === "apply_update").length, 1);
         }
       } finally {
         await r.close();

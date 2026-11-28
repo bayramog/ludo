@@ -10,7 +10,7 @@ import re
 import sys
 import tempfile
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields as dataclass_fields
 from pathlib import Path, PureWindowsPath
 from typing import Literal, Protocol
 
@@ -143,10 +143,13 @@ class InstallationStore:
 
     def _decode(self, data: bytes):
         value = json.loads(data)
-        if (not isinstance(value, dict) or value.get('version') != 1
+        if (not isinstance(value, dict) or type(value.get('version')) is not int or value['version'] != 1
                 or not isinstance(value.get('profiles'), list)):
             raise ValueError('unsupported installation schema')
-        if any(not isinstance(entry, dict) for entry in value['profiles']):
+        names = {field.name for field in dataclass_fields(InstallationProfile)}
+        if any(not isinstance(entry, dict) or set(entry) != names
+               or any(not isinstance(item, str) for item in entry.values())
+               for entry in value['profiles']):
             raise ValueError('invalid installation profile')
         entries = [InstallationProfile(**entry) for entry in value['profiles']]
         if len({p.id for p in entries}) != len(entries):

@@ -29,7 +29,7 @@ def clean_env(home):
     return env
 
 
-def verify_files(package, version):
+def verify_files(package, version, distribution=None):
     resources = package / "resources"
     provenance = json.loads((resources / "notices" / "provenance.json").read_text(encoding="utf-8"))
     assert provenance["version"] == version and provenance["tag"] in (None, f"v{version}")
@@ -41,6 +41,11 @@ def verify_files(package, version):
             assert hashlib.file_digest(file, "sha256").hexdigest() == expected, name
     for directory in ("python", "app-src"):
         assert not any((resources / directory).rglob("*.pyc")), "Runtime contains generated Python bytecode"
+    if distribution is not None:
+        marker = "app-src/desktop/update-distribution.json"
+        assert marker in provenance["files"], "Update distribution marker must be in the hashed manifest"
+        assert json.loads((resources / marker).read_text(encoding="utf-8")) == {
+            "version": version, "distribution": distribution}
     return provenance
 
 
@@ -145,7 +150,7 @@ def main():
         package = root / "portable İzmir"
         with zipfile.ZipFile(archive) as bundle:
             bundle.extractall(package)
-        provenance = verify_files(package, version)
+        provenance = verify_files(package, version, "portable")
         roms = home / "ROMs-東京"
         roms.mkdir()
         (roms / "keep.rom").write_bytes(b"user selected data fixture")
@@ -180,7 +185,10 @@ def main():
         for attempt in range(2):
             # NSIS requires /D last and unquoted, even when the path contains spaces.
             subprocess.run(f'"{installer}" /S /D={install}', env=env, check=True, timeout=180)
-            assert verify_files(install, version) == provenance
+            installed = verify_files(install, version, "nsis")
+            marker = "app-src/desktop/update-distribution.json"
+            assert installed == {**provenance, "files": {
+                **provenance["files"], marker: installed["files"][marker]}}
             settings_roundtrip(install, env, roms)
             if attempt == 0:
                 smoke_application(install, env)
