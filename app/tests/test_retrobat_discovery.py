@@ -1,8 +1,10 @@
 """Read-only discovery against versioned source fixtures and synthetic overrides."""
 import ctypes
 from dataclasses import asdict
+import os
 from pathlib import Path
 import shutil
+import subprocess
 from types import SimpleNamespace
 import xml.etree.ElementTree as ET
 
@@ -21,6 +23,7 @@ def installation(root):
     shutil.copyfile(FIXTURES / "emulatorLauncher.cfg", local / "emulatorLauncher.cfg")
     for name in ("es_systems.cfg", "es_settings.cfg"):
         shutil.copyfile(FIXTURES / name, home / name)
+    overrides(SimpleNamespace(home=home), [])
     (local / "emulatorLauncher.exe").write_bytes(b"fixture, not executable")
     for name in ("bios", "saves", "screenshots", "roms/snes", "emulators/retroarch",
                  "emulators/snes9x", "system"):
@@ -41,7 +44,8 @@ def resolve(installed, **kwargs):
 
 def overrides(installed, entries):
     config = ET.Element("config")
-    for name, value in entries:
+    # Synthetic, evidenced choices: the launcher otherwise needs embedded YAML defaults.
+    for name, value in [("emulator", "libretro"), ("core", "snes9x"), *entries]:
         ET.SubElement(config, "string", name=name, value=value)
     ET.ElementTree(config).write(Path(installed.home) / "es_settings.cfg", encoding="utf-8")
 
@@ -49,6 +53,14 @@ def overrides(installed, entries):
 def snapshot(root):
     return {str(p.relative_to(root)): (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
             for p in root.rglob("*")}
+
+
+def directory_link(link, target):
+    if os.name == "nt":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                       check=True, capture_output=True)
+    else:
+        link.symlink_to(target, target_is_directory=True)
 
 
 def test_clean_machine_multiple_portable_roots_are_read_only(tmp_path, installed):
@@ -73,6 +85,32 @@ def test_drive_candidates_and_explicit_nonstandard_folders(tmp_path):
     standard = installation(tmp_path / "RetroBat")
     result = retrobat.discover_installations([], drives=[tmp_path])
     assert result["installations"][0]["id"] == standard.id
+
+
+def test_long_unicode_root(tmp_path):
+    root = tmp_path
+    for i in range(8):
+        root = root / (f"Portable {i} " + "遊戲" * 12)
+    installed = installation(root / "RetroBat")
+    assert len(installed.root) > 260
+    result = retrobat.discover_installations([installed.root], drives=[])
+    assert [item["id"] for item in result["installations"]] == [installed.id]
+    assert not result["errors"]
+    assert resolve(installed)["effective"]["core"] == "snes9x"
+
+
+def test_alias_deduplication(tmp_path, installed):
+    alias = tmp_path / "Alias"
+    directory_link(alias, Path(installed.root))
+    result = retrobat.discover_installations([str(alias), installed.root], drives=[])
+    assert [item["id"] for item in result["installations"]] == [installed.id]
+    assert not result["errors"]
+
+
+def test_changed_volume_identity_requires_new_selection(monkeypatch, installed):
+    monkeypatch.setattr(retrobat, "_volume_identity", lambda path: "replacement-volume")
+    with pytest.raises(retrobat.RetroBatError, match="replaced"):
+        resolve(installed)
 
 
 def test_disconnected_selected_root_never_falls_back(tmp_path, installed):
@@ -112,10 +150,12 @@ def test_global_system_game_core_and_explicit_arguments(installed):
     assert resolve(installed, core="bsnes")["effective"]["core"] == "bsnes"
 
 
-def test_emulator_choice_uses_its_own_default_core(installed):
+def test_emulator_choice_does_not_fabricate_its_own_default_core(installed):
     Path(installed.root, "emulators/mednafen").mkdir()
     overrides(installed, [("snes.emulator", "mednafen")])
-    effective = resolve(installed)["effective"]
+    with pytest.raises(retrobat.RetroBatError, match="Core choice"):
+        resolve(installed)
+    effective = resolve(installed, core="snes")["effective"]
     assert effective["emulator"] == "mednafen" and effective["core"] == "snes"
     overrides(installed, [("snes.core", "uninstalled")])
     with pytest.raises(retrobat.RetroBatError, match="Core choice"):
@@ -135,6 +175,7 @@ def test_external_save_drive_disconnect_is_explicit(tmp_path, installed):
 
 
 def test_user_system_inventory_default_and_ambiguous_overrides(installed):
+    overrides(installed, [("snes.emulator", "snes9x"), ("snes.core", "standalone")])
     path = Path(installed.home) / "es_systems_user.cfg"
     path.write_text('<systemList><system><name>snes</name><emulators>'
                     '<emulator name="snes9x"><cores><core default="true">standalone</core>'
@@ -186,15 +227,11 @@ def test_executable_ownership_and_revalidation(tmp_path, installed):
         retrobat.validate_executable(installed.root, installed.id, str(own))
 
 
-def test_launcher_symlink_escape(tmp_path, installed):
-    external = tmp_path / "outside.exe"
-    external.write_bytes(b"fixture")
-    launcher = Path(installed.launcher)
-    launcher.unlink()
-    try:
-        launcher.symlink_to(external)
-    except OSError:
-        pytest.skip("Creating symlinks requires Windows developer mode/admin")
+def test_launcher_directory_link_escape(tmp_path, installed):
+    local = Path(installed.root) / "emulationstation"
+    external = tmp_path / "outside"
+    local.rename(external)
+    directory_link(local, external)
     with pytest.raises(retrobat.RetroBatError, match="not owned"):
         retrobat.inspect_installation(installed.root)
 
@@ -204,15 +241,149 @@ def test_launcher_symlink_escape(tmp_path, installed):
     (r".\..\saves", r"E:\RetroBat\emulationstation", r"E:\RetroBat\saves"),
     (r"F:\External saves", r"E:\RetroBat", r"F:\External saves"),
     (r"\\server\share\saves", r"E:\RetroBat", r"\\server\share\saves"),
+    (r"\\server\share", r"E:\RetroBat", r"\\server\share"),
+    (r"\\?\E:\long path\saves", r"E:\RetroBat", r"\\?\E:\long path\saves"),
+    (r"\\?\UNC\server\share\saves", r"E:\RetroBat", r"\\?\UNC\server\share\saves"),
+    ("F:/External saves", r"E:\RetroBat", r"F:\External saves"),
     (r"\saves", r"E:\RetroBat", r"E:\saves"),
+    (r"%HOME%\..\roms\100% game", r"E:\RetroBat\emulationstation", r"E:\RetroBat\roms\100% game"),
 ])
 def test_windows_path_semantics(value, base, expected):
-    assert retrobat.resolve_path(value, base, windows=True) == expected
+    assert retrobat.resolve_path(value, base, windows=True, home=base) == expected
 
 
 def test_drive_relative_path_rejected():
     with pytest.raises(retrobat.RetroBatError, match="Drive-relative"):
         retrobat.resolve_path("E:saves", r"C:\RetroBat", windows=True)
+
+
+@pytest.mark.parametrize("value", [
+    r"C:\saves\CON", r"C:\saves\NUL.srm", r"C:\saves\COM1.txt",
+    r"C:\saves\name.", r"C:\saves\name ", r"C:\saves\game.srm:stream",
+    r"C:\saves\*.srm", "\\\\server", r"\\.\PhysicalDrive0", r"\\?\GLOBALROOT\Device",
+    r"\\?\UNC\server", r"\\?\C:relative", r"1:\saves", "C:\\saves\\bad\0name",
+])
+def test_windows_invalid_and_device_paths_are_rejected(value):
+    with pytest.raises(retrobat.RetroBatError):
+        retrobat.resolve_path(value, r"C:\RetroBat", windows=True)
+
+
+def test_missing_launcher_choices_are_not_inferred_from_inventory(installed):
+    Path(installed.home, "es_settings.cfg").write_text("<config/>", encoding="utf-8")
+    with pytest.raises(retrobat.RetroBatError, match="embedded configgen"):
+        resolve(installed)
+    with pytest.raises(retrobat.RetroBatError, match="embedded configgen"):
+        resolve(installed, emulator="mednafen")
+    assert resolve(installed, emulator="libretro", core="bsnes")["effective"] == {
+        "emulator": "libretro", "core": "bsnes"}
+
+
+def test_empty_overrides_and_arguments_follow_launcher_semantics(installed):
+    overrides(installed, [("global.core", "bsnes"), ("snes.core", ""),
+                         ('snes["冒険  game.sfc"].core', "")])
+    assert resolve(installed, emulator="", core="")["effective"] == {
+        "emulator": "libretro", "core": "bsnes"}
+
+
+def test_crlf_bom_and_uppercase_override_filename(installed):
+    cfg = Path(installed.root, "emulationstation/emulatorLauncher.cfg")
+    cfg.write_bytes(b"\xef\xbb\xbf# comment\r\nhome=.\\.emulationstation\r\n")
+    overrides(installed, [("snes.emulator", "snes9x"), ("snes.core", "standalone")])
+    Path(installed.home, "ES_SYSTEMS_USER.CFG").write_bytes(
+        b'\xef\xbb\xbf<systemList>\r\n<system><name>snes</name><emulators>'
+        b'<emulator name="snes9x"/></emulators></system>\r\n</systemList>')
+    assert resolve(installed)["effective"] == {"emulator": "snes9x", "core": "standalone"}
+
+
+def test_relative_installpath_cannot_depend_on_current_directory(installed):
+    cfg = Path(installed.root, "emulationstation/emulatorLauncher.cfg")
+    with cfg.open("a", encoding="utf-8") as file:
+        file.write("\ninstallpath=.\n")
+    with pytest.raises(retrobat.RetroBatError, match="launch CWD"):
+        resolve(installed)
+
+
+def test_literal_percent_paths_and_frontend_media_home(installed):
+    root = Path(installed.root)
+    saves = root / "100% saves"
+    saves.mkdir()
+    cfg = root / "emulationstation/emulatorLauncher.cfg"
+    with cfg.open("a", encoding="utf-8") as file:
+        file.write(f"\nsaves={saves}\n")
+    (root / "roms/snes/gamelist.xml").write_text(
+        '<gameList><game><path>./冒険 #= game.sfc</path>'
+        '<image>%HOME%/images/封面.png</image></game></gameList>', encoding="utf-8")
+    result = resolve(installed)
+    assert result["installation"]["paths"]["saves"] == str(saves)
+    assert result["media"]["image"] == str(root / "emulationstation/images/封面.png")
+
+
+def test_effective_emulator_inventory_with_absolute_installpath(tmp_path, installed):
+    relocated = tmp_path / "Relocated runtime"
+    local = relocated / "emulationstation"
+    local.mkdir(parents=True)
+    for name in ("roms", "bios", "saves", "screenshots", "system/emulators/retroarch"):
+        (relocated / name).mkdir(parents=True)
+    cfg = Path(installed.root, "emulationstation/emulatorLauncher.cfg")
+    cfg.write_text(f"installpath={local}\nhome={installed.home}\n", encoding="utf-8")
+    result = resolve(installed)
+    assert result["installation"]["paths"]["emulators"] == str(relocated / "system/emulators")
+    assert result["emulator_folder"] == str(relocated / "system/emulators/retroarch")
+
+
+@pytest.mark.parametrize("rom", ["", "../outside.sfc", "bad\0name.sfc"])
+def test_invalid_rom_paths_never_resolve(installed, rom):
+    Path(installed.root, "roms/outside.sfc").write_bytes(b"fixture")
+    with pytest.raises(retrobat.RetroBatError):
+        retrobat.resolve_game(installed.root, installed.id, "snes", rom)
+
+
+def test_replacement_during_resolution_requires_new_selection(monkeypatch, installed):
+    read_settings = retrobat._settings
+
+    def replace_after_read(path):
+        settings = read_settings(path)
+        root = Path(installed.root)
+        root.rename(root.with_name("Original"))
+        installation(root)
+        return settings
+
+    monkeypatch.setattr(retrobat, "_settings", replace_after_read)
+    with pytest.raises(retrobat.RetroBatError, match="replaced"):
+        resolve(installed)
+
+
+async def test_sharing_violation_is_an_explicit_rpc_error(monkeypatch, installed):
+    from ludo_app.backend import LudoBackend
+    original = Path.stat
+    locked = Path(installed.root, "emulators/retroarch")
+
+    def sharing_violation(path, *args, **kwargs):
+        if path == locked:
+            raise PermissionError("Windows sharing violation")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", sharing_violation)
+    result = await object.__new__(LudoBackend).resolve_retrobat_game(
+        installed.root, installed.id, "snes", "冒険 #= game.sfc")
+    assert result["status"] == "error" and "sharing violation" in result["message"]
+
+
+@pytest.mark.parametrize("identifier", [None, ""])
+async def test_rpc_requires_explicit_selection(installed, identifier):
+    from ludo_app.backend import LudoBackend
+    backend = object.__new__(LudoBackend)
+    result = await backend.resolve_retrobat_game(installed.root, identifier, "snes", "missing.sfc")
+    assert result["status"] == "error" and "installation ID" in result["message"]
+    result = await backend.validate_retrobat_executable(installed.root, identifier, installed.launcher)
+    assert result["status"] == "error" and "installation ID" in result["message"]
+
+
+@pytest.mark.parametrize("roots", [None, "C:\\RetroBat", [None], [""], ["bad\0path"]])
+async def test_invalid_discovery_roots_report_errors(roots):
+    from ludo_app.backend import LudoBackend
+    result = await object.__new__(LudoBackend).discover_retrobat_installations(roots)
+    assert result.get("status") == "error" or result["errors"]
 
 
 def test_logical_drive_enumeration(monkeypatch):
