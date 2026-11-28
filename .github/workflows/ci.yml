@@ -29,6 +29,9 @@ jobs:
         with:
           python-version: '3.11'   # the floor both pyprojects declare
 
+      - name: Record native runtime
+        run: python -c "from scripts.test_support import new_report, save_report; report = new_report('runtime'); print(report); save_report(report, 'test-evidence/runtime')"
+
       - name: Install the engine and the backend
         run: |
           python -m pip install --upgrade pip
@@ -38,26 +41,33 @@ jobs:
           # is not on PyPI, so nothing is fetched for it.
           pip install -e 'app[test]'
 
-      # Wrap the supported runners, not pytest collection of engine scripts.
-      # Retain failures too; a green exit does not override skips/failed files.
-      - name: Engine and backend baseline
-        run: python scripts/compat_baseline.py --suite collector --suite engine --suite app --output compat-evidence/python
+      # NOT pytest: each file is a standalone script with its own check()
+      # harness, so `pytest engine/tests/` collects nothing and exits 0 -- a
+      # green run that tested absolutely nothing. run.sh is the way in.
+      - name: Engine suite
+        run: python scripts/compat_baseline.py --suite collector --suite engine --output compat-evidence/engine
 
-      - uses: actions/upload-artifact@v7
+      - name: Backend suite
+        if: ${{ !cancelled() }}
+        run: python scripts/compat_baseline.py --suite app --output compat-evidence/backend
+
+      - name: Upload Python baseline evidence
         if: always()
+        uses: actions/upload-artifact@v7
         with:
           name: baseline-python-${{ github.sha }}
-          path: compat-evidence/python/
-          if-no-files-found: error
+          path: compat-evidence/
           retention-days: 14
+          if-no-files-found: error
 
   desktop:
-    name: Desktop (${{ matrix.os }}, typecheck + host contract + render)
+    name: Desktop (typecheck + host contract + render, ${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -65,34 +75,45 @@ jobs:
           python-version: '3.11'
       - uses: actions/setup-node@v5
         with:
-          # Node's test glob expansion is required by npm test on Windows,
-          # where cmd.exe does not expand tests/*.test.mjs.
           node-version: '26'
           cache: npm
           cache-dependency-path: desktop/package-lock.json
+
+      - name: Record native runtime
+        run: |
+          node -e "const fs = require('node:fs'); const r = {os:require('node:os').version(), node:process.version, machine:process.arch, commit:process.env.GITHUB_SHA}; console.log(r); fs.mkdirSync('desktop/test-evidence', {recursive:true}); fs.writeFileSync('desktop/test-evidence/runtime.json', JSON.stringify(r))"
+          npm --version
 
       - name: Install
         working-directory: desktop
         run: npm ci
 
+      - name: Typecheck
+        working-directory: desktop
+        run: npm run typecheck
+
       # routes.render.test.mjs drives dist/, because dist/ is what ships, and
       # it skips itself when the build or Playwright is missing. Both are
       # provided here so it actually runs; the guard below proves it did.
+      - name: Build the UI
+        working-directory: desktop
+        run: npm run build
+
       - name: Install Chromium
         working-directory: desktop
         run: npx playwright install --with-deps chromium
 
-      # The collector preserves the render-skip gate on both operating systems.
-      - name: Typecheck, built UI and tests
+      - name: Tests
         run: python scripts/compat_baseline.py --suite desktop --output compat-evidence/desktop
 
-      - uses: actions/upload-artifact@v7
+      - name: Upload desktop baseline evidence
         if: always()
+        uses: actions/upload-artifact@v7
         with:
           name: baseline-desktop-${{ matrix.os }}-${{ github.sha }}
           path: compat-evidence/desktop/
-          if-no-files-found: error
           retention-days: 14
+          if-no-files-found: error
 
   decky:
     name: Decky plugin (typecheck + build)
@@ -111,17 +132,42 @@ jobs:
           cache: pnpm
           cache-dependency-path: decky_plugin/pnpm-lock.yaml
 
+      - name: Record native runtime
+        run: |
+          node -e "console.log(require('node:os').version()); console.log(process.version, process.arch)"
+          pnpm --version
+
       - name: Install
         working-directory: decky_plugin
         run: pnpm install --frozen-lockfile
 
+      - name: Typecheck
+        id: typecheck
+        working-directory: decky_plugin
+        run: pnpm run typecheck
+
       - name: Typecheck and build baseline
         run: python scripts/compat_baseline.py --suite decky --output compat-evidence/decky
 
-      - uses: actions/upload-artifact@v7
+      - name: Upload Decky baseline evidence
         if: always()
+        uses: actions/upload-artifact@v7
         with:
           name: baseline-decky-${{ github.sha }}
           path: compat-evidence/decky/
-          if-no-files-found: error
           retention-days: 14
+          if-no-files-found: error
+
+      - name: Record failure evidence
+        if: failure()
+        run: |
+          node -e "const fs = require('node:fs'); fs.mkdirSync('test-evidence/decky', {recursive:true}); fs.writeFileSync('test-evidence/decky/summary.json', JSON.stringify({os:require('node:os').version(), node:process.version, commit:process.env.GITHUB_SHA, typecheck:'${{ steps.typecheck.outcome }}'}))"
+
+      - name: Upload Decky failure evidence
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: decky-failure
+          path: test-evidence/decky/summary.json
+          retention-days: 7
+          if-no-files-found: warn

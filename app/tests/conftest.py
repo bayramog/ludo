@@ -8,6 +8,7 @@ import atexit
 import logging
 import os
 import tempfile
+import pytest
 
 _test_home = tempfile.TemporaryDirectory(prefix="ludo-tests-home-")
 os.environ.update(HOME=_test_home.name, USERPROFILE=_test_home.name,
@@ -22,3 +23,13 @@ def _cleanup_test_home():
 
 
 atexit.register(_cleanup_test_home)
+
+
+@pytest.fixture(autouse=True)
+def isolated_user_roots(monkeypatch, tmp_path):
+    for key, value in {
+        'HOME': tmp_path, 'USERPROFILE': tmp_path,
+        'LOCALAPPDATA': tmp_path / 'AppData' / 'Local',
+        'APPDATA': tmp_path / 'AppData' / 'Roaming',
+    }.items():
+        monkeypatch.setenv(key, str(value))
