@@ -19,7 +19,7 @@ from .retrobat_inventory import select_variant
 from .save_adapters import FileSaveAdapter, _is_link, portable_member, require_idle
 
 
-# Keys come from the pinned 8.3.1 templates; values always come from the
+# Keys come from the cited templates/native source; values always come from the
 # selected installation's effective configuration, never from this table.
 ROOT_KEYS = {
     'amiberry': ('flat', {
@@ -28,6 +28,7 @@ ROOT_KEYS = {
         'images': ('saveimage_dir',),
     }),
     'arcadeduck': ('ini', {'states': ('Folders', 'SaveStates')}),
+    'ares': ('bml', {'saves': ('Paths', 'Saves')}),
     'azahar': ('qt', {
         'nand': ('Data%20Storage', 'nand_directory'),
         'sdmc': ('Data%20Storage', 'sdmc_directory'),
@@ -41,6 +42,29 @@ ROOT_KEYS = {
     'cemu': ('xml', {'mlc': ('mlc_path',)}),
     'demul': ('ini', {'nvram': ('files', 'nvram')}),
 }
+
+
+def _bml_values(text):
+    """Ares' serialized single-line BML subset; no attributes or multiline data."""
+    values, nodes = {}, []
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith('//'):
+            continue
+        depth = len(line) - len(line.lstrip(' \t'))
+        match = re.fullmatch(r'([A-Za-z0-9.-]+)(?:: ?(.*))?', line[depth:])
+        if not match:
+            raise NotImplementedError('Ares BML attributes/multiline values are unsupported')
+        while nodes and nodes[-1][0] >= depth:
+            nodes.pop()
+        if not nodes and depth:
+            raise ValueError('Ares BML root cannot be indented')
+        name, value = match.groups()
+        key = (*[name for _, name in nodes], name)
+        if key in values:
+            raise ValueError(f'Duplicate Ares BML node: {key}')
+        values[key] = value if value is not None else ''
+        nodes.append((depth, name))
+    return values
 
 
 def _brace_values(text):
@@ -103,7 +127,7 @@ def configured_roots(emulator, values, working_dir, *, windows=False):
         flag = values.get((*key[:-1], key[-1] + '\\default'), 'false').lower()
         if flag not in ('false', '0'):
             raise NotImplementedError(f'{emulator}: default location for {name} is unknown')
-        value = values.get(key, '').strip()
+        value = values.get(key, '')
         if not value or any(c in value for c in ('%', '$', '"')) or value.startswith('~'):
             raise NotImplementedError(f'{emulator}: effective location for {name} is unknown')
         roots[name] = resolve_path(value, str(working_dir), windows=windows)
@@ -153,6 +177,8 @@ def effective_roots(profile, system, emulator, core, config_file, working_dir,
         values = {key: config.get('effective', key[0], fallback='') for key in keys.values()}
     elif parser == 'braces':
         values = _brace_values(config_file.read_text(encoding='utf-8-sig'))
+    elif parser == 'bml':
+        values = _bml_values(config_file.read_text(encoding='utf-8-sig'))
     else:
         config = ET.parse(config_file).getroot()
         values = {key: (config.findtext('/'.join(key)) or '') for key in keys.values()}
@@ -176,10 +202,27 @@ def storage_capability(emulator, *, shared=False):
 BLASTEM_SAVE_NAMES = {'sram': 'save.sram', 'i2c': 'save.eeprom', 'nor': 'save.nor'}
 
 
+def ares_state_file(save_root, game_name, native_system, slot):
+    """Ares v146 path override naming; native root name is not a manifest core."""
+    if type(slot) is not int or not 1 <= slot <= 9:
+        raise ValueError('Ares UI state slots are 1-9')
+    root = Path(save_root)
+    if not root.is_absolute():
+        raise ValueError('Ares save root must be explicitly resolved')
+    for name in (game_name, native_system):
+        if len(portable_member(name).parts) != 1:
+            raise ValueError('Ares requires an exact game basename and native system name')
+    prefix = game_name.rsplit('.', 1)[0] if '.' in game_name else game_name
+    portable_member(prefix)
+    return root / native_system / f'{prefix}.bs{slot}'
+
+
 def blastem_save_file(save_root, save_type):
     """One verified native save device; lock-on may use a different game root."""
     if save_type not in BLASTEM_SAVE_NAMES:
         raise NotImplementedError('BlastEm save device is absent or unverified')
+    if not Path(save_root).is_absolute():
+        raise ValueError('BlastEm save root must be explicitly resolved')
     return Path(save_root) / BLASTEM_SAVE_NAMES[save_type]
 
 
@@ -191,6 +234,8 @@ def blastem_state_file(state_root, native_system, slot, state_format):
         raise ValueError('BlastEm requires an explicit native/gst state format')
     if slot != 'quick' and (type(slot) is not int or not 0 <= slot <= 9):
         raise ValueError('BlastEm slots are 0-9 or quick')
+    if not Path(state_root).is_absolute():
+        raise ValueError('BlastEm state root must be explicitly resolved')
     extension = 'gst' if native_system == 'genesis' and state_format == 'gst' else 'state'
     name = 'quicksave' if slot == 'quick' else f'slot_{slot}'
     return Path(state_root) / f'{name}.{extension}'

@@ -38,3 +38,8 @@ The pinned manifest also lists `tic80:TIC-80`: it is outside the approved
 hardware/brief scope and is not added to this adapter batch.
 No JSON path fallback, generic userdata copy, automatic capability promotion,
 new parallel abstractions or legacy/Linux/Decky changes.
+
+Second-pass review closes a fixture gap: in addition to rejecting the five
+undeclared brief core pairs, the actual pinned no-core variants for those
+systems now explicitly exercise unknown/shared-storage refusal. No omitted
+core is silently treated as the corresponding brief label.

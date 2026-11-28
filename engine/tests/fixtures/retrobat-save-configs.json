@@ -12,6 +12,12 @@
       "text": "[Main]\nSaveStateCompression = DeflateDefault\n[Folders]\nSaveStates = savestates\n",
       "roots": {"states": "emulators/arcadeduck/savestates"}
     },
+    "ares": {
+      "source": "https://github.com/ares-emulator/ares/blob/v146/desktop-ui/settings/settings.cpp",
+      "synthetic": true,
+      "text": "Paths\n  Home\n  Saves: ../../saves/custom/ares\n  SuperFamicom\n    GameBoy: custom.gb\nHotkey\n  SaveState: 1/2/3\n",
+      "roots": {"saves": "saves/custom/ares"}
+    },
     "azahar": {
       "text": "[Data%20Storage]\nuse_custom_storage\\default=false\nuse_custom_storage=true\nnand_directory\\default=false\nnand_directory=../../saves/3ds/azahar/nand/\nsdmc_directory\\default=false\nsdmc_directory=../../saves/3ds/azahar/sdmc/\n",
       "roots": {"nand": "saves/3ds/azahar/nand", "sdmc": "saves/3ds/azahar/sdmc"}

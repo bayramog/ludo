@@ -122,6 +122,9 @@ class RetroBatSaveTests(unittest.TestCase):
                             roots = R.effective_roots(self.profile, system, emulator, None, config, cwd)
                             want = {k: self.root / p for k, p in self.fixtures[emulator]['roots'].items()}
                             self.assertEqual(roots, want)
+                        else:
+                            with self.assertRaisesRegex(NotImplementedError, 'unknown'):
+                                R.effective_roots(self.profile, system, emulator, None, config, cwd)
                     elif emulator in R.ROOT_KEYS:
                         roots = R.effective_roots(self.profile, system, emulator, core, config, cwd)
                         want = {k: self.root / p for k, p in self.fixtures[emulator]['roots'].items()}
@@ -210,6 +213,34 @@ class RetroBatSaveTests(unittest.TestCase):
         with self.assertRaises(NotImplementedError):
             R.effective_roots(self.profile, system, 'amiberry', None, config, cwd)
 
+    def test_ares_bml_override_root_and_native_state_names(self):
+        config, cwd = self.config('ares')
+        system = next(s for s in self.systems if s['system'] == 'gb')
+        for text in ('Paths\n  Saves\n', 'Paths\n  Saves:\n'):
+            config.write_text(text)
+            with self.assertRaises(NotImplementedError):
+                R.effective_roots(self.profile, system, 'ares', 'GameBoy', config, cwd)
+        for text, error in [(' Paths\n  Saves: root\n', ValueError),
+                            ('Paths\n  Saves: a\n  Saves: b\n', ValueError),
+                            ('Paths\n  Saves\n    : multiline\n', NotImplementedError),
+                            ('Paths\n  Saves="/somewhere"\n', NotImplementedError)]:
+            config.write_text(text)
+            with self.assertRaises(error):
+                R.effective_roots(self.profile, system, 'ares', 'GameBoy', config, cwd)
+        root = self.root / 'custom-states'
+        for slot in range(1, 10):
+            self.assertEqual(R.ares_state_file(root, 'Game.rev1.gb', '[Nintendo] Game Boy', slot),
+                             root / '[Nintendo] Game Boy' / f'Game.rev1.bs{slot}')
+        for slot in (0, 10, True, '1', 'undo'):
+            with self.assertRaises(ValueError):
+                R.ares_state_file(root, 'Game.gb', '[Nintendo] Game Boy', slot)
+        for game, native in [('../Game.gb', 'Game Boy'), ('Game.gb', '../other'),
+                             ('.hidden', 'Game Boy'), ('Game.gb', 'CON')]:
+            with self.assertRaises(ValueError):
+                R.ares_state_file(root, game, native, 1)
+        with self.assertRaises(ValueError):
+            R.ares_state_file('relative', 'Game.gb', 'Game Boy', 1)
+
     def test_windows_drive_unc_relative_and_unknown_defaults(self):
         for value, want in [('..\\..\\saves\\custom', r'C:\RetroBat\saves\custom'),
                             (r'D:\Saves', r'D:\Saves'),
@@ -250,6 +281,10 @@ class RetroBatSaveTests(unittest.TestCase):
                               'sdmc_directory="../../saves/3ds/Folder, A/sdmc"\n')
             roots = R.effective_roots(self.profile, system, emulator, core, config, cwd)
             self.assertEqual(roots['nand'], self.root / 'saves/3ds/Folder, A/nand')
+            config.write_text('[Data%20Storage]\nuse_custom_storage=true\n'
+                              'nand_directory=" leading-name"\nsdmc_directory=sdmc\n')
+            roots = R.effective_roots(self.profile, system, emulator, core, config, cwd)
+            self.assertEqual(roots['nand'], cwd / ' leading-name')
             config.write_text('[Data%20Storage]\nuse_custom_storage=true\n'
                               'nand_directory=C:\\new\\nand\nsdmc_directory=sdmc\n')
             with self.assertRaisesRegex(NotImplementedError, 'escape'):
