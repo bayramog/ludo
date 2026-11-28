@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { applyAppImageUpdate, getPlayTime, setMostPlayedHome, checkForUpdate, clearRecentActivity, downloadUpdate, enablePlatform, refreshFromRomm, deleteOrphanGame, getAccountUsername, getCheckOnStartup, getConfig, getFetchBenchmark, getLibraryAutoUpdate, getLoggingEnabled, getOrphanGames, getPlatformSync, getPluginVersion, getRecentActivity, getResumeStateEnabled, getRetrodeckButtonEnabled, getSteamTileStatus, getUpdateChannel, getVirtualCollectionsVisible, getScreenshotMode, setScreenshotModeRpc, isDebugMode, logout, rebuildLibrary, setCheckOnStartup, setLibraryAutoUpdate, setResumeStateEnabled, setRetrodeckButtonEnabled, setSteamTile, setSyncIndicatorRpc, setUpdateChannel, setVirtualCollectionsVisibleRpc, timeColdFetch, updateLoggingEnabled, getSyncIndicator} from "../rpc";
+import { applyUpdate, getPlayTime, setMostPlayedHome, checkForUpdate, clearRecentActivity, downloadUpdate, enablePlatform, refreshFromRomm, deleteOrphanGame, getAccountUsername, getCheckOnStartup, getConfig, getFetchBenchmark, getLibraryAutoUpdate, getLoggingEnabled, getOrphanGames, getPlatformSync, getPluginVersion, getRecentActivity, getResumeStateEnabled, getRetrodeckButtonEnabled, getSteamTileStatus, getUpdateChannel, getVirtualCollectionsVisible, getScreenshotMode, setScreenshotModeRpc, isDebugMode, logout, rebuildLibrary, setCheckOnStartup, setLibraryAutoUpdate, setResumeStateEnabled, setRetrodeckButtonEnabled, setSteamTile, setSyncIndicatorRpc, setUpdateChannel, setVirtualCollectionsVisibleRpc, timeColdFetch, updateLoggingEnabled, getSyncIndicator} from "../rpc";
 import { getRegionOrder } from "../rpc";
 import { GameActionButton, UpdateActionBtn, V2Button, V2Segment, V2SettingsRow, V2SettingsSection, V2Switch, _gameLabel, V2CardRow, RSwitchTrack} from "../kit";
 import { V2, fmtAgo, fmtBytes, fmtPlayTime } from "../theme";
@@ -980,11 +980,17 @@ export function SettingsPage() {
     setStatusMsg(null);
     setInstallPct(0);
     try {
-      // A self-updating shell has no plugin loader behind it. The release asset
-      // is a single executable, so we download it and swap the running file; the
-      // swap only takes effect on restart, which a loader never needs since it
-      // reloads the code in place.
-      if (host.capabilities.selfUpdate) {
+      const strategy = updateInfo.strategy;
+      if (!host.capabilities.updateStrategies.includes(strategy)) {
+        throw new Error('This shell cannot dispatch the selected update strategy');
+      }
+      if (strategy === 'manual') {
+        setInstallPct(null);
+        setUpdating(false);
+        setStatusMsg({ kind: 'ok', text: 'Close Ludo, back up your settings and saves, then extract the portable ZIP into a new folder. Keep the old folder for rollback; do not replace your data.' });
+        return;
+      }
+      if (strategy === 'appimage' || strategy === 'windows-installer') {
         // No progress events on this path — the download is one long request,
         // so a percentage would sit at 0 for the whole ~170MB and read as
         // stalled. Use the busy state and say what is happening instead.
@@ -1000,7 +1006,7 @@ export function SettingsPage() {
           return;
         }
         setUpdatePhase('Installing…');
-        const applied = await applyAppImageUpdate(dl.path);
+        const applied = await applyUpdate(dl.path);
         if (!applied?.success) {
           setStatusMsg({ kind: 'err', text: `Install failed — ${applied?.message ?? 'unknown error'}` });
           setUpdatePhase(null);
@@ -1011,6 +1017,12 @@ export function SettingsPage() {
         setInstallPct(null);
         setUpdatePhase(null);
         setUpdating(false);
+        if (applied.installer_started) {
+          setUpdateInfo({ ...updateInfo, available: false, installerStarted: true,
+            backupPath: applied.backup_path });
+          setStatusMsg({ kind: 'ok', text: 'Installer started — close Ludo to let it finish. The new version is confirmed only after relaunch.' });
+          return;
+        }
         // Clear `available`: the update is on disk, so offering "Install"
         // again is wrong. The action button becomes Restart instead.
         setUpdateInfo({ ...updateInfo, available: false, restartRequired: true });
@@ -1470,7 +1482,9 @@ export function SettingsPage() {
                   <>
                     <FaCheckCircle size={10} style={{ color: '#4ade80', flexShrink: 0 }} />
                     <span style={{ color: V2.fgMuted }}>
-                      Up to date{lastChecked != null && ` · checked ${Date.now() - lastChecked < 60000 ? 'just now' : `${Math.round((Date.now() - lastChecked) / 60000)}m ago`}`}
+                      {updateInfo?.installerStarted || updateInfo?.restartRequired
+                        ? 'Awaiting relaunch'
+                        : <>Up to date{lastChecked != null && ` · checked ${Date.now() - lastChecked < 60000 ? 'just now' : `${Math.round((Date.now() - lastChecked) / 60000)}m ago`}`}</>}
                     </span>
                   </>
                 ) : (
@@ -1488,13 +1502,17 @@ export function SettingsPage() {
           <UpdateActionBtn
             label={updating ? (updatePhase ?? `Installing…${installPct != null ? ` ${installPct}%` : ''}`)
               : checking ? 'Checking…'
+                : updateInfo?.installerStarted ? 'Close Ludo to finish installing'
                 : updateInfo?.restartRequired ? 'Restart to finish updating'
-                  : updateInfo?.available ? `Install v${updateInfo.latest}`
+                  : updateInfo?.available ? (updateInfo.strategy === 'manual'
+                    ? `Manual update to v${updateInfo.latest}` : `Install v${updateInfo.latest}`)
                     : 'Check for Updates'}
             icon={updateInfo?.restartRequired ? <FaSync size={13} />
               : updateInfo?.available && !updating ? <FaDownload size={13} />
                 : <FaSync size={13} />}
-            onClick={updateInfo?.restartRequired
+            onClick={updateInfo?.installerStarted
+              ? () => host.app.quit()
+              : updateInfo?.restartRequired
               ? () => host.app.restart()
               : updateInfo?.available ? handleInstallUpdate : handleCheckUpdate}
             disabled={checking || updating}
@@ -1502,6 +1520,26 @@ export function SettingsPage() {
             progress={updating ? installPct : null}
             busy={checking || updating}
           />
+          {statusMsg && (updateInfo?.available || updateInfo?.installerStarted || updateInfo?.restartRequired) && (
+            <div style={{ fontSize: '12px', color: statusMsg.kind === 'err' ? V2.danger : V2.fgMuted }}>
+              {statusMsg.text}
+            </div>
+          )}
+          {updateInfo?.repository && (
+            <div style={{ fontSize: '11px', color: V2.fgMuted }}>
+              Release source: {updateInfo.repository} · Strategy: {updateInfo.strategy}
+            </div>
+          )}
+          {updateInfo?.strategy === 'manual' && updateInfo?.release_page && (
+            <V2Button variant="tonal" onClick={() => Navigation.NavigateToExternalWeb(updateInfo.release_page)}>
+              Open this release for the portable ZIP
+            </V2Button>
+          )}
+          {updateInfo?.backupPath && (
+            <div style={{ fontSize: '11px', color: V2.fgMuted, wordBreak: 'break-all' }}>
+              Settings rollback backup: {updateInfo.backupPath}
+            </div>
+          )}
           {updateInfo?.downloadedPath && (
             <div style={{ fontSize: '11px', color: V2.fgMuted, wordBreak: 'break-all' }}>
               Downloaded to: {updateInfo.downloadedPath}

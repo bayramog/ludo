@@ -224,6 +224,10 @@ export const downloadUpdate = callable<[string, string?], any>("download_update"
 // Desktop-only: swaps the running AppImage. No-ops on Decky, which
 // updates through the loader instead.
 export const applyAppImageUpdate = callable<[string], any>("apply_appimage_update");
+export const applyUpdate = callable<[string], {
+  success: boolean; message?: string; restart_required?: boolean;
+  installer_started?: boolean; backup_path?: string; version?: string;
+}>("apply_update");
 export const getCheckOnStartup = callable<[], boolean>("get_check_on_startup");
 export const setCheckOnStartup = callable<[boolean], boolean>("set_check_on_startup");
 export const getMonthlyRecap = callable<[string], any>("get_monthly_recap");

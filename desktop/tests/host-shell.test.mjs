@@ -92,6 +92,7 @@ test("desktop: with no preload bridge, it claims nothing it cannot do", async ()
   assert.equal(host.name, "desktop");
   assert.equal(host.capabilities.exit, false);
   assert.equal(host.capabilities.selfUpdate, false);
+  assert.deepEqual(host.capabilities.updateStrategies, ["manual"]);
   assert.equal(host.capabilities.shortcutTile, false);
   assert.equal(host.app.launchSpec(), null);
   // ...and calling through anyway must not throw. The UI gates on capabilities,
@@ -114,6 +115,7 @@ test("desktop: the bridge turns capabilities on, and calls reach it", async () =
   const { host } = await loadShell(DESKTOP);
   assert.equal(host.capabilities.exit, true);
   assert.equal(host.capabilities.selfUpdate, true);
+  assert.deepEqual(host.capabilities.updateStrategies, ["manual", "appimage", "windows-installer"]);
   assert.equal(host.capabilities.shortcutTile, true);
   assert.deepEqual(host.app.launchSpec(), spec);
   host.app.quit();
@@ -182,6 +184,7 @@ test("decky: as a plugin, it owns no process and updates in place", async () => 
   assert.equal(host.capabilities.exit, false);
   // Decky Loader swaps the plugin; there is no executable to replace.
   assert.equal(host.capabilities.selfUpdate, false);
+  assert.deepEqual(host.capabilities.updateStrategies, ["decky"]);
   // Steam is right here — tiles go through its live API, not shortcuts.vdf.
   assert.equal(host.capabilities.shortcutTile, false);
   // SteamOS owns toast presentation.

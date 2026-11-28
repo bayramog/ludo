@@ -32,18 +32,22 @@ logging.basicConfig(level=logging.WARNING)
 # without an install step.
 sys.path[:0] = ['app', 'engine']
 from ludo_app import backend
+from ludo_app.host import RELEASE_REPOSITORY
+from ludo_app.updates import validate_asset
 
 version = os.environ['VERSION']
+repository = os.environ.get('LUDO_RELEASE_REPOSITORY', RELEASE_REPOSITORY)
 channel = 'beta' if '-' in version else 'stable'
 
 failures = []
 for suffix in ('-decky.zip', '-x86_64.AppImage', '-aarch64.AppImage'):
-    rel = backend.select_release(channel, suffix)
+    rel = backend.select_release(channel, suffix, repository)
     if not rel:
         failures.append(f'{suffix}: updater resolves no release at all')
         print(f'FAIL {suffix}: no release carries this asset')
         continue
     asset = backend._release_asset(rel, suffix)
+    validate_asset(rel, asset, repository, backend._release_api(repository))
     tag = rel['tag_name'].lstrip('v')
     status = 'OK  ' if tag == version else 'FAIL'
     print(f'{status} {suffix} -> v{tag} / {asset["name"]} '

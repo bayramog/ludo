@@ -95,7 +95,8 @@ release is published by hand.
 
 ## AppImage-specific concerns
 
-The AppImage updater path is `download_update` → `apply_appimage_update` →
+The AppImage updater path is `download_update` → `apply_update` (dispatching
+`apply_appimage_update`) →
 `romm:restart` (in [electron/main.cjs](desktop/electron/main.cjs)). Things worth
 knowing when changing anything near it:
 
@@ -116,6 +117,9 @@ knowing when changing anything near it:
   the image must live somewhere the user can write. `apply_appimage_update`
   reports this rather than failing obscurely, but it is why the recommended
   install location is `~/Applications`.
+  The previous executable is retained as `<AppImage>.previous`; the staged
+  replacement and backup require additional free space. Failed staging or a
+  failed swap leaves the installed executable intact.
 * **The runtime is downloaded at build time.** `tools/prepare-runtime.sh` pins a
   python-build-standalone release and installs the engine into it. Bumping that
   pin changes the interpreter every user gets on their next update — treat it as
@@ -137,8 +141,8 @@ Blocking:
 * `scripts/release.sh --check` — clean tree, in sync with the remote, `gh`
   authenticated.
 
-Worth doing for anything touching sync, launching, or the updater — there is no
-test suite, so this is the real safety net:
+Worth doing for anything touching sync, launching, or the updater — the
+automated fixtures cannot exercise a running packaged executable:
 
 * `cd desktop && npm run dist`, then run `desktop/release/Ludo-v*.AppImage` and
   exercise the changed path.
@@ -146,6 +150,87 @@ test suite, so this is the real safety net:
   beta into `~/Applications`, and let the in-app updater pull the new one. This
   is the only way to exercise rename-over-running-file, the ELF check, and the
   detached-respawn restart together.
+
+## Fork provenance and Windows update strategies
+
+Shipped fork profiles select **bayramog/ludo**, never rommapp/ludo, through
+`HostProfile.release_repository`. There is no upstream fallback. The asset
+suffix cannot be overridden by an RPC caller, and a download must match the
+offer from this running build. Both public and authenticated asset URLs are
+checked against the selected repository before an offer is exposed.
+`verify-release.sh` defaults to the fork; `LUDO_RELEASE_REPOSITORY=owner/repo`
+can explicitly change the verification target, not a shipped install's source.
+Release CI verifies its own `github.repository` and checks URL provenance.
+
+The backend returns the selected strategy and source to Settings; the shell's
+`capabilities.updateStrategies` limits dispatch. Settings calls `apply_update`,
+not the AppImage-specific RPC. Linux keeps AppImage replacement/restart and
+Decky keeps Loader installation (or its existing manual ZIP fallback).
+
+Windows artifact names reserved for #15:
+
+| Distribution | Required asset | Strategy |
+| --- | --- | --- |
+| Per-user NSIS | `Ludo-v<version>-windows-x64-setup.exe` | `windows-installer` |
+| Portable ZIP | `Ludo-v<version>-windows-x64-portable.zip` | `manual` |
+
+**These are packaging contracts, not artifacts produced by this branch.** #15
+must bundle the same version in `desktop/package.json` and generate
+`desktop/update-distribution.json` inside the packaged `resources/app-src`
+mirror, separately for each artifact. Its complete content is:
+
+```json
+{"version": "<same package/tag version>", "distribution": "nsis"}
+```
+
+Use `"portable"` for the ZIP. Generate this build-only metadata from the
+package version; do not commit a machine-specific marker into the source tree.
+For example, after the runtime mirror exists, from the repository root:
+
+```bash
+.venv/bin/python -c 'import json,pathlib; p=pathlib.Path("desktop"); v=json.loads((p/"package.json").read_text())["version"]; (p/"runtime/app-src/desktop/update-distribution.json").write_text(json.dumps({"version":v,"distribution":"nsis"})+"\n",encoding="utf-8")'
+```
+
+Repeat with `"portable"` in the separate ZIP staging directory. Missing
+metadata, unsupported OS/architecture, or unrecognised packaging disables
+automatic updates; malformed or mismatched metadata fails startup explicitly.
+Never infer portable versus installed from the executable's directory.
+
+Installer offers require GitHub's `sha256:` asset digest. Downloads are staged,
+hash-checked and checked for a PE bootstrap (NSIS may use an x86 bootstrap for
+its x64 payload). Before handoff, the hash is rechecked, owned sync is stopped,
+and all machine/profile settings are copied to
+`<machine state>/updates/backups/backup-*/state`, with a separate
+`provenance.json` recording source, old/target versions and hash. Failed backup
+prevents installer launch; failed launch leaves the state and running version
+unchanged and reports that Ludo must be restarted. The installer starts
+interactively, without a shell command or silent/uninstall flags. The UI asks
+the user to close Ludo; **handoff is not installation success**. Confirm the
+new version after relaunch. No updater service, tray or background lifetime
+policy is introduced.
+
+Portable ZIPs are never applied or auto-downloaded by Ludo. Close Ludo, back up
+the machine state and external saves/states, download only the fork's matching
+ZIP, verify its published hash, extract into a new directory and retain the old
+directory. Data stays at the existing per-user/legacy state root, independent
+of the executable. Never overwrite or relocate credentials between devices.
+
+For rollback, close Ludo and every emulator first, preserve the current state
+as a second backup, reinstall/extract the previous **fork** version, and restore
+the matching snapshot's `state` contents to the same machine root only if a
+schema change requires it. Do not replace user ROM/save directories. This
+change performs no data-schema migration; future migrations must supply their
+own tested rollback contract. Settings snapshots do not back up external ROMs,
+saves or savestates. NSIS upgrade/uninstall retention and genuine executable
+replacement remain #15 and live Windows acceptance gates.
+
+Offline provenance, version transitions, tampered/invalid artifacts, failed
+backup/launch and rollback fixtures run in `app/tests/test_update_strategies.py`.
+The real built Settings dispatch runs in
+the `update strategies` suite in `desktop/tests/routes.render.test.mjs`.
+`update-strategies.yml` schedules both on Windows and Linux; a scheduled job is
+not evidence of a completed Windows run. See
+[F5-02 status](docs/windows/status/F5-02.md) for outstanding live evidence.
 
 ---
 

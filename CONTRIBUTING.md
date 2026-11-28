@@ -22,7 +22,7 @@ talks to the backend.
 and `decky_plugin/src/host/` each implement it, and both builds resolve the
 `@ludo/host` specifier to their own adapter. Nothing in `ui/app/` imports
 `@decky/*`, and nothing branches on which shell it is in — it asks what the shell
-*can do* (`host.capabilities.selfUpdate`, `.exit`, `.shortcutTile`,
+*can do* (`host.capabilities.updateStrategies`, `.exit`, `.shortcutTile`,
 `.toastPlacement`).
 
 Steam's library-tile machinery and its gamepad-focus internals sit behind their
@@ -33,7 +33,8 @@ version-fragile, and each belongs in one adapter.
 The same rule holds on the Python side. Both shells construct the same
 `LudoBackend`; **neither imports the other**. The handful of facts that genuinely
 differ — the running version, which release asset the updater pulls, where
-downloads may land — are passed in as a `HostProfile` (`app/ludo_app/host.py`)
+downloads may land, the release repository and update strategy — are passed in
+as a `HostProfile` (`app/ludo_app/host.py`)
 rather than read from the environment or patched onto module globals. Decky's
 `callable` IPC and the desktop's `POST /api/<method>` are two transports over
 that one class.

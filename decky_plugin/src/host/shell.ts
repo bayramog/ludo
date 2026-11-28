@@ -120,6 +120,7 @@ const capabilities: HostCapabilities = {
   // Decky Loader unpacks the new plugin and reloads it; no restart, no
   // executable to swap.
   selfUpdate: false,
+  updateStrategies: ["decky"],
   exit: false,
   // Steam is right here: tiles go through SteamClient's live API, not
   // shortcuts.vdf.
