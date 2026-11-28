@@ -7,6 +7,12 @@
   "50": {"core": "fbalpha2012_neogeo", "systems": ["fbneo", "neogeo"], "saves": [], "states": true},
   "51": {"core": "fbneo", "systems": ["cave", "colecovision", "cps1", "cps2", "cps3", "fbneo", "gamegear", "mastersystem", "megadrive", "msx1", "msx2", "msx2+", "msxturbor", "neogeo", "neogeocd", "pcengine", "pcenginecd", "supergrafx", "zx81", "zxspectrum"], "saves": [], "states": ["cave", "cps1", "cps2", "cps3", "fbneo", "neogeo"]},
   "52": {"core": "fceumm", "systems": ["fds", "nes"], "saves": ["srm"], "states": true},
+  "53": {"core": "flycast", "systems": ["atomiswave", "dreamcast", "naomi", "naomi2"], "saves": [], "states": true},
+  "54": {"core": "freechaf", "systems": ["channelf"], "saves": [], "states": true},
+  "55": {"core": "freeintv", "systems": ["intellivision"], "saves": [], "states": true},
+  "56": {"core": "freej2me", "systems": ["j2me"], "saves": [], "states": false},
+  "57": {"core": "frodo", "systems": ["c64"], "saves": [], "states": false},
+  "58": {"core": "fuse", "systems": ["zx81", "zxspectrum"], "saves": [], "states": ["zxspectrum"]},
   "59": {"core": "gambatte", "systems": ["gb", "gbc"], "saves": ["srm", "rtc"], "states": true},
   "67": {"core": "gpsp", "systems": ["gba"], "saves": ["srm"], "states": true}
 }

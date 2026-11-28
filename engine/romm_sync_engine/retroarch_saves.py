@@ -24,6 +24,12 @@ CORE_FILE_POLICIES = {
                'zxspectrum'), (),
               ('cave', 'cps1', 'cps2', 'cps3', 'fbneo', 'neogeo')),
     'fceumm': ('FCEUmm', ('fds', 'nes'), ('srm',), True),
+    'flycast': ('Flycast', ('atomiswave', 'dreamcast', 'naomi', 'naomi2'), (), True),
+    'freechaf': ('FreeChaF', ('channelf',), (), True),
+    'freeintv': ('FreeIntv', ('intellivision',), (), True),
+    'freej2me': ('FreeJ2ME', ('j2me',), (), False),
+    'frodo': ('Frodo', ('c64',), (), False),
+    'fuse': ('Fuse', ('zx81', 'zxspectrum'), (), ('zxspectrum',)),
     'gambatte': ('Gambatte', ('gb', 'gbc'), ('srm', 'rtc'), True),
     'gpsp': ('gpSP', ('gba',), ('srm',), True),
 }
