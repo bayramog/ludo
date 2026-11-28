@@ -36,6 +36,7 @@ from romm_sync_engine.process_lock import ProcessLock
 from romm_sync_engine.settings_file import read_settings, write_settings
 from romm_sync_engine.owned_tasks import OwnedTasks
 from romm_sync_engine.installations import InstallationStore, InstallationProfile, capabilities
+from romm_sync_engine import retrobat
 
 from .host import HostProfile
 from .install_socket import InstallSocket, ScanSocket
@@ -4839,6 +4840,30 @@ class LudoBackend:
             # Files in its own save/state folders, for Remove's confirm.
             'local_saves': _profiles.local_save_count(pid),
         }
+
+    async def discover_retrobat_installations(self, roots: list[str]):
+        """Inventory candidates without selecting or changing the active profile."""
+        try:
+            return await asyncio.to_thread(retrobat.discover_installations, roots)
+        except retrobat.RetroBatError as exc:
+            return {'status': 'error', 'message': str(exc)}
+
+    async def resolve_retrobat_game(self, root: str, installation_id: str,
+                                   system: str, rom: str, emulator=None, core=None):
+        try:
+            result = await asyncio.to_thread(
+                retrobat.resolve_game, root, installation_id, system, rom, emulator, core)
+            return {'status': 'ok', **result}
+        except retrobat.RetroBatError as exc:
+            return {'status': 'error', 'message': str(exc)}
+
+    async def validate_retrobat_executable(self, root: str, installation_id: str, executable: str):
+        try:
+            path = await asyncio.to_thread(
+                retrobat.validate_executable, root, installation_id, executable)
+            return {'status': 'ok', 'executable': path}
+        except retrobat.RetroBatError as exc:
+            return {'status': 'error', 'message': str(exc)}
 
     async def get_profiles(self):
         """The profile list for the switcher, or {'supported': False} where the
