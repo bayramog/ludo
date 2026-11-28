@@ -35,6 +35,23 @@ class FixtureTests(unittest.TestCase):
             pcee.main()
         self.assertEqual(pcee.FAILURES, [])
 
+    def test_blank_card_fixture_without_file_symlink_privilege(self):
+        import test_pcee2_card as pcee
+        original = Path.symlink_to
+
+        def unprivileged(link, target, target_is_directory=False):
+            if target_is_directory:
+                return original(link, target, target_is_directory=True)
+            error = OSError('symlink privilege unavailable')
+            error.winerror = 1314
+            raise error
+
+        pcee.FAILURES.clear()
+        with patch.object(Path, 'symlink_to', unprivileged), \
+                contextlib.redirect_stdout(io.StringIO()):
+            pcee.main()
+        self.assertEqual(pcee.FAILURES, [])
+
     def test_autosync_fixture_reads_metadata_only_after_release(self):
         import test_autosync_lock as locks
         owners = []

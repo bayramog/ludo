@@ -4,6 +4,7 @@
 import requests
 import json
 import errno
+import hashlib
 import os
 import sys
 import shutil
@@ -49,6 +50,63 @@ def _retroarch_executable(value):
     if sys.platform == 'win32':
         return PureWindowsPath(value).name.casefold() == 'retroarch.exe'
     return Path(value).name.lower() == 'retroarch'
+
+
+def _pcee2_link_receipt(link):
+    return link.parent / ('.ludo-pcee2-' + hashlib.sha256(
+        os.fsencode(link.name)).hexdigest() + '.json')
+
+
+def _pcee2_link_target(link):
+    receipt = _pcee2_link_receipt(link)
+    if not receipt.exists():
+        return None
+    owned = json.loads(receipt.read_text(encoding='utf-8'))
+    current = link.stat()
+    if owned['file'] == [current.st_dev, current.st_ino]:
+        return Path(owned['card'])
+    return None
+
+
+def _pcee2_card_link(card, link):
+    """Share in-place card writes; never substitute an unsynchronized copy."""
+    if link.exists() and not link.is_symlink():
+        same = card.exists() and link.samefile(card)
+        if not same:
+            if _pcee2_link_target(link) != card.resolve():
+                print(f"ℹ️  PCEE2: {link} is a card of its own; not linking {card.name}")
+                return False
+            # Atomic restore replaces the canonical inode, leaving a hard link
+            # on the old one. Rebind only the alias recorded as ours.
+            if not card.exists():
+                card.parent.mkdir(parents=True, exist_ok=True)
+                os.link(link, card)
+            link.unlink()
+    if not card.exists():
+        card.parent.mkdir(parents=True, exist_ok=True)
+        card.write_bytes(ps2_memcard.format_card())
+    if link.is_symlink():
+        if link.resolve() == card.resolve():
+            return True
+        link.unlink()
+    if not link.exists():
+        try:
+            link.symlink_to(card)
+        except OSError as error:
+            if getattr(error, 'winerror', None) != 1314:
+                raise
+            # NTFS hard links need no elevation. Cross-volume/FAT errors must
+            # propagate: copying would silently split the two cores' progress.
+            os.link(card, link)
+    if not link.is_symlink():
+        current = link.stat()
+        receipt = _pcee2_link_receipt(link)
+        data = json.dumps({'card': str(card.resolve()),
+                           'file': [current.st_dev, current.st_ino]})
+        if not receipt.exists() or receipt.read_text(encoding='utf-8') != data:
+            with staged_file(receipt) as staged:
+                staged.write_text(data, encoding='utf-8')
+    return True
 
 
 # RomM zips a game folder on the fly, and some of those archives carry an extra
@@ -9715,7 +9773,8 @@ class RetroArchInterface:
         own (see _pcee2_card_home), a link to it goes in the memcards folder,
         and a per-game option points slot 1 at the link and turns slot 2 off.
         PCEE2 opens a .ps2 card "r+b" and writes it in place
-        (MemoryCardFile.cpp), so the link stays a link.
+        (MemoryCardFile.cpp), so either a symlink or a Windows hard link shares
+        those writes. A managed hard link is rebound after an atomic restore.
 
         A real card already in memcards under the game's name is the user's
         own and is left alone, unlinked.
@@ -9730,22 +9789,8 @@ class RetroArchInterface:
         memcards = Path(self.bios_manager.system_dir) / 'pcsx2' / 'memcards'
         memcards.mkdir(parents=True, exist_ok=True)
         link = memcards / card.name
-        if link.exists() and not link.is_symlink():
-            print(f"ℹ️  PCEE2: {link} is a card of its own; not linking {card.name}")
+        if not _pcee2_card_link(card, link):
             return
-        if not card.exists():
-            card.parent.mkdir(parents=True, exist_ok=True)
-            card.write_bytes(ps2_memcard.format_card())
-        if link.is_symlink():
-            try:
-                if link.resolve() == card.resolve():
-                    link = None
-                else:
-                    link.unlink()
-            except OSError:
-                link.unlink()
-        if link is not None:
-            link.symlink_to(card)
         for opt_file in self._ps2_option_files(rom_path):
             if opt_file.parent.name == 'PCEE2':
                 self._write_core_option(opt_file, self.PCEE2_SLOT1_KEY, card.name)
@@ -12333,6 +12378,11 @@ class RetroArchInterface:
                             except OSError:
                                 continue
                         if file_path.is_file():
+                            if file_path.suffix.lower() == '.ps2':
+                                target = _pcee2_link_target(file_path)
+                                if (target is not None and target.exists()
+                                        and target.is_relative_to(root_real)):
+                                    continue
                             identity = (save_type, file_path.resolve())
                             if identity in seen_files:
                                 continue
