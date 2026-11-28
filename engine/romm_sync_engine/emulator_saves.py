@@ -917,7 +917,7 @@ def cemu_is_running():
 def _pids_named(prefix):
     """PIDs whose process name starts with `prefix`, zombies excluded."""
     if os.name == 'nt':
-        return runtime_pids(prefix)
+        return runtime_pids(prefix, strict=False)
     pids = []
     try:
         for entry in Path('/proc').iterdir():
@@ -954,7 +954,7 @@ def _pids_named(prefix):
     return pids
 
 
-def runtime_pids(prefix):
+def runtime_pids(prefix, strict=True):
     """Native process guard; scan errors are not evidence that writes are safe."""
     pids = []
     for proc in psutil.process_iter(['pid', 'name', 'cmdline', 'status']):
@@ -963,18 +963,24 @@ def runtime_pids(prefix):
             if info['pid'] == os.getpid() or info['status'] in ('zombie', 'dead'):
                 continue
             if info.get('name') is None:
-                raise RuntimeError('Cannot establish emulator write ownership: unreadable process')
+                if strict:
+                    raise RuntimeError('Cannot establish emulator write ownership: unreadable process')
+                continue
             names = [info.get('name') or '']
             if info.get('cmdline'):
                 names.append(str(info['cmdline'][0]).replace('\\', '/').rsplit('/', 1)[-1])
-            if any(n.lower().startswith(prefix.lower()) for n in names):
+            expected = {prefix.casefold(), prefix.casefold() + '.exe'}
+            if any(n.casefold() in expected if os.name == 'nt' else
+                   n.casefold().startswith(prefix.casefold()) for n in names):
                 if info.get('status') is None:
                     raise RuntimeError('Cannot establish emulator write ownership: unreadable status')
                 pids.append(info['pid'])
         except (psutil.NoSuchProcess, psutil.ZombieProcess):
             continue
         except psutil.AccessDenied as error:
-            raise RuntimeError('Cannot establish emulator write ownership') from error
+            if strict:
+                raise RuntimeError('Cannot establish emulator write ownership') from error
+            log.warning('Cannot inspect emulator process: %s', error)
     return pids
 
 

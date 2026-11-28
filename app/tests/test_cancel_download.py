@@ -124,6 +124,8 @@ async def test_cancel_during_archive_extraction_preserves_original(backend, monk
     monkeypatch.setattr(backend_mod, '_extract_archive', extract)
     assert (await backend.download_game(ROM))['success']
     assert started.wait(5)
+    assert (await backend.download_game(ROM))['message'] == 'Already downloading'
+    assert len(destinations) == 1
     assert (await backend.cancel_download(ROM))['success']
     release.set()
     assert await _settle(backend) == 'cancelled'

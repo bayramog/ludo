@@ -11,7 +11,7 @@ import { _libGamesCache, libCacheSetDownloaded, _focusedPlatform, _setFocusedPla
 import { V2Focus, V2_FOCUS_STYLE} from "./focus";
 import { CoverPip, GameCover, ScreenshotArt, awaitCover, peekCover, qGetImageBg } from "./media";
 import { cancelDetailPrefetch, scheduleDetailPrefetch } from "./detailcache";
-import { PlatformIcon, ProgressRing, UserMenuRow, MODAL_SCRIM_INSET, PickerModal, ToastCover} from "./kit";
+import { PlatformIcon, ProgressRing, UserMenuRow, MODAL_SCRIM_INSET, PickerModal, ToastCover, useHoldPress} from "./kit";
 import { FaBan, FaBookmark, FaBoxOpen, FaCheck, FaCheckCircle, FaChevronLeft, FaChevronRight, FaClone, FaCloudUploadAlt, FaDownload, FaEllipsisH, FaGlobe, FaInfoCircle, FaPlay, FaSync, FaTrash, FaUnlink, FaGamepad, FaMicrochip, FaStopwatch} from "react-icons/fa";
 import { _broadcastLibRefresh } from "./events";
 import { MdFlashOn } from "react-icons/md";
@@ -504,15 +504,9 @@ export const GameTile = memo(function GameTile({ game, onOpen, onActiveCover, fo
       // is true once any version is.
       ids.has(game.rom_id), noFileRegionIds.current);
   };
-  // Hold A to open the disc/region picker; a quick press launches. The OK
-  // button's onActivate fires on the PRESS edge on Steam Deck, so we can't let
-  // it launch (it would fire before a hold is recognised). Instead, for multi
-  // games launch is driven entirely from the release handler: arm a timer on
-  // A-down that opens the picker at 500ms; on release, if the timer hasn't fired
-  // yet it was a short press → launch. onActivate is suppressed for multi games.
+  // Defer multi-game taps until release: Decky's press-edge activation would
+  // otherwise launch before a hold can open the disc/region picker.
   const isMulti = isMultiRegion || isMultiDisc;
-  const longFired = useRef(false);
-  const pressTimer = useRef<any>(null);
   // Set when a press starts on an overlay sub-button (Details / Delete). The
   // multi-game OK handlers below run on the PARENT and aren't stopped by the
   // child's stopPropagation, so without this a tap on Details would also launch.
@@ -523,33 +517,6 @@ export const GameTile = memo(function GameTile({ game, onOpen, onActiveCover, fo
     } else {
       openDiscPicker(game.rom_id, game.name, discs, discLast, setBusy,
         () => ensureDiscs(true));
-    }
-  };
-  const onBtnDown = (e: any) => {
-    if (subPress.current) return;
-    if (e?.detail?.button === GamepadButton.OK && isMulti) {
-      longFired.current = false;
-      if (pressTimer.current) clearTimeout(pressTimer.current);
-      pressTimer.current = setTimeout(() => {
-        longFired.current = true;
-        pressTimer.current = null;
-        openVersions();
-      }, 500);
-    }
-  };
-  const onBtnUp = (e: any) => {
-    if (subPress.current) {
-      subPress.current = false;
-      if (pressTimer.current) { clearTimeout(pressTimer.current); pressTimer.current = null; }
-      return;
-    }
-    if (e?.detail?.button === GamepadButton.OK && isMulti) {
-      // Short press (timer still pending) → launch the default; long press
-      // already opened the picker, so do nothing.
-      if (pressTimer.current) {
-        clearTimeout(pressTimer.current); pressTimer.current = null;
-        if (!e?.detail?.is_cancelled && !longFired.current) primary();
-      }
     }
   };
 
@@ -755,6 +722,7 @@ export const GameTile = memo(function GameTile({ game, onOpen, onActiveCover, fo
   // NOT drop a Focusable from Steam's nav tree (verified on-device: hidden
   // tiles sit at rect 0×0 and spatial nav happily jumps to them — "phantom"
   // focus with a live footer legend but no visible selection).
+  const hold = useHoldPress(isMulti ? openVersions : undefined, primary);
   return (
     <Focusable noFocusRing className="romm-gt-wrap"
       {...({ focusable: focusable !== false } as any)}
@@ -769,36 +737,16 @@ export const GameTile = memo(function GameTile({ game, onOpen, onActiveCover, fo
         // routes clicks here too, and only a pointer click carries a click
         // count — the pad's A arrives as a synthetic click with detail 0.
         if (typeof e?.detail === 'number' && e.detail > 0) { onOpen(game); return; }
-        // Multi games drive launch from the release handler (onBtnUp) so a hold
-        // can open the picker without the press-edge activation launching first.
-        // The keyboard has no onButtonUp behind it, so Enter / Space follows the
-        // same tap-or-hold split on its own key release.
-        if (isMulti && e?.type === 'keydown') {
-          if (e.repeat || pressTimer.current) return;
-          const key = e.key;
-          longFired.current = false;
-          const onKeyUp = (ke: KeyboardEvent) => {
-            if (ke.key !== key) return;
-            window.removeEventListener('keyup', onKeyUp, true);
-            if (pressTimer.current) {
-              clearTimeout(pressTimer.current); pressTimer.current = null;
-              if (!longFired.current) primary();
-            }
-          };
-          window.addEventListener('keyup', onKeyUp, true);
-          pressTimer.current = setTimeout(() => {
-            longFired.current = true;
-            pressTimer.current = null;
-            openVersions();
-          }, 500);
-          return;
-        }
-        if (isMulti) { longFired.current = false; return; }
+        if (hold.onActivate(e)) return;
         primary();
       }}
       onClick={() => onOpen(game)}
-      onButtonDown={onBtnDown}
-      onButtonUp={onBtnUp}
+      onButtonDown={(e: any) => { if (!subPress.current) hold.onButtonDown(e); }}
+      onButtonUp={(e: any) => {
+        const cancelled = subPress.current || !!e?.detail?.is_cancelled;
+        subPress.current = false;
+        hold.onButtonUp(cancelled ? { detail: { ...e?.detail, is_cancelled: true } } : e);
+      }}
       onSecondaryButton={() => onOpen(game)}
       onSecondaryActionDescription="Details"
       onOptionsButton={dl ? requestDelete : undefined}
@@ -1262,6 +1210,7 @@ export const CollectionTile = memo(function CollectionTile({ group, onOpen, focu
     if (held.current) { held.current = false; return; } // hold opened the menu
     onOpen(group);
   };
+  useEffect(() => () => clearTimeout(holdTimer.current), []);
 
   // Kind badges match RomM's exact tokens: smart is the mdi-flash glyph
   // (MdFlash here) in the warm brand accent #e1a38d, virtual the cool

@@ -41,6 +41,7 @@ def main():
     run('git', 'fetch', 'origin', SIGIL, cwd=source)
     run('git', 'checkout', '--detach', SIGIL, cwd=source)
     run('git', 'submodule', 'update', '--init', '--recursive', cwd=source)
+    build = scratch / ('build-zig' if cross else 'build-msvc')
     options = ['-A', 'x64', '-DCMAKE_POLICY_DEFAULT_CMP0091=NEW',
                '-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded']
     if cross:
@@ -55,18 +56,18 @@ def main():
                    f'-DCMAKE_AR={scratch / "zig-ar.sh"}',
                    f'-DCMAKE_RANLIB={scratch / "zig-ranlib.sh"}',
                    '-DCMAKE_BUILD_TYPE=Release']
-    run('cmake', '-S', str(source), '-B', str(scratch / 'build'), *options,
+    run('cmake', '-S', str(source), '-B', str(build), *options,
         '-DSIGIL_BUILD_SHARED=ON', '-DSIGIL_BUILD_CLI=OFF',
         f'-DSIGIL_BUILD_TESTS={"OFF" if cross else "ON"}')
-    run('cmake', '--build', str(scratch / 'build'), '--config', 'Release', '--parallel')
+    run('cmake', '--build', str(build), '--config', 'Release', '--parallel')
     if not cross:
-        print(run('ctest', '--test-dir', str(scratch / 'build'), '-C', 'Release',
-                  '--output-on-failure'))
+        print(run('ctest', '--test-dir', str(build), '-C', 'Release',
+                  '--output-on-failure', '--no-tests=error'))
     bundle = ROOT / 'engine/romm_sync_engine/bin/windows-x86_64'
     notices = bundle / 'licenses'
     notices.mkdir(parents=True, exist_ok=True)
     dll = bundle / 'sigil.dll'
-    built = scratch / 'build/libsigil.dll' if cross else scratch / 'build/Release/sigil.dll'
+    built = build / 'libsigil.dll' if cross else build / 'Release/sigil.dll'
     shutil.copy2(built, dll)
     dll.chmod(0o644)
     pe = inspect_pe(dll)

@@ -44,7 +44,7 @@ jobs:
         working-directory: desktop
         run: |
           npm run typecheck
-          node --test tests/backend-env.test.mjs tests/backend-lifecycle.test.mjs tests/windows-packaging.test.mjs tests/host-shell.test.mjs
+          node --test tests/backend-env.test.mjs tests/backend-lifecycle.test.mjs tests/windows-packaging.test.mjs tests/windows-distribution.test.mjs tests/host-shell.test.mjs
           python tests/test_windows_runtime.py
       - name: Build both artifacts with embedded Python
         working-directory: desktop

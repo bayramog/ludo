@@ -25,6 +25,7 @@ jobs:
   python:
     name: Python (engine + app)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
         with: { ref: '${{ inputs.ref || github.ref }}' }
@@ -36,6 +37,7 @@ jobs:
         run: python -c "from scripts.test_support import new_report, save_report; report = new_report('runtime'); print(report); save_report(report, 'test-evidence/runtime')"
 
       - name: Install the engine and the backend
+        id: install
         run: |
           python -m pip install --upgrade pip
           pip install -e engine
@@ -48,18 +50,26 @@ jobs:
       # harness, so `pytest engine/tests/` collects nothing and exits 0 -- a
       # green run that tested absolutely nothing. run.sh is the way in.
       - name: Engine suite
+        id: engine
         run: python scripts/compat_baseline.py --suite collector --suite engine --output compat-evidence/engine
 
       - name: Backend suite
+        id: backend
         if: ${{ !cancelled() }}
         run: python scripts/compat_baseline.py --suite app --output compat-evidence/backend
 
-      - name: Upload Python baseline evidence
+      - name: Record Python failure stages
+        if: failure()
+        run: python -c "from scripts.test_support import new_report, save_report; r = new_report('job'); r['steps'] = dict(install='${{ steps.install.outcome }}', engine='${{ steps.engine.outcome }}', backend='${{ steps.backend.outcome }}'); save_report(r, 'test-evidence/job')"
+
+      - name: Upload Python baseline and failure evidence
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: baseline-python-${{ github.sha }}
-          path: compat-evidence/
+          path: |
+            compat-evidence/
+            test-evidence/*/summary.json
           retention-days: 14
           if-no-files-found: error
 
@@ -79,7 +89,9 @@ jobs:
           python-version: '3.11'
       - uses: actions/setup-node@v5
         with:
-          node-version: '26'
+          # Node's test glob expansion is required by npm test on Windows,
+          # where cmd.exe does not expand tests/*.test.mjs.
+          node-version: ${{ matrix.os == 'windows-latest' && '26' || '20' }}
           cache: npm
           cache-dependency-path: desktop/package-lock.json
 
@@ -89,10 +101,12 @@ jobs:
           npm --version
 
       - name: Install
+        id: install
         working-directory: desktop
         run: npm ci
 
       - name: Typecheck
+        id: typecheck
         working-directory: desktop
         run: npm run typecheck
 
@@ -100,22 +114,38 @@ jobs:
       # it skips itself when the build or Playwright is missing. Both are
       # provided here so it actually runs; the guard below proves it did.
       - name: Build the UI
+        id: build
         working-directory: desktop
         run: npm run build
 
       - name: Install Chromium
+        id: chromium
         working-directory: desktop
         run: npx playwright install --with-deps chromium
 
+      - name: Record browser runtime
+        id: browser
+        working-directory: desktop
+        run: |
+          node -e "const fs = require('node:fs'); (async () => { const b = await require('playwright').chromium.launch(); try { const r = {chromium:b.version(), playwright:require('playwright/package.json').version}; console.log(r); fs.writeFileSync('test-evidence/browser.json', JSON.stringify(r)); } finally { await b.close(); } })().catch(e => { console.error(e); process.exitCode = 1; })"
+
       - name: Tests
+        id: tests
         run: python scripts/compat_baseline.py --suite desktop --output compat-evidence/desktop
 
-      - name: Upload desktop baseline evidence
+      - name: Record desktop failure stages
+        if: failure()
+        run: |
+          node -e "const fs = require('node:fs'); fs.mkdirSync('desktop/test-evidence', {recursive:true}); fs.writeFileSync('desktop/test-evidence/job.json', JSON.stringify({install:'${{ steps.install.outcome }}', typecheck:'${{ steps.typecheck.outcome }}', build:'${{ steps.build.outcome }}', chromium:'${{ steps.chromium.outcome }}', browser:'${{ steps.browser.outcome }}', tests:'${{ steps.tests.outcome }}'}))"
+
+      - name: Upload desktop baseline and failure evidence
         if: always()
         uses: actions/upload-artifact@v7
         with:
           name: baseline-desktop-${{ matrix.os }}-${{ github.sha }}
-          path: compat-evidence/desktop/
+          path: |
+            compat-evidence/desktop/
+            desktop/test-evidence/
           retention-days: 14
           if-no-files-found: error
 

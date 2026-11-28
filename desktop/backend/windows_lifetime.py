@@ -41,7 +41,9 @@ def own_process_tree():
     if not job:
         raise ctypes.WinError(ctypes.get_last_error())
     limits = _ExtendedLimits()
-    limits.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    # Ordinary descendants stay contained; only the verified updater explicitly
+    # requests CREATE_BREAKAWAY_FROM_JOB so it can finish after Ludo exits.
+    limits.BasicLimitInformation.LimitFlags = 0x2000 | 0x800  # KILL_ON_JOB_CLOSE | BREAKAWAY_OK
     try:
         if not kernel.SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
             raise ctypes.WinError(ctypes.get_last_error())

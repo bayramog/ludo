@@ -12,6 +12,11 @@ The current manifest contains **92 engine files**: Windows selects 78 and
 explicitly excludes 14; Linux selects all 92. Backend has **30 files / 257 cases**:
 Windows selects 29 files / 256 cases, excluding one real mod transaction.
 Counts describe this checkout, not completed hosted runs.
+Native macOS selection excludes only `test_save_convert.py` and
+`test_sigil_saves.py`: the bundled ELF library cannot execute there. Both
+exclusions are printed/reported and tracked under #8; portable conversion
+selection/naming/recovery still runs. The six baseline macOS failures remain
+failures. These are local validation limits, not a promise of macOS native support.
 
 `portable-tests.yml` runs the native Windows/Linux Python 3.11/3.13 matrix.
 `ci.yml` retains full Linux Python coverage and Decky typecheck, and now runs
@@ -19,8 +24,13 @@ desktop typecheck, build, host contracts and built-dist Chromium rendering on
 both Windows and Linux. `node tools/test-ci.mjs` enumerates test files rather
 than relying on shell wildcard expansion. It rejects missing/ambiguous TAP
 counts, zero tests, cancellations, failures and all skips, and limits execution
-to fifteen minutes. Its failure artifact contains only runtime, commit,
-selection, status and counts, never TAP output, traces or screenshots.
+to fifteen minutes. A private reporter also requires actual test cases in every
+selected file: Node's synthetic passing test for an empty module is not execution
+evidence. Todo cases fail too. File attribution uses real paths (including symlinked
+temp roots and Windows case-insensitivity). Its failure artifact contains only
+runtime, commit, selection, status and counts, never test names/parameters,
+TAP output, traces or screenshots. Existing `test-evidence/summary.json` must
+be archived before another invocation; it is never silently overwritten.
 
 The new upstream Sigil conversion tests remain complete on Linux and are
 explicitly excluded on Windows pending #8. `test_save_convert_contracts.py`
@@ -37,9 +47,9 @@ or supported-emulator policy changes are part of this issue.
 
 Base: `f7abe54e8fbe428aab0eaf5b0c0bfd06fff071c8` (#6 paths on upstream
 `e3705259`), adapted from the reviewed #249 infrastructure at `29e4ec3`.
-The current manifest contains **86 engine files** (74 selected on Windows,
-12 explicitly excluded) and **24 backend files / 214 cases** (23 files / 213
-cases selected on Windows). Linux runs the complete inventory. These are file,
+At that historical base the manifest contained **86 engine files** (74 selected
+on Windows, 12 explicitly excluded) and **24 backend files / 214 cases** (23 files
+/ 213 cases selected on Windows). Linux runs the complete inventory. These are file,
 unittest-case and custom-harness counts, not interchangeable assertion totals.
 
 Upstream `process-locks.yml` is retained byte-for-byte alongside the new
@@ -60,20 +70,31 @@ Install the editable engine and backend test dependencies into the chosen Python
 python -m pip install -e engine
 python -m pip install -e "app[test]"
 python -m unittest discover -s scripts/tests -v
-python engine/tests/run.py
-python engine/tests/run.py keys eden
-python scripts/test_backend.py
+python engine/tests/run.py --native
+python engine/tests/run.py --native keys eden
+python scripts/test_backend.py --native
 ```
 
 The engine runner uses exactly `sys.executable`, invokes every standalone file
 in its own process with `engine/` as cwd, and uses OR-ed literal filename
 substrings. `LUDO_TEST_PYTHON=/path/to/python engine/tests/run.sh keys eden` keeps
-the existing Bash interpreter/dependency selection. With already installed deps
-it works offline; if none of the candidate interpreters has dependencies, Bash
+the existing Bash interpreter/dependency selection and applies `--native`.
+With already installed deps it works offline; if none of the candidate
+interpreters has dependencies, Bash
 reuses or creates `engine/.venv-tests` as before. The Python entrypoint never
 invokes pip or substitutes an interpreter. Empty selection/configuration errors
 exit 2, child/test/zero-test/skip failures exit 1, all selected files passing exits
 0. The default per-script timeout is 300 seconds (`--timeout` overrides it).
+Timeouts must be positive and finite. On POSIX the runner terminates its owned
+process group even after a successful parent exit. On Windows a Python wrapper
+joins a kill-on-close job before spawning the test; descendants cannot race job
+assignment. The runner retains the job handle, terminates the tree and waits
+for zero active processes before deleting fixtures, so sharing violations do
+not race asynchronous termination. The wrapper closes its own handle after
+joining, leaving the runner's last handle to enforce kill-on-close if the runner
+exits abruptly. These are test-process cleanup rules, not a product
+background/tray/service lifetime policy. Windows job execution still
+requires native evidence.
 
 `test_activity_actions.py` formerly only defined pytest functions and did no
 work under the standalone runner. Its unittest entrypoint now executes both
@@ -81,8 +102,10 @@ contracts. Existing engine `ok` lines, unittest cases and completion markers are
 reported separately: they are not interchangeable assertion counts. A silent
 zero-exit script fails. Standalone `skip`/`SKIP` lines also fail the gate (including a missing 7z binary
 in the Linux Cemu fixture). Backend runs real pytest, parses its private JUnit
-counts and rejects zero tests or unexpected skips. A private pytest plugin also
-records collected/executed counts by each item's resolved file path, so an empty
+counts and rejects zero tests or unexpected skips. Swallowed unittest failures
+also fail even when a later check prints `ok` and the script exits zero.
+A private pytest plugin also records collected/executed counts by each item's
+resolved file path, so an empty
 selected file cannot borrow a passing sibling's tests. Parametrized, class and
 unittest cases retain normal single-process pytest collection. Actual test
 errors/skips take precedence over the per-file zero-test diagnosis.
@@ -91,10 +114,11 @@ errors/skips take precedence over the per-file zero-test diagnosis.
 
 `scripts/test-platforms.json` accounts for every engine/backend `test_*.py`,
 including nested files. Adding, deleting or classifying a file twice fails
-validation. A Windows exclusion requires a file name, concrete reason and fork
+validation. A platform exclusion requires a file name, concrete reason and fork
 issue URL. Every exclusion is printed and included in the structural report;
-selecting only excluded files is an error. `--native` applies those exclusions
-on Windows; Linux always executes every file. Without `--native`, even excluded
+selecting only excluded files is an error. `--native` applies fourteen engine
+and one backend exclusion on Windows, and two engine exclusions on macOS;
+Linux always executes every file. Without `--native`, even excluded
 files execute, which supports remediation/probing. This manifest does not
 suppress individual unexpected skips or turn failures into passes.
 
@@ -104,8 +128,10 @@ typecheck. The current browser matrix also runs Windows; Windows packaged UI acc
 remains in [F5-04](https://github.com/bayramog/ludo/issues/243).
 
 The runner's three Bash compatibility/bootstrap tests are POSIX-only and
-visibly skipped on Windows: Windows invokes Python directly. Its other thirty-one
-negative/execution and fixture contracts execute on both OSes. Tracking: [F1-06](https://github.com/bayramog/ludo/issues/11).
+visibly skipped on Windows: Windows invokes Python directly. Its other thirty-six
+negative/execution and fixture contracts are selected on both OSes. The current
+39-contract suite passed on macOS; native Windows execution of the new job-object
+cleanup remains unverified. Tracking: [F1-06](https://github.com/bayramog/ludo/issues/11).
 
 ## Isolation and failure evidence
 
@@ -120,17 +146,28 @@ fixtures or loopback servers; CI does not receive RomM credentials or libraries.
 256 KiB). Reusing a report directory is rejected to prevent stale evidence.
 The report records commit, OS/Python versions, selection, exclusions, per-file
 status/counts (including per-backend-file collection/execution), exit codes,
-timeouts, elapsed time and at most twelve traceback
-file/line locations per failed group. It does not contain raw output, exception
+timeouts and elapsed time. Traceback filenames are omitted: even a basename can
+contain a fixture/account value. It does not contain raw output, exception
 messages, environment, JUnit XML, settings, keys or profile contents. Raw child
 output is bounded to its last 64 KiB on failure in the job console. Failure
 artifact uploads select only these JSON summaries and expire after seven days.
+Workflow failure receipts record individual install/runner/build/test outcomes,
+so a regression-contract or pre-test failure is not represented by unrelated
+passing suites. Desktop also measures Playwright and Chromium versions after
+installation.
 
 Negative contracts exercise actual subprocesses, silent/empty/unittest-zero
 runs, failing exit codes, unexpected skips, timeout/spawn failures, missing
 JUnit, manifest drift and bounded evidence that excludes a synthetic secret.
+Desktop regressions execute real empty/passing/skipped/todo fixture modules and
+prove timeout and signal-handler cleanup. The Windows signal-handler fixture
+injects a Node signal event via IPC because TerminateProcess does not deliver
+POSIX SIGTERM; it is not native Windows console-cancellation evidence.
 
 ## Historical native evidence from the earlier branch
+
+The following ported run claims were not independently reverified in this
+review. They are historical references, not acceptance receipts for these commits.
 
 [The initial full native probe](https://github.com/bayramog/ludo/actions/runs/45138655061)
 at `30e342e` selected all 83 then-existing engine files and all 214 backend cases

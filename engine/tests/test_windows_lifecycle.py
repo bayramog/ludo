@@ -20,7 +20,7 @@ class WindowsLifecycle(unittest.TestCase):
                      (11, 'EDEN.EXE', 'running'), (12, 'Cemu.exe', 'sleeping'),
                      (13, 'eden-helper.exe', 'running'), (14, None, 'running'),
                      (15, 'eden.exe', psutil.STATUS_ZOMBIE)]]
-        with patch.object(emu, 'os', SimpleNamespace(name='nt')), \
+        with patch.object(emu, 'os', SimpleNamespace(name='nt', getpid=lambda: -1)), \
                 patch.object(psutil, 'process_iter', return_value=procs), \
                 patch('os.kill') as kill:
             self.assertEqual(emu.eden_pids(), [11])

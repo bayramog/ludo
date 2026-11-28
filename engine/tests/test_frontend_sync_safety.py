@@ -50,8 +50,9 @@ class FrontendSafetyTests(unittest.TestCase):
             kernelbase=SimpleNamespace(QueryInterruptTime=total,
                                        QueryUnbiasedInterruptTime=awake),
             ntdll=SimpleNamespace(NtQuerySystemInformation=boot))
-        with patch.object(sys, 'platform', 'win32'), patch.object(
-                ctypes, 'windll', api, create=True):
+        with patch.object(play_sessions, 'os', SimpleNamespace(name='nt')), patch.object(
+                ctypes, 'WinDLL', side_effect=lambda name, **kw:
+                api.ntdll if name == 'ntdll' else api.kernelbase, create=True):
             self.assertEqual(play_sessions.suspended_seconds(), 60)
             self.assertEqual(play_sessions.boot_id(), str(guid))
             api.kernelbase.QueryUnbiasedInterruptTime = lambda ptr: 0
@@ -59,11 +60,11 @@ class FrontendSafetyTests(unittest.TestCase):
             self.assertIsNone(play_sessions.suspended_seconds())
             self.assertIsNone(play_sessions.boot_id())
 
-    @unittest.skipUnless(sys.platform == 'win32', 'native Windows clock APIs')
-    def test_native_windows_clock_apis(self):
-        self.assertGreaterEqual(play_sessions.suspended_seconds(), 0)
-        self.assertEqual(play_sessions.boot_id(), play_sessions.boot_id())
-        self.assertIsNotNone(play_sessions.boot_id())
+    if sys.platform == 'win32':
+        def test_native_windows_clock_apis(self):
+            self.assertGreaterEqual(play_sessions.suspended_seconds(), 0)
+            self.assertEqual(play_sessions.boot_id(), play_sessions.boot_id())
+            self.assertIsNotNone(play_sessions.boot_id())
 
     def test_windows_process_names_and_renamed_core(self):
         manager = AutoSyncManager.__new__(AutoSyncManager)
@@ -121,7 +122,8 @@ class FrontendSafetyTests(unittest.TestCase):
             SimpleNamespace(info={'pid': 102, 'name': 'eden.exe', 'status': 'dead'}),
             SimpleNamespace(info={'pid': 103, 'name': None, 'status': 'running'}),
         ]
-        with patch.object(sys, 'platform', 'win32'), patch('os.kill') as kill:
+        with patch.object(emulator_saves, 'os', SimpleNamespace(name='nt', getpid=lambda: -1)), \
+                patch('os.kill') as kill:
             with patch('psutil.process_iter', return_value=procs):
                 self.assertEqual(emulator_saves.eden_pids(), [100])
                 self.assertTrue(emulator_saves.cemu_is_running())
@@ -217,11 +219,11 @@ class FrontendSafetyTests(unittest.TestCase):
             self.assertIn('disk full', result['error'])
             self.assertEqual(dest.read_bytes(), b'local')
             self.assertEqual(backup.read_bytes(), b'previous backup')
-            self.assertEqual(set(dest.parent.iterdir()), {dest, backup})
+            self.assertEqual({p for p in dest.parent.iterdir() if p.suffix != '.lock'}, {dest, backup})
             result = retroarch.restore_save_version(client, {}, {'id': 1}, 'saves')
             self.assertTrue(result['success'])
             self.assertEqual(dest.read_bytes(), b'remote')
-            self.assertEqual(dest.with_suffix('.srm.backup').read_bytes(), b'local')
+            self.assertEqual(next(dest.parent.glob('*.backup-*')).read_bytes(), b'local')
 
     def test_restore_sharing_violation_preserves_data_and_retries(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -245,7 +247,7 @@ class FrontendSafetyTests(unittest.TestCase):
             self.assertFalse(result['success'])
             self.assertIn('sharing violation', result['error'])
             self.assertEqual(dest.read_bytes(), b'local')
-            self.assertEqual(dest.with_suffix('.srm.backup').read_bytes(), b'local')
+            self.assertEqual(next(dest.parent.glob('*.backup-*')).read_bytes(), b'local')
             self.assertEqual(list(dest.parent.glob('*.restore-part')), [])
             self.assertTrue(retroarch.restore_save_version(client, {}, {'id': 1}, 'saves')['success'])
             self.assertEqual(dest.read_bytes(), b'remote')
@@ -264,7 +266,7 @@ class FrontendSafetyTests(unittest.TestCase):
             result = retroarch.restore_save_version(client, {}, {'id': 1}, 'saves', as_copy=True)
             self.assertFalse(result['success'])
             self.assertEqual(dest.read_bytes(), b'existing slot')
-            self.assertEqual(set(dest.parent.iterdir()), {dest})
+            self.assertEqual({p for p in dest.parent.iterdir() if p.suffix != '.lock'}, {dest})
 
     def test_restore_started_during_backup_preserves_destination(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -272,18 +274,18 @@ class FrontendSafetyTests(unittest.TestCase):
             dest.write_bytes(b'local')
             retroarch = RetroArchInterface.__new__(RetroArchInterface)
             retroarch.resolve_restore_dest = lambda *a, **k: (dest.parent, dest.name)
-            retroarch.emulator_process_running = Mock(side_effect=[False, False, True])
+            retroarch.emulator_process_running = Mock(side_effect=[False, False, False, True])
             client = Mock()
             client.download_save_by_id.side_effect = lambda sid, kind, path, **kw: (
                 path.write_bytes(b'remote') > 0)
             result = retroarch.restore_save_version(client, {}, {'id': 1}, 'saves')
             self.assertFalse(result['success'])
-            self.assertIn('started', result['error'])
+            self.assertIn('running', result['error'])
             self.assertEqual(dest.read_bytes(), b'local')
-            self.assertEqual(dest.with_suffix('.srm.backup').read_bytes(), b'local')
+            self.assertEqual(next(dest.parent.glob('*.backup-*')).read_bytes(), b'local')
             self.assertEqual(list(dest.parent.glob('*.restore-part')), [])
 
-    def test_copy_state_requires_a_free_slot_case_insensitively(self):
+    def test_copy_state_case_insensitive_inventory_keeps_slots_above_nine(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             retroarch = RetroArchInterface.__new__(RetroArchInterface)
@@ -292,12 +294,10 @@ class FrontendSafetyTests(unittest.TestCase):
             retroarch.get_save_files = lambda: {'states': [
                 {'name': f'GAME.STATE{n}', 'path': str(root / f'GAME.STATE{n}')}
                 for n in range(1, 10)]}
-            client = Mock()
-            result = retroarch.restore_save_version(client, {}, {
+            dest, name = retroarch.resolve_restore_dest({}, {
                 'id': 1, 'file_name': 'Game.state'}, 'states',
                 as_copy=True, default_dir=root)
-            self.assertFalse(result['success'])
-            client.download_save_by_id.assert_not_called()
+            self.assertEqual((dest, name), (root, 'Game.state10'))
             self.assertEqual(list(root.iterdir()), [])
 
     def test_channel_failed_publish_cleans_staging_and_retries(self):
@@ -317,7 +317,9 @@ class FrontendSafetyTests(unittest.TestCase):
             self.assertEqual(result.kind, 'failed')
             self.assertEqual(path.read_bytes(), b'local')
             self.assertEqual(unrelated.read_bytes(), b'another writer')
-            self.assertEqual(set(path.parent.iterdir()), {path, unrelated})
+            self.assertEqual({p for p in path.parent.iterdir()
+                              if p.suffix != '.lock' and '.backup-' not in p.name}, {path, unrelated})
+            self.assertEqual([p.read_bytes() for p in path.parent.glob('*.backup-*')], [b'local'])
             sync.finish_download.assert_not_called()
             self.assertEqual(manager._write_channel_download(sync, 1, path, outcome).kind, 'downloaded')
             self.assertEqual(path.read_bytes(), b'remote')
@@ -337,7 +339,7 @@ class FrontendSafetyTests(unittest.TestCase):
                 'content_hash': 'same', 'download_path': '/state',
                 'screenshot': {'download_path': '/png'}}}}}
             self.assertFalse(manager._write_channel_states(sync, {}, states, snapshot, False))
-            self.assertEqual(set(path.parent.iterdir()), {path})
+            self.assertEqual({p for p in path.parent.iterdir() if p.suffix != '.lock'}, {path})
             self.assertEqual(path.read_bytes(), b'local')
             manager.is_retroarch_running = lambda: False
             self.assertTrue(manager._write_channel_states(sync, {}, states, snapshot, False))
@@ -359,7 +361,9 @@ class FrontendSafetyTests(unittest.TestCase):
             with patch.object(sync_core.os, 'replace', side_effect=PermissionError('locked')):
                 self.assertFalse(manager._write_channel_states(sync, {}, states, snapshot, True))
             self.assertEqual(path.read_bytes(), b'local')
-            self.assertEqual(set(path.parent.iterdir()), {path})
+            self.assertEqual({p for p in path.parent.iterdir()
+                              if p.suffix != '.lock' and '.backup-' not in p.name}, {path})
+            self.assertEqual([p.read_bytes() for p in path.parent.glob('*.backup-*')], [b'local'])
             self.assertTrue(manager._write_channel_states(sync, {}, states, snapshot, True))
             self.assertEqual(path.read_bytes(), b'remote')
 
