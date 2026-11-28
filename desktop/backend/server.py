@@ -47,7 +47,7 @@ _profiles.mark_used(_profiles.launch["id"])
 
 import ludo_app.backend  # noqa: E402
 from ludo_app.backend import LudoBackend  # noqa: E402
-from ludo_app.host import HostProfile, read_package_version  # noqa: E402
+from ludo_app.host import desktop_host, read_package_version, read_update_distribution  # noqa: E402
 
 DESKTOP_DIR = Path(__file__).resolve().parents[1]
 
@@ -59,13 +59,16 @@ DESKTOP_DIR = Path(__file__).resolve().parents[1]
 # The AppImage is built once per architecture, and the bundled interpreter
 # is that architecture's, so its machine names the asset to update from.
 # x86_64 keeps the name every existing install already looks for.
-DESKTOP_ARCH = {"amd64": "x86_64", "arm64": "aarch64"}.get(
-    platform.machine().lower(), platform.machine().lower())
-DESKTOP_HOST = HostProfile(
+_distribution_file = DESKTOP_DIR / "update-distribution.json"
+_distribution = None
+if platform.system() == "Windows":
+    _distribution = read_update_distribution(
+        _distribution_file, read_package_version(DESKTOP_DIR / "package.json"))
+DESKTOP_HOST = desktop_host(
     version=read_package_version(DESKTOP_DIR / "package.json"),
-    asset_suffix=f"-{DESKTOP_ARCH}.AppImage",
-    download_dir=Path.home() / ".config" / "ludo" / "updates",
-    name="desktop",
+    download_dir=_paths.machine_dir() / "updates",
+    system=platform.system(), machine=platform.machine(),
+    distribution=_distribution,
 )
 
 STATIC_ROOT = Path(__file__).resolve().parent.parent / "dist"

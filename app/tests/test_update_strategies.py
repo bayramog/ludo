@@ -1,0 +1,376 @@
+"""Offline release fixtures; no GitHub or installed user data is contacted."""
+import hashlib
+import json
+from pathlib import Path
+import struct
+
+import pytest
+import requests
+
+from ludo_app import backend as mod
+from ludo_app.host import HostProfile, desktop_host, read_update_distribution
+from ludo_app.updates import backup_state, sha256_file
+
+
+def pe(machine=0x14C, magic=0x10B):
+    # NSIS uses an x86 bootstrap even when its packaged payload is x64.
+    header = bytearray(64)
+    header[:2] = b"MZ"
+    struct.pack_into("<I", header, 60, 64)
+    return bytes(header) + b"PE\0\0" + struct.pack("<H", machine) + bytes(18) + struct.pack("<H", magic)
+
+
+def release(version="1.1.0", suffix="-windows-x64-setup.exe", body=None,
+            repository="bayramog/ludo"):
+    name = f"Ludo-v{version}{suffix}"
+    return {"tag_name": f"v{version}", "prerelease": "-" in version, "assets": [{
+        "name": name,
+        "browser_download_url": f"https://github.com/{repository}/releases/download/v{version}/{name}",
+        "url": f"https://api.github.com/repos/{repository}/releases/assets/12",
+        "digest": "sha256:" + hashlib.sha256(body if body is not None else pe()).hexdigest(),
+    }]}
+
+
+@pytest.fixture
+async def hosts(tmp_path):
+    instances = []
+
+    def make(strategy="windows-installer", version="1.0.0"):
+        suffix = {"windows-installer": "-windows-x64-setup.exe",
+                  "manual": "-windows-x64-portable.zip", "decky": "-decky.zip",
+                  "appimage": "-x86_64.AppImage"}[strategy]
+        instance = mod.LudoBackend(host=HostProfile(
+            version, suffix, tmp_path / "updates", "test", update_strategy=strategy))
+        instances.append(instance)
+        return instance
+    yield make
+    for instance in instances:
+        await instance._unload()
+
+
+@pytest.fixture
+def github(monkeypatch):
+    state = {"releases": [release()], "body": pe(), "requests": []}
+    monkeypatch.setattr(mod, "release_token", lambda: None)
+
+    class Response:
+        status_code = 200
+        def raise_for_status(self):
+            if state.get("error"):
+                raise state["error"]
+        def json(self):
+            return state["releases"]
+        def __enter__(self):
+            self.raise_for_status()
+            return self
+        def __exit__(self, *args):
+            return False
+        def iter_content(self, chunk_size):
+            yield state["body"]
+            if state.get("truncated"):
+                raise requests.exceptions.ChunkedEncodingError("fixture truncated")
+
+    def get(url, **kwargs):
+        state["requests"].append(url)
+        assert url.startswith(("https://api.github.com/repos/bayramog/ludo/",
+                               "https://github.com/bayramog/ludo/"))
+        return Response()
+    monkeypatch.setattr(requests, "get", get)
+    return state
+
+
+@pytest.mark.parametrize("system,machine,distribution,strategy,suffix", [
+    ("Windows", "AMD64", "nsis", "windows-installer", "-windows-x64-setup.exe"),
+    ("Windows", "x86_64", "portable", "manual", "-windows-x64-portable.zip"),
+    ("Windows", "AMD64", None, "disabled", ""),
+    ("Windows", "AMD64", "unknown", "disabled", ""),
+    ("Windows", "ARM64", "nsis", "disabled", ""),
+    ("Linux", "x86_64", None, "appimage", "-x86_64.AppImage"),
+    ("Linux", "aarch64", None, "appimage", "-aarch64.AppImage"),
+    ("Darwin", "arm64", None, "disabled", ""),
+])
+def test_distribution_and_architecture_select_strategy(tmp_path, system, machine,
+                                                        distribution, strategy, suffix):
+    host = desktop_host("v1.0.0", tmp_path, system, machine, distribution)
+    assert (host.update_strategy, host.asset_suffix) == (strategy, suffix)
+    assert host.release_repository == "bayramog/ludo"
+
+
+@pytest.mark.parametrize("distribution", ["nsis", "portable"])
+def test_distribution_marker_preserves_packaged_version_identity(tmp_path, distribution):
+    marker = tmp_path / "\u00c7a\u011fr\u0131 path" / "update-distribution.json"
+    assert read_update_distribution(marker, "1.0.0") is None
+    marker.parent.mkdir()
+    marker.write_text(json.dumps({"version": "1.0.0", "distribution": distribution}), encoding="utf-8")
+    assert read_update_distribution(marker, "1.0.0") == distribution
+    with pytest.raises(ValueError, match="metadata"):
+        read_update_distribution(marker, "0.9.0")
+
+
+@pytest.mark.parametrize("value", ['{"version":"1.0.0","distribution":"unknown"}',
+                                  '[]', '{broken'])
+def test_invalid_distribution_marker_fails_explicitly(tmp_path, value):
+    marker = tmp_path / "update-distribution.json"
+    marker.write_text(value, encoding="utf-8")
+    with pytest.raises(ValueError):
+        read_update_distribution(marker, "1.0.0")
+
+
+async def test_fork_offer_carries_version_strategy_and_provenance(hosts, github):
+    result = await hosts().check_for_update("stable")
+    assert result["success"] and result["available"]
+    assert (result["current"], result["latest"], result["strategy"], result["repository"]) == (
+        "1.0.0", "1.1.0", "windows-installer", "bayramog/ludo")
+    assert result["digest"].startswith("sha256:")
+    assert result["release_page"] == "https://github.com/bayramog/ludo/releases/tag/v1.1.0"
+
+
+@pytest.mark.parametrize("mutation", ["upstream-public", "upstream-api", "query", "wrong-version", "no-digest"])
+async def test_invalid_provenance_never_becomes_downloadable(hosts, github, mutation):
+    artifact = github["releases"][0]["assets"][0]
+    if mutation == "upstream-public":
+        artifact["browser_download_url"] = artifact["browser_download_url"].replace("bayramog", "rommapp")
+    elif mutation == "upstream-api":
+        artifact["url"] = artifact["url"].replace("bayramog", "rommapp")
+    elif mutation == "query":
+        artifact["browser_download_url"] += "?redirect=upstream"
+    elif mutation == "wrong-version":
+        artifact["name"] = "Ludo-v9.0.0-windows-x64-setup.exe"
+        artifact["browser_download_url"] = "https://github.com/bayramog/ludo/releases/download/v1.1.0/" + artifact["name"]
+    else:
+        artifact.pop("digest")
+    instance = hosts()
+    result = await instance.check_for_update("beta")
+    assert not result["success"] and not result["available"]
+    assert instance._update_offers == {}
+
+
+async def test_caller_cannot_override_platform_or_download_arbitrary_url(hosts, github):
+    instance = hosts()
+    result = await instance.check_for_update("stable", "-x86_64.AppImage")
+    assert not result["success"] and not github["requests"]
+    for url in ("https://github.com/rommapp/ludo/releases/download/v1.1.0/file.exe",
+                "https://github.com/bayramog/ludo/releases/download/v1.1.0/file.AppImage"):
+        assert not (await instance.download_update(url, "file.exe"))["success"]
+    assert not github["requests"]
+
+
+async def test_other_platform_only_release_is_not_offered(hosts, github):
+    github["releases"] = [release(suffix="-x86_64.AppImage"),
+                          release(suffix="-windows-arm64-setup.exe")]
+    result = await hosts().check_for_update("stable")
+    assert result["success"] and not result["available"]
+
+
+@pytest.mark.parametrize("channel,current,latest,available", [
+    ("stable", "1.0.0", "1.1.0", True),
+    ("beta", "1.1.0-beta.9", "1.1.0", True),
+    ("beta", "1.0.0-beta.9", "1.1.0", True),
+    ("stable", "1.1.0", "1.1.0", False),
+    ("stable", "1.2.0", "1.1.0", False),
+])
+async def test_version_transitions_are_monotonic(hosts, github, channel, current, latest, available):
+    github["releases"] = [release("1.0.0"), release("1.1.0-beta.9"),
+                          release("1.1.0-beta.10"), release("1.1.0")]
+    result = await hosts(version=current).check_for_update(channel)
+    assert result["success"] and result["latest"] == latest
+    assert result["available"] is available
+
+
+async def test_beta_numeric_order_and_invalid_version(hosts, github):
+    github["releases"] = [release("1.1.0-beta.9"), release("1.1.0-beta.10"),
+                          release("not-a-version")]
+    result = await hosts().check_for_update("beta")
+    assert result["latest"] == "1.1.0-beta.10"
+
+
+async def test_offline_check_invalidates_stale_download_offer(hosts, github):
+    instance = hosts()
+    offer = await instance.check_for_update("beta")
+    github["error"] = requests.ConnectionError("fixture offline")
+    result = await instance.check_for_update("beta")
+    assert not result["success"] and result["repository"] == "bayramog/ludo"
+    assert not instance._update_offers
+    count = len(github["requests"])
+    assert not (await instance.download_update(offer["url"], offer["asset_name"]))["success"]
+    assert len(github["requests"]) == count
+
+
+async def test_draft_and_missing_platform_do_not_outrank_complete_release(hosts, github):
+    draft = {**release("9.0.0"), "draft": True}
+    github["releases"] = [draft, release("8.0.0", suffix="-aarch64.AppImage"), release("1.1.0")]
+    assert (await hosts().check_for_update("beta"))["latest"] == "1.1.0"
+
+
+@pytest.mark.parametrize("failure", ["offline", "http", "hash", "html", "arm", "truncated"])
+async def test_failed_download_preserves_previous_artifact_and_user_data(hosts, github, tmp_path, failure):
+    instance = hosts()
+    if failure == "html":
+        github["body"] = b"<html>not an installer</html>"
+    elif failure == "arm":
+        github["body"] = pe(0xAA64, 0x20B)
+    if failure in {"html", "arm"}:
+        github["releases"] = [release(body=github["body"])]
+    offer = await instance.check_for_update("stable")
+    dest = instance._host.download_dir / offer["asset_name"]
+    dest.parent.mkdir()
+    dest.write_bytes(b"previous artifact")
+    settings = tmp_path / "settings.ini"
+    settings.write_bytes(b"user-selected-rom-and-save-paths")
+    if failure == "offline":
+        github["error"] = requests.ConnectionError("offline")
+    elif failure == "http":
+        github["error"] = requests.HTTPError("503")
+    elif failure == "hash":
+        github["body"] += b"changed"
+    elif failure == "truncated":
+        github["truncated"] = True
+    result = await instance.download_update(offer["url"], offer["asset_name"])
+    assert not result["success"]
+    assert dest.read_bytes() == b"previous artifact"
+    assert settings.read_bytes() == b"user-selected-rom-and-save-paths"
+    assert list(dest.parent.iterdir()) == [dest]
+    assert instance._verified_updates == {}
+
+
+async def test_installer_handoff_backs_up_state_without_claiming_installed_version(
+        hosts, github, tmp_path, monkeypatch):
+    instance = hosts()
+    state = tmp_path / "machine"
+    (state / "profiles" / "person").mkdir(parents=True)
+    settings = state / "profiles" / "person" / "settings.ini"
+    settings.write_text("roms=D:\\Games\nsaves=E:\\Saves", encoding="utf-8")
+    monkeypatch.setattr(mod._paths, "machine_dir", lambda: state)
+    monkeypatch.setattr("platform.system", lambda: "Windows")
+    calls = []
+    instance._detach_sync = lambda: (lambda: calls.append("stop"))
+    monkeypatch.setattr(mod.subprocess, "Popen", lambda args, **kw: calls.append((args, kw)))
+    offer = await instance.check_for_update("stable")
+    download = await instance.download_update(offer["url"], offer["asset_name"])
+    result = await instance.apply_update(download["path"])
+    assert result["success"] and result["installer_started"]
+    assert "restart_required" not in result
+    assert await instance.get_plugin_version() == "1.0.0"
+    snapshot = Path(result["backup_path"])
+    assert (snapshot / "state" / "profiles" / "person" / "settings.ini").read_bytes() == settings.read_bytes()
+    provenance = json.loads((snapshot / "provenance.json").read_text())
+    assert (provenance["current"], provenance["target"], provenance["repository"]) == (
+        "1.0.0", "1.1.0", "bayramog/ludo")
+    assert provenance["sha256"] == download["sha256"]
+    assert calls == ["stop", ([download["path"]], {"shell": False})]
+    assert not (await instance.apply_update(download["path"]))["success"]
+    assert calls == ["stop", ([download["path"]], {"shell": False})]
+    assert settings.read_text() == "roms=D:\\Games\nsaves=E:\\Saves"
+
+
+@pytest.mark.parametrize("failure", ["tamper", "backup", "spawn"])
+async def test_installer_failure_never_changes_data_or_version(hosts, github, tmp_path, monkeypatch, failure):
+    instance = hosts()
+    state = tmp_path / "machine"
+    state.mkdir()
+    settings = state / "settings.ini"
+    settings.write_bytes(b"original")
+    monkeypatch.setattr(mod._paths, "machine_dir", lambda: state)
+    monkeypatch.setattr("platform.system", lambda: "Windows")
+    instance._detach_sync = lambda: (lambda: None)
+    calls = []
+
+    def spawn(*args, **kwargs):
+        if failure == "spawn":
+            raise OSError("installer failed to start")
+        calls.append(args)
+    monkeypatch.setattr(mod.subprocess, "Popen", spawn)
+    offer = await instance.check_for_update("stable")
+    download = await instance.download_update(offer["url"], offer["asset_name"])
+    if failure == "tamper":
+        Path(download["path"]).write_bytes(pe() + b"tampered")
+    elif failure == "backup":
+        def failed_backup(*args):
+            raise OSError("disk full")
+        monkeypatch.setattr(mod, "backup_state", failed_backup)
+    result = await instance.apply_update(download["path"])
+    assert not result["success"] and not calls
+    assert settings.read_bytes() == b"original"
+    assert await instance.get_plugin_version() == "1.0.0"
+
+
+async def test_manual_portable_never_downloads_or_applies(hosts, github):
+    github["releases"] = [release(suffix="-windows-x64-portable.zip")]
+    instance = hosts("manual")
+    offer = await instance.check_for_update("stable")
+    assert offer["success"] and offer["available"] and offer["strategy"] == "manual"
+    count = len(github["requests"])
+    assert not (await instance.download_update(offer["url"], offer["asset_name"]))["success"]
+    assert not (await instance.apply_update("anything.exe"))["success"]
+    assert not (await instance.apply_appimage_update("anything.AppImage"))["success"]
+    assert len(github["requests"]) == count
+
+
+def test_backup_failed_write_recovery_and_manual_rollback(tmp_path, monkeypatch):
+    state = tmp_path / "machine"
+    (state / "updates" / "backups").mkdir(parents=True)
+    (state / "settings.ini").write_bytes(b"original paths")
+    (state / "updates" / "artifact.exe").write_bytes(b"do not copy")
+    (state / "runtime.lock").write_bytes(b"transient lock")
+    (state / "profiles" / "updates").mkdir(parents=True)
+    (state / "profiles" / "updates" / "settings.ini").write_bytes(b"profile named updates")
+    backups = state / "updates" / "backups"
+    original = mod.shutil.copytree
+
+    def broken_copy(source, dest, **kwargs):
+        Path(dest).mkdir()
+        (Path(dest) / "partial").write_bytes(b"partial")
+        raise OSError("fixture disk full")
+    monkeypatch.setattr(mod.shutil, "copytree", broken_copy)
+    with pytest.raises(OSError, match="disk full"):
+        backup_state(state, backups, {"current": "1.0.0"})
+    assert list(backups.iterdir()) == []
+    assert (state / "settings.ini").read_bytes() == b"original paths"
+    monkeypatch.setattr(mod.shutil, "copytree", original)
+    snapshot = backup_state(state, backups, {"current": "1.0.0"})
+    assert not (snapshot / "state" / "updates").exists()
+    assert not (snapshot / "state" / "runtime.lock").exists()
+    assert (snapshot / "state" / "profiles" / "updates" / "settings.ini").read_bytes() == b"profile named updates"
+    (state / "settings.ini").write_bytes(b"newer settings")
+    mod.shutil.copy2(snapshot / "state" / "settings.ini", state / "settings.ini")
+    assert (state / "settings.ini").read_bytes() == b"original paths"
+
+
+async def test_appimage_swap_retains_previous_version_and_failure_leaves_target(
+        hosts, tmp_path, monkeypatch):
+    instance = hosts("appimage")
+    elf = b"\x7fELF" + bytes([2, 1, 1]) + bytes(9) + struct.pack("<HH", 2, 0x3E)
+    src, target = tmp_path / "new.AppImage", tmp_path / "Ludo.AppImage"
+    src.write_bytes(elf + b"new-version")
+    target.write_bytes(elf + b"old-version")
+    monkeypatch.setenv("APPIMAGE", str(target))
+    monkeypatch.setattr("platform.machine", lambda: "x86_64")
+    instance._verified_updates[str(src)] = {"sha256": sha256_file(src)}
+    backup = target.with_name(target.name + ".previous")
+    backup.write_bytes(b"older complete backup")
+    original_copy = mod.shutil.copy2
+    def fail_backup(source, destination):
+        if source == target:
+            Path(destination).write_bytes(b"partial backup")
+            raise OSError("fixture failed backup")
+        return original_copy(source, destination)
+    monkeypatch.setattr(mod.shutil, "copy2", fail_backup)
+    assert not (await instance.apply_update(str(src)))["success"]
+    assert backup.read_bytes() == b"older complete backup"
+    assert target.read_bytes().endswith(b"old-version")
+    assert not list(tmp_path.glob(".ludo-update-*"))
+    monkeypatch.setattr(mod.shutil, "copy2", original_copy)
+    original = mod.os.replace
+    def fail_replace(*args):
+        raise OSError("fixture failed swap")
+    monkeypatch.setattr(mod.os, "replace", fail_replace)
+    assert not (await instance.apply_update(str(src)))["success"]
+    assert target.read_bytes().endswith(b"old-version")
+    assert src.exists()
+    assert not list(tmp_path.glob(".ludo-update-*"))
+    monkeypatch.setattr(mod.os, "replace", original)
+    result = await instance.apply_update(str(src))
+    assert result["success"] and result["restart_required"]
+    assert Path(result["backup_path"]).read_bytes().endswith(b"old-version")
+    assert target.read_bytes().endswith(b"new-version")
+    assert await instance.get_plugin_version() == "1.0.0"

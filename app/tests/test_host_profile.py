@@ -23,11 +23,11 @@ DESKTOP = HostProfile("1.0.0-beta.7", "-x86_64.AppImage", Path("/tmp/desk-rt"), 
 RELEASES = [
     {"tag_name": "v1.0.0-beta.9", "prerelease": True, "body": "beta notes",
      "assets": [
-         {"name": "ludo-1.0.0-beta.9-decky.zip", "browser_download_url": "u/zip"},
-         {"name": "Ludo-1.0.0-beta.9-x86_64.AppImage", "browser_download_url": "u/img"},
+         {"name": "ludo-1.0.0-beta.9-decky.zip", "browser_download_url": "https://github.com/bayramog/ludo/releases/download/v1.0.0-beta.9/ludo-1.0.0-beta.9-decky.zip"},
+         {"name": "Ludo-1.0.0-beta.9-x86_64.AppImage", "browser_download_url": "https://github.com/bayramog/ludo/releases/download/v1.0.0-beta.9/Ludo-1.0.0-beta.9-x86_64.AppImage"},
      ]},
     {"tag_name": "v0.9.0", "prerelease": False, "body": "stable notes",
-     "assets": [{"name": "ludo-0.9.0-decky.zip", "browser_download_url": "u/zip9"}]},
+     "assets": [{"name": "ludo-0.9.0-decky.zip", "browser_download_url": "https://github.com/bayramog/ludo/releases/download/v0.9.0/ludo-0.9.0-decky.zip"}]},
 ]
 
 

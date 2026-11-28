@@ -14,6 +14,8 @@ import struct
 import pytest
 
 from ludo_app import backend
+from ludo_app.host import HostProfile
+from ludo_app.updates import sha256_file
 
 RELEASE = {"tag_name": "v1.1.0", "prerelease": False, "assets": [
     {"name": "Ludo-v1.1.0-decky.zip"},
@@ -48,8 +50,8 @@ X86_64, AARCH64 = 0x3E, 0xB7
     ("arm64", AARCH64, True),       # ...and macOS's
     ("x86_64", AARCH64, False),
     ("aarch64", X86_64, False),
-    ("riscv64", X86_64, True),      # no AppImage for this machine: not judged
-    ("aarch64", 0xF3, True),        # unknown e_machine: not judged
+    ("riscv64", X86_64, False),
+    ("aarch64", 0xF3, False),
 ])
 def test_elf_arch_mismatch(monkeypatch, here, built_for, ok):
     monkeypatch.setattr("platform.machine", lambda: here)
@@ -62,6 +64,12 @@ def test_big_endian_header_is_read_in_its_own_byte_order(monkeypatch):
     assert backend._elf_arch_mismatch(elf(X86_64, little=False))
 
 
+@pytest.mark.parametrize("header", [b"\x7fELF", elf(X86_64)[:19],
+                                  b"\x7fELF" + bytes(16)])
+def test_invalid_elf_header_is_rejected(header):
+    assert backend._elf_arch_mismatch(header)
+
+
 def test_wrong_arch_update_leaves_the_install_alone(monkeypatch, tmp_path):
     installed = tmp_path / "Ludo.AppImage"
     installed.write_bytes(elf(AARCH64) + b"current build")
@@ -70,7 +78,8 @@ def test_wrong_arch_update_leaves_the_install_alone(monkeypatch, tmp_path):
     monkeypatch.setenv("APPIMAGE", str(installed))
     monkeypatch.setattr("platform.machine", lambda: "aarch64")
 
-    be = backend.LudoBackend.__new__(backend.LudoBackend)
+    be = backend.LudoBackend(host=HostProfile("1.0.0", "-aarch64.AppImage", tmp_path))
+    be._verified_updates[str(download)] = {'sha256': sha256_file(download)}
     result = asyncio.run(be.apply_appimage_update(str(download)))
 
     assert result["success"] is False

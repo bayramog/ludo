@@ -36,7 +36,8 @@ from romm_sync_engine.process_lock import ProcessLock
 from romm_sync_engine.settings_file import read_settings, write_settings
 from romm_sync_engine.owned_tasks import OwnedTasks
 
-from .host import HostProfile
+from .host import HostProfile, RELEASE_REPOSITORY
+from .updates import backup_state, sha256_file, validate_asset, validate_windows_installer
 from .install_socket import InstallSocket, ScanSocket
 from .release_token import release_token
 
@@ -587,7 +588,7 @@ def _detect_multi_disc(local_path, is_downloaded):
 # ---------------------------------------------------------------------------
 # Version + auto-update
 # ---------------------------------------------------------------------------
-GITHUB_OWNER = "rommapp"
+GITHUB_OWNER = "bayramog"
 GITHUB_REPO = "ludo"
 GITHUB_API = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}"
 
@@ -638,18 +639,21 @@ _ELF_MACHINES = {0x3E: 'x86_64', 0xB7: 'aarch64'}
 def _elf_arch_mismatch(header: bytes):
     """Why an ELF header can't run on this machine, or None if it can.
 
-    Reads e_machine (bytes 18-19, in the byte order EI_DATA names). Anything
-    this can't judge, such as an unknown machine or a short header, is let
-    through: this guards against a wrong-arch update, not every bad file.
+    Reads e_machine (bytes 18-19, in the byte order EI_DATA names).
+    An unrecognised or truncated executable must not replace a working image.
     """
     import platform
-    if len(header) < 20:
-        return None
+    if len(header) < 20 or header[4] != 2 or header[5] not in (1, 2):
+        return 'Downloaded AppImage has an invalid ELF header'
     order = 'little' if header[5] == 1 else 'big'
     built_for = _ELF_MACHINES.get(int.from_bytes(header[18:20], order))
+    if built_for is None:
+        return 'Downloaded AppImage has an unsupported architecture'
     here = platform.machine().lower()
     here = {'amd64': 'x86_64', 'arm64': 'aarch64'}.get(here, here)
-    if built_for and here in _ELF_MACHINES.values() and built_for != here:
+    if here not in _ELF_MACHINES.values():
+        return f'AppImage updates are not supported on {here}'
+    if built_for != here:
         return (f'Downloaded AppImage is built for {built_for}, '
                 f'but this machine is {here}')
     return None
@@ -703,7 +707,12 @@ def _check_rpc_cancel():
         work.check()
 
 
-def _iter_releases(max_pages=5, per_page=100):
+def _release_api(repository=None):
+    return (GITHUB_API if repository in (None, RELEASE_REPOSITORY)
+            else f"https://api.github.com/repos/{repository}")
+
+
+def _iter_releases(max_pages=5, per_page=100, repository=None):
     """Yield non-draft releases, newest pages first.
 
     Paginated because a fast beta cadence can push the newest *stable* release
@@ -715,7 +724,7 @@ def _iter_releases(max_pages=5, per_page=100):
     headers = _api_headers()
     for page in range(1, max_pages + 1):
         _check_rpc_cancel()
-        resp = requests.get(f"{GITHUB_API}/releases", headers=headers,
+        resp = requests.get(f"{_release_api(repository)}/releases", headers=headers,
                             params={'per_page': per_page, 'page': page}, timeout=15)
         if resp.status_code == 404:
             # No releases published yet, or the repo is private (GitHub answers
@@ -737,7 +746,7 @@ def _iter_releases(max_pages=5, per_page=100):
             return
 
 
-def select_release(channel: str, asset_suffix: str):
+def select_release(channel: str, asset_suffix: str, repository=None):
     """Newest release on `channel` that actually carries `asset_suffix`.
 
     Releases lacking the asset are skipped during selection rather than picked
@@ -748,28 +757,10 @@ def select_release(channel: str, asset_suffix: str):
     Suffix is a parameter so other front-ends can reuse this with their own
     artifact naming.
     """
-    import requests
-    if channel == 'stable':
-        # Fast path: GitHub's "latest" is correct whenever it carries the asset.
-        try:
-            _check_rpc_cancel()
-            resp = requests.get(f"{GITHUB_API}/releases/latest",
-                                headers=_api_headers(), timeout=15)
-            resp.raise_for_status()
-            _check_rpc_cancel()
-            rel = resp.json()
-            if _release_asset(rel, asset_suffix):
-                return rel
-            logging.info("[UPDATE] /releases/latest lacks "
-                         f"{asset_suffix}; enumerating releases")
-        except Exception as e:
-            if getattr(getattr(e, 'response', None), 'status_code', None) == 404:
-                logging.info("[UPDATE] no published 'latest' release; enumerating")
-            else:
-                logging.warning(f"[UPDATE] /releases/latest failed ({e}); enumerating")
-
-    candidates = [r for r in _iter_releases()
+    candidates = [r for r in _iter_releases(repository=repository)
                   if (channel == 'beta' or not r.get('prerelease'))
+                  and re.fullmatch(r"v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?",
+                                   r.get('tag_name') or '')
                   and _release_asset(r, asset_suffix)]
     # GitHub's /releases order is NOT newest-first by version — tags sort
     # roughly lexicographically, so v1.7.0-beta.10 lists BELOW beta.9
@@ -781,7 +772,7 @@ def select_release(channel: str, asset_suffix: str):
 
 
 def release_notes_between(channel: str, asset_suffix: str,
-                          current: str, latest: str):
+                          current: str, latest: str, repository=None):
     """Notes of every release an update from `current` to `latest` passes.
 
     [{'version', 'notes'}], newest first: each release on `channel` above
@@ -793,7 +784,7 @@ def release_notes_between(channel: str, asset_suffix: str,
     """
     lo, hi = _version_key(current), _version_key(latest)
     out = []
-    for r in _iter_releases():
+    for r in _iter_releases(repository=repository):
         if channel != 'beta' and r.get('prerelease'):
             continue
         if not _release_asset(r, asset_suffix):
@@ -1092,6 +1083,8 @@ class LudoBackend:
         self._rpc_state_lock = threading.RLock()
         self._auto_sync_handoff = None
         self._update_locks = {}
+        self._update_offers = {}
+        self._verified_updates = {}
         try:
             from romm_sync_engine.sync_core import set_toasts_over_games
             set_toasts_over_games(self._host.name == 'decky')
@@ -5828,7 +5821,8 @@ class LudoBackend:
         overall carrying it (prerelease or stable, whichever is more recent), so
         beta testers always track the leading edge.
         """
-        return select_release(channel, asset_suffix or self._host.asset_suffix)
+        return select_release(channel, asset_suffix or self._host.asset_suffix,
+                              self._host.release_repository)
 
     async def check_for_update(self, channel: str = None,
                                asset_suffix: str = None):
@@ -5840,6 +5834,13 @@ class LudoBackend:
         """
         import requests
         try:
+            self._update_offers.clear()
+            if asset_suffix and asset_suffix != self._host.asset_suffix:
+                raise ValueError("Cannot select another platform's release artifact")
+            if self._host.update_strategy == "disabled":
+                return {'success': False, 'available': False, 'current': self._host.version,
+                        'strategy': 'disabled', 'repository': self._host.release_repository,
+                        'message': 'This build has no supported update distribution; update manually'}
             asset_suffix = asset_suffix or self._host.asset_suffix
             channel = channel if channel in VALID_CHANNELS else \
                 load_decky_settings().get('update_channel', 'stable')
@@ -5848,13 +5849,28 @@ class LudoBackend:
             if not rel:
                 return {'success': True, 'available': False, 'current': self._host.version,
                         'latest': self._host.version, 'channel': channel,
+                        'strategy': self._host.update_strategy,
+                        'repository': self._host.release_repository,
                         'notes': '', 'url': None,
                         'message': f'No {asset_suffix} release found for this channel'}
 
             asset = _release_asset(rel, asset_suffix)
+            if asset:
+                validate_asset(rel, asset, self._host.release_repository,
+                               _release_api(self._host.release_repository))
             latest = (rel.get('tag_name') or rel.get('name') or '').lstrip('v')
             newer = _version_key(latest) > _version_key(self._host.version)
             available = bool(newer and asset)
+            if asset and self._host.update_strategy in {"windows-installer", "manual"}:
+                if asset['name'] != f"Ludo-v{latest}{asset_suffix}":
+                    raise ValueError("Windows artifact version does not match its release")
+            if available and self._host.update_strategy == "windows-installer":
+                if not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", asset.get('digest') or ''):
+                    raise ValueError("Windows installer has no SHA-256 release provenance")
+            if available:
+                self._update_offers[(_asset_download_url(asset), asset['name'])] = {
+                    **asset, 'version': latest, 'repository': self._host.release_repository,
+                }
             logging.info(
                 f"[UPDATE] check channel={channel} current={self._host.version} "
                 f"latest={latest} prerelease={bool(rel.get('prerelease'))} "
@@ -5868,7 +5884,8 @@ class LudoBackend:
                 try:
                     history = await self._run_rpc_io(
                         lambda work: release_notes_between(
-                            channel, asset_suffix, self._host.version, latest))
+                            channel, asset_suffix, self._host.version, latest,
+                            self._host.release_repository))
                 except Exception as e:
                     logging.info(f"[UPDATE] release history unavailable: {e}")
 
@@ -5889,6 +5906,10 @@ class LudoBackend:
                 'loader_url': (asset.get('browser_download_url')
                                if asset and not release_token() else None),
                 'asset_name': asset.get('name') if asset else None,
+                'strategy': self._host.update_strategy,
+                'repository': self._host.release_repository,
+                'release_page': f"https://github.com/{self._host.release_repository}/releases/tag/{quote(rel['tag_name'], safe='')}",
+                'digest': asset.get('digest') if asset else None,
             }
         except (requests.ConnectionError, requests.Timeout):
             # Offline, captive portal, or GitHub unreachable. Routine on a
@@ -5897,11 +5918,15 @@ class LudoBackend:
             logging.info("[UPDATE] check skipped: GitHub unreachable")
             return {'success': False, 'available': False,
                     'current': self._host.version,
+                    'strategy': self._host.update_strategy,
+                    'repository': self._host.release_repository,
                     'message': "Couldn't reach GitHub — check your connection"}
         except Exception as e:
             logging.error(f"[UPDATE] check_for_update error: {e}", exc_info=True)
             return {'success': False, 'available': False,
-                    'current': self._host.version, 'message': str(e)}
+                    'current': self._host.version, 'message': str(e),
+                    'strategy': self._host.update_strategy,
+                    'repository': self._host.release_repository}
 
     async def download_update(self, url: str, asset_name: str = None):
         """Download a release zip into the plugin runtime dir. Returns its path."""
@@ -5909,6 +5934,11 @@ class LudoBackend:
             import requests
             if not url:
                 return {'success': False, 'message': 'No download URL provided'}
+            offer = self._update_offers.get((url, asset_name))
+            if not offer:
+                raise ValueError("Update must match an artifact offered by this build")
+            if self._host.update_strategy in {"manual", "disabled"}:
+                raise ValueError("This distribution requires manual replacement")
             dest_dir = self._host.download_dir
             # An asset API url ends in the numeric asset id, not a filename;
             # the real name came back from check_for_update, so prefer it.
@@ -5932,6 +5962,7 @@ class LudoBackend:
                     with tempfile.NamedTemporaryFile(
                             dir=dest_dir, prefix=f'.{name}.', suffix='.part', delete=False) as f:
                         staging = Path(f.name)
+                        digest = hashlib.sha256()
                         work.check()
                         with requests.get(url, stream=True, timeout=120, headers=headers) as r:
                             r.raise_for_status()
@@ -5939,9 +5970,21 @@ class LudoBackend:
                                 work.check()
                                 if chunk:
                                     f.write(chunk)
+                                    digest.update(chunk)
+                    actual = digest.hexdigest()
+                    expected = offer.get('digest')
+                    if expected and expected.lower() != f"sha256:{actual}":
+                        raise ValueError("Downloaded update failed its SHA-256 check")
+                    if self._host.update_strategy == "windows-installer":
+                        validate_windows_installer(staging)
                     with lock:
-                        work.commit(lambda: os.replace(staging, dest))
-                    return {'success': True, 'path': str(dest), 'name': name}
+                        def publish():
+                            os.replace(staging, dest)
+                            self._verified_updates[str(dest)] = {**offer, 'sha256': actual}
+                        work.commit(publish)
+                    return {'success': True, 'path': str(dest), 'name': name,
+                            'version': offer['version'], 'sha256': actual,
+                            'repository': offer['repository']}
                 finally:
                     if staging is not None:
                         staging.unlink(missing_ok=True)
@@ -5949,6 +5992,56 @@ class LudoBackend:
         except Exception as e:
             logging.error(f"[UPDATE] download_update error: {e}", exc_info=True)
             return {'success': False, 'message': str(e)}
+
+    async def apply_update(self, path: str):
+        """Dispatch only the strategy selected by this build's host."""
+        if self._host.update_strategy == "appimage":
+            return await self.apply_appimage_update(path)
+        if self._host.update_strategy != "windows-installer":
+            logging.warning("[UPDATE] apply rejected for %s", self._host.update_strategy)
+            return {'success': False, 'message': 'This distribution cannot apply an update'}
+        try:
+            import platform
+            if platform.system() != "Windows":
+                raise ValueError("Windows installer updates require Windows")
+            src = Path(path)
+            record = self._verified_updates.get(str(src))
+            if not record or not record.get('digest'):
+                raise ValueError("Installer was not verified by this build")
+            def validate(work):
+                if sha256_file(src) != record['sha256']:
+                    raise ValueError("Verified installer changed before installation")
+                validate_windows_installer(src)
+                work.check()
+            await self._run_rpc_io(validate)
+            stop = self._detach_sync()
+            await asyncio.shield(asyncio.to_thread(stop))
+            def install(work):
+                with self._update_locks[str(src)]:
+                    if self._verified_updates.get(str(src)) is not record:
+                        raise ValueError("Installer has already been handed off or replaced")
+                    if sha256_file(src) != record['sha256']:
+                        raise ValueError("Verified installer changed before installation")
+                    validate_windows_installer(src)
+                    work.check()
+                    snapshot = backup_state(_paths.machine_dir(),
+                                            self._host.download_dir / "backups", {
+                        'repository': record['repository'],
+                        'current': self._host.version, 'target': record['version'],
+                        'asset': src.name, 'sha256': record['sha256'],
+                        'strategy': 'windows-installer',
+                    })
+                    work.check()
+                    def handoff():
+                        subprocess.Popen([str(src)], shell=False)
+                        del self._verified_updates[str(src)]
+                    work.commit(handoff)
+                    return {'success': True, 'installer_started': True,
+                            'version': record['version'], 'backup_path': str(snapshot)}
+            return await self._run_rpc_io(install)
+        except Exception as e:
+            logging.error("[UPDATE] installer handoff failed: %s", e, exc_info=True)
+            return {'success': False, 'message': f'{e}; restart Ludo before retrying'}
 
     async def apply_appimage_update(self, path: str):
         """Replace the running AppImage with a freshly downloaded one.
@@ -5960,7 +6053,16 @@ class LudoBackend:
         Returns {'success', 'restart_required'}. The caller is responsible for
         relaunching: the swap only takes effect on the next start.
         """
+        return await self._run_rpc_io(lambda work: self._apply_appimage_update(path, work))
+
+    def _apply_appimage_update(self, path: str, work):
         try:
+            if self._host.update_strategy != "appimage":
+                raise ValueError("This build does not use AppImage updates")
+            src = Path(path)
+            record = self._verified_updates.get(str(src))
+            if not record or sha256_file(src) != record['sha256']:
+                raise ValueError("AppImage was not verified by this build or has changed")
             target = os.environ.get('APPIMAGE')
             if not target:
                 # Running from source (npm run electron) or as an unpacked
@@ -5969,7 +6071,6 @@ class LudoBackend:
                         'message': 'Not running as an AppImage; update manually'}
 
             target = Path(target)
-            src = Path(path)
             if not src.is_file():
                 return {'success': False, 'message': f'Downloaded file missing: {src}'}
 
@@ -5996,27 +6097,28 @@ class LudoBackend:
             if wrong_arch:
                 return {'success': False, 'message': wrong_arch}
             os.chmod(src, 0o755)
+            work.check()
 
-            # Move the download onto the target rather than copying it: the
-            # image is ~170MB, so a copy would briefly need three times the
-            # size on disk and leave the download behind afterwards.
-            try:
-                os.replace(src, target)
-            except OSError:
-                # Different filesystems — fall back to staging a copy beside
-                # the target (os.replace is only atomic within one fs), then
-                # drop the download so it does not accumulate in the config
-                # directory on every update.
-                staged = target.with_suffix(target.suffix + '.new')
+            # Stage beside the target for an atomic cross-filesystem swap.
+            backup = target.with_name(target.name + '.previous')
+            with tempfile.TemporaryDirectory(dir=target.parent, prefix='.ludo-update-') as temp:
+                staged, old = Path(temp) / 'new', Path(temp) / 'previous'
                 shutil.copy2(src, staged)
                 os.chmod(staged, 0o755)
-                os.replace(staged, target)
+                # Preserve the previous executable before the atomic swap.
+                # A failed backup must leave the working install in place.
+                shutil.copy2(target, old)
+                def swap():
+                    os.replace(old, backup)
+                    os.replace(staged, target)
+                work.commit(swap)
                 try:
                     src.unlink()
                 except OSError:
-                    logging.warning(f"[UPDATE] could not remove {src}")
+                    logging.warning("[UPDATE] could not remove completed download %s", src)
             logging.info(f"[UPDATE] replaced {target} ({target.stat().st_size} bytes)")
-            return {'success': True, 'restart_required': True, 'path': str(target)}
+            return {'success': True, 'restart_required': True, 'path': str(target),
+                    'backup_path': str(backup)}
         except Exception as e:
             logging.error(f"[UPDATE] apply_appimage_update error: {e}", exc_info=True)
             return {'success': False, 'message': str(e)}
