@@ -40,7 +40,8 @@ that one class.
 
 ## Setting up
 
-Python 3.11+, Node.js 18+, and `pnpm` 9 for the Deck plugin.
+Python 3.11+ (use 3.13 for Windows work), Node.js 22+, and `pnpm` 10 for
+the Deck plugin's current CI build. Do not use Python 3.15 for this program.
 
 ```bash
 python3 -m venv .venv
@@ -62,9 +63,10 @@ dependency.
 ## Tests
 
 ```bash
-cd app     && pytest          # backend surface and the host-profile seam
-cd engine  && tests/run.sh    # the sync engine
-cd desktop && npm test        # the host contract, and every route rendered
+cd app     && ../.venv/bin/pytest -q
+cd engine  && PATH=$PWD/../.venv/bin:$PATH tests/run.sh
+cd desktop && npm ci && npm run typecheck && npm run build && npm test
+cd decky_plugin && pnpm install --frozen-lockfile && pnpm run typecheck && pnpm run build
 ```
 
 Three things to know:
@@ -96,5 +98,46 @@ Three things to know:
 
 ## Releasing
 
-One tag builds both artifacts, always at the same version. That is enforced
-rather than agreed, and [RELEASING.md](RELEASING.md) explains why.
+One tag identifies the Decky ZIP, both Linux AppImages, and Windows x64 installer
+and portable ZIP, always at the same version. Publication is blocked while a
+required platform or its tests cannot build. [RELEASING.md](RELEASING.md) describes
+the gates, rehearsal and recovery procedure.
+
+## Windows contributions
+
+Windows 11 x64 is the device target; `windows-2022` CI is Windows Server evidence,
+not Windows 11 acceptance. Use Git, Python 3.13 and Node.js 22+ for development:
+
+```powershell
+py -3.13 -m venv .venv
+.\.venv\Scripts\python -m pip install -e engine
+.\.venv\Scripts\python -m pip install -e "app[test]"
+.\.venv\Scripts\python -m pytest -q app
+cd desktop
+npm ci
+npm run typecheck
+npm run build
+npx playwright install chromium
+npm test
+```
+
+The full native engine/backend entry points (`engine/tests/run.py --native` and
+`scripts/test_backend.py --native`) belong to F1-06 and are not yet on this base.
+Do not substitute pytest for the engine runner or silently skip Windows tests.
+The release job requires those entry points and F1-05's `npm run dist:win`;
+until those dependencies land, Windows publication is intentionally blocked.
+Packaging prerequisites, embedded runtime, per-user NSIS configuration, portable
+layout and generated provenance must be supplied/documented by F1-05. End users
+must not need Python, Node or Git; that is still a device acceptance requirement,
+not an achieved property of this checkout.
+
+Keep platform differences in the shared shell/HostProfile contracts above.
+Document generated binaries with their generator, pinned inputs, licenses and
+checksums; do not hand-edit them. Attach the commit, OS/runtime/emulator versions,
+exact automated results and device evidence. For data changes, include backup,
+failed-write recovery and migration/rollback evidence without credentials.
+
+The RetroBat manifest is an inventory, not a support claim. Native games,
+storefronts, source ports and fantasy consoles are excluded. No background,
+tray or service lifetime policy is authorized before the F0-03 decision.
+See [F5-03 status](docs/windows/status/F5-03.md) for current release limitations.
