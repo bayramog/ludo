@@ -26,7 +26,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - name: Record native runtime
-        run: python -c "import platform, sys; print(platform.platform()); print(sys.version)"
+        run: python -c "from scripts.test_support import new_report, save_report; report = new_report('runtime'); print(report); save_report(report, 'test-evidence/runtime')"
       - name: Install the shared engine and backend tests
         id: install
         run: |
@@ -43,7 +43,7 @@ jobs:
       # Only bounded structural summaries: never profile files or raw logs/XML.
       - name: Upload failure evidence
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: python-failure-${{ matrix.os }}-${{ matrix.python }}
           path: test-evidence/*/summary.json

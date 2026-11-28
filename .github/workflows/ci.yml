@@ -16,6 +16,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   python:
     name: Python (engine + app)
@@ -25,6 +28,9 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.11'   # the floor both pyprojects declare
+
+      - name: Record native runtime
+        run: python -c "from scripts.test_support import new_report, save_report; report = new_report('runtime'); print(report); save_report(report, 'test-evidence/runtime')"
 
       - name: Install the engine and the backend
         run: |
@@ -47,7 +53,7 @@ jobs:
 
       - name: Upload Python failure evidence
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: linux-python-failure
           path: test-evidence/*/summary.json
@@ -55,15 +61,25 @@ jobs:
           if-no-files-found: warn
 
   desktop:
-    name: Desktop (typecheck + host contract + render)
-    runs-on: ubuntu-latest
+    name: Desktop (typecheck + host contract + render, ${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
         with:
-          node-version: '20'
+          node-version: '22'
           cache: npm
           cache-dependency-path: desktop/package-lock.json
+
+      - name: Record native runtime
+        run: |
+          node -e "const fs = require('node:fs'); const r = {os:require('node:os').version(), node:process.version, machine:process.arch, commit:process.env.GITHUB_SHA}; console.log(r); fs.mkdirSync('desktop/test-evidence', {recursive:true}); fs.writeFileSync('desktop/test-evidence/runtime.json', JSON.stringify(r))"
+          npm --version
 
       - name: Install
         working-directory: desktop
@@ -86,19 +102,16 @@ jobs:
 
       - name: Tests
         working-directory: desktop
-        run: |
-          set -o pipefail
-          npm test 2>&1 | tee test-output.txt
+        run: node tools/test-ci.mjs
 
-      # A skipped render suite still exits 0. That is the failure mode the
-      # suite exists to prevent, so treat it as a failure here.
-      - name: Fail if the render suite skipped itself
-        working-directory: desktop
-        run: |
-          if grep -qE "skipping render tests|no build at" test-output.txt; then
-            echo "::error::The render suite skipped itself -- it must run in CI."
-            exit 1
-          fi
+      - name: Upload desktop failure evidence
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-failure-${{ matrix.os }}
+          path: desktop/test-evidence/*.json
+          retention-days: 7
+          if-no-files-found: warn
 
   decky:
     name: Decky plugin (typecheck)
@@ -114,10 +127,30 @@ jobs:
           cache: pnpm
           cache-dependency-path: decky_plugin/pnpm-lock.yaml
 
+      - name: Record native runtime
+        run: |
+          node -e "console.log(require('node:os').version()); console.log(process.version, process.arch)"
+          pnpm --version
+
       - name: Install
         working-directory: decky_plugin
         run: pnpm install --frozen-lockfile
 
       - name: Typecheck
+        id: typecheck
         working-directory: decky_plugin
         run: pnpm run typecheck
+
+      - name: Record failure evidence
+        if: failure()
+        run: |
+          node -e "const fs = require('node:fs'); fs.mkdirSync('test-evidence/decky', {recursive:true}); fs.writeFileSync('test-evidence/decky/summary.json', JSON.stringify({os:require('node:os').version(), node:process.version, commit:process.env.GITHUB_SHA, typecheck:'${{ steps.typecheck.outcome }}'}))"
+
+      - name: Upload Decky failure evidence
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: decky-failure
+          path: test-evidence/decky/summary.json
+          retention-days: 7
+          if-no-files-found: warn
