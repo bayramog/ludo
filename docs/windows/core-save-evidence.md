@@ -79,6 +79,11 @@ artifact root refuse exclusive restoration. This includes nested directories
 and custom roots shared across systems; ordinary declared per-system roots
 remain independent. A mismatched member/system, aliased destination/content
 directory, or unreadable ownership scan fails explicitly before writes.
+The source-backed companion table excludes nonlaunchable SNES `.msu`/`.pcm`
+assets and Emir `.bin` tracks (not listed among its pinned launch extensions).
+Realistic MSU-1 and Emir CUE fixtures preserve these files without packing them
+or mistaking them for competing launch members. Other cores' launchable `.bin`
+content is not globally excluded.
 Reparse-point detection is simulated portably without requiring Windows
 symlink privileges. This is a launch-time ownership check, not a filesystem
 snapshot: the caller must exclude content/config/path changes and independent
@@ -118,7 +123,7 @@ are reported separately, not converted to passes.
 
 Host: macOS/Darwin 27.2 arm64, CPython 3.13.16. No Windows device, core DLL,
 RetroArch binary or live RomM transfer was used. All **34 manifest variants**
-are covered by eleven fixture tests, including explicit refusals and
+are covered by twelve fixture tests, including explicit refusals and
 an explicitly selected second installation with the same filename.
 The seven scoped implementation commits are `ce9bae4`, `4b3ee97`, `122ba74`,
 `ea56151`, `0ebd2fb`, `56a1c33`, `2f4a7e5`; their bodies reference every issue
@@ -129,7 +134,7 @@ in the batch. Final fixture/documentation commit is recorded in
 | --- | --- |
 | `python3.13 -m venv .venv && .venv/bin/pip install -q -e engine && .venv/bin/pip install -q -e 'app[test]'` | Passed; requested editable environment created. |
 | `cd app && ../.venv/bin/pytest -q` | Passed: 718 tests, no failures/skips; 135.20s. |
-| `cd engine && PATH=$PWD/../.venv/bin:$PATH tests/run.sh` | Exit 1: 100 selected files, 94 passed, six inherited macOS failed groups; two explicit integration-owned #8 exclusions. Batch script: eleven cases passed, zero skips. |
+| `cd engine && PATH=$PWD/../.venv/bin:$PATH tests/run.sh` | Exit 1: 100 selected files, 94 passed, six inherited macOS failed groups; two explicit integration-owned #8 exclusions. Batch script: twelve cases passed, zero skips. |
 | `.venv/bin/python -m unittest discover -s scripts/tests -q` | Passed: 53 tests; the printed `NO TESTS RAN` is an intentionally failing runner fixture, not the enclosing suite result. |
 | `git diff --check` | Passed. |
 | Desktop/Decky typecheck/build/test | Not rerun: no authored desktop, UI or Decky changes; reviewed integration imports its separately verified shell changes. |

@@ -18,6 +18,9 @@ shared file is excluded; requesting it as a battery part refuses before writes.
 Fixtures exercise `.srm` round trips while preserving `smpc.bin`, `backup.bin`
 and another game's SRAM. They require the actual library name and generated
 root, and do not establish which Emir revision RetroBat 8.3.1 bundled.
+The pinned metadata's launch extensions exclude `.bin`; a CUE's same-stem raw
+track is therefore not counted as a second launchable game by the ownership
+scan. A fixture preserves that track while transporting only SRAM/state bytes.
 
 | Acceptance item | Status | Evidence / remaining work |
 | --- | --- | --- |

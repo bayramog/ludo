@@ -294,6 +294,33 @@ class CoreFixtures(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'battery part'):
             self.adapter(context, replace(selected, slot='smpc', format='retroarch.smpc'))
 
+    def test_nonlaunchable_media_companions_are_not_save_collisions_or_payloads(self):
+        cases = (
+            ('snes9x', 'snes-msu1', 'Game.sfc', ('Game.msu', 'Game-1.pcm')),
+            ('ymir', 'saturn', 'Game.cue', ('Game.bin',)),
+        )
+        for core, system, filename, names in cases:
+            with self.subTest(core=core):
+                context, identity, _, _ = self.launch(core, system, filename)
+                companions = {Path(context.rom).with_name(name): b'unchanged media'
+                              for name in names}
+                for path, data in companions.items():
+                    path.write_bytes(data)
+                for kind in ('save', 'state'):
+                    selected = replace(identity, kind=kind,
+                                       slot='srm' if kind == 'save' else 'slot42',
+                                       format='retroarch.srm' if kind == 'save' else 'retroarch.state')
+                    adapter = self.adapter(context, selected)
+                    adapter.path.parent.mkdir(parents=True, exist_ok=True)
+                    adapter.path.write_bytes(b'owned progress')
+                    archive = self.root / 'owned.zip'
+                    adapter.pack(archive)
+                    self.assertEqual(adapter.read(archive).payload, b'owned progress')
+                    adapter.path.write_bytes(b'old progress')
+                    adapter.restore(archive)
+                    self.assertEqual(adapter.path.read_bytes(), b'owned progress')
+                    self.assertEqual(companions, {p: p.read_bytes() for p in companions})
+
     def test_core_managed_media_and_eeprom_have_no_whole_file_fallback(self):
         cases = (
             ('stella', 'atari2600', 'Game.a26', 'srm',

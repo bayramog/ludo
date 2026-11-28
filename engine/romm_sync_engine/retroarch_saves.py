@@ -35,6 +35,11 @@ CORE_SAVE_LAYOUTS = {
     'ymir': (('saturn',), ('.srm',)),
 }
 
+_CONTENT_COMPANIONS = {
+    'snes9x': frozenset(('.msu', '.pcm')),
+    'ymir': frozenset(('.bin',)),
+}
+
 _SAVE_REFUSALS = {
     'stella': 'Shared CWD/nvram/savekey_eeprom.dat and CWD/nvram/atarivox_eeprom.dat need format-aware ownership; no whole-file adapter.',
     'swanstation': 'PS1 .mcd cards require game-aware merging; shared or serial/title cards are not whole-file saves.',
@@ -166,6 +171,7 @@ def core_artifact_adapter(profile, context, identity, config_file, writing, *,
         for name in files:
             candidate = Path(folder) / name
             if (candidate == Path(profile.roms).joinpath(*member.parts)
+                    or candidate.suffix.casefold() in _CONTENT_COMPANIONS.get(context.core, ())
                     or candidate.stem.casefold() != content.stem.casefold()):
                 continue
             candidate_roots = effective_directories(

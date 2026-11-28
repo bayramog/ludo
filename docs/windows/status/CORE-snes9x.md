@@ -7,6 +7,9 @@ Variants: `satellaview`, `snes`, `snes-msu1`, `sufami`.
 establishes `Snes9x`, frontend `.srm` and states, BS-X/Sufami firmware and
 multi-cart loading. MSU-1 launches the `.sfc`; `.msu`/`.pcm` companions are
 content, not saves. Every listed variant has a single-content fixture.
+An MSU-1 fixture includes same-stem `.msu` and audio `.pcm` files: the
+ownership scan does not mistake these nonlaunchable companions for another
+game, and SRAM/state transport preserves their bytes without packing them.
 Subsystem/multi-cart launches are explicitly refused until all members are
 bound; BS-X special persistent data and dual Sufami banks are not guessed.
 
