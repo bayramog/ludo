@@ -23,6 +23,31 @@ _app_id = DEFAULT_APP_ID
 _client_name = DEFAULT_CLIENT_NAME
 _library_dir_name = DEFAULT_LIBRARY_DIR_NAME
 _locked = False
+_installation = None
+
+
+def set_installation(profile) -> None:
+    """Bind an explicit installation before resolving per-account state.
+
+    Installation changes require a backend restart, just like account changes.
+    The legacy installation deliberately retains all existing locations.
+    """
+    global _installation
+    if _profile_locked:
+        raise RuntimeError('select the installation before resolving config paths')
+    _installation = profile
+
+
+def installation():
+    return _installation
+
+
+def installation_dir() -> Path:
+    if _installation is not None:
+        _installation.require_connected()
+    if _installation is None or _installation.id == 'legacy':
+        return machine_dir()
+    return machine_dir() / 'installations' / _installation.id
 
 
 def _validate_directory_name(name: str) -> None:
@@ -95,6 +120,10 @@ def library_dir() -> Path:
     Not created here — callers that write make their own subdirectory, and a
     folder conjured up just by asking the question would defeat the check above.
     """
+    if _installation is not None:
+        _installation.require_connected()
+    if _installation is not None and _installation.id != 'legacy':
+        return installation_dir() / 'library'
     legacy = Path.home() / DEFAULT_LIBRARY_DIR_NAME
     if _library_dir_name != DEFAULT_LIBRARY_DIR_NAME and legacy.is_dir():
         return legacy
@@ -161,6 +190,10 @@ def machine_dir() -> Path:
 def profile_dir(profile: str) -> Path:
     """Where a profile's own state lives (not created here)."""
     _validate_profile(profile)
+    if _installation is not None:
+        _installation.require_connected()
+    if _installation is not None and _installation.id != 'legacy':
+        return _installation.state_dir(profile)
     if profile == DEFAULT_PROFILE:
         return machine_dir()
     return machine_dir() / "profiles" / profile
@@ -169,6 +202,8 @@ def profile_dir(profile: str) -> Path:
 def config_dir() -> Path:
     """The current profile's state directory. Created on first use."""
     global _profile_locked
+    if _installation is not None:
+        _installation.require_connected()
     _profile_locked = True
     d = profile_dir(_profile)
     d.mkdir(parents=True, exist_ok=True)
@@ -182,4 +217,4 @@ def cache_dir() -> Path:
 
 def machine_cache_dir() -> Path:
     """Cache shared by every profile: downloads of firmware and core data."""
-    return machine_dir() / "cache"
+    return installation_dir() / "cache"

@@ -35,6 +35,7 @@ from urllib.parse import quote, urljoin
 from romm_sync_engine.process_lock import ProcessLock
 from romm_sync_engine.settings_file import read_settings, write_settings
 from romm_sync_engine.owned_tasks import OwnedTasks
+from romm_sync_engine.installations import InstallationStore, InstallationProfile, capabilities
 
 from .host import HostProfile
 from .install_socket import InstallSocket, ScanSocket
@@ -1241,12 +1242,50 @@ class LudoBackend:
             self._settings = SettingsManager()
         return self._settings
 
+    async def get_installations(self):
+        store = InstallationStore(_paths.machine_dir())
+        return {
+            'active': _paths.installation().id if _paths.installation() else 'legacy',
+            'profiles': [
+                {**vars(profile), 'connected': Path(profile.root).is_dir(),
+                 'capabilities': capabilities(profile)}
+                for profile in store.load()
+            ],
+        }
+
+    async def register_installation(self, profile: dict):
+        """Inventory only; selecting a new installation requires a restart."""
+        entry = InstallationProfile(**profile)
+        store = InstallationStore(_paths.machine_dir())
+        store.register(entry)
+        return {'success': True}
+
+    async def migrate_installation_settings(self):
+        if _paths.installation() is not None and _paths.installation().id != 'legacy':
+            raise RuntimeError('Legacy migration must run from the legacy installation')
+        store = InstallationStore(_paths.machine_dir())
+        store.migrate_legacy(self._require_settings(), Path.home())
+        return await self.get_installations()
+
+    async def rollback_installation_settings(self):
+        if _paths.installation() is not None:
+            raise RuntimeError('Restart without an explicit installation before rollback')
+        InstallationStore(_paths.machine_dir()).rollback()
+        return {'success': True}
+
     def _start_sync(self):
         if self._rpc_closed:
             return
         if not SYNC_CORE_AVAILABLE:
             logging.error("sync_core not available, cannot start sync")
             return
+        installation = _paths.installation()
+        if installation is not None:
+            installation.require_connected()
+        if installation is not None and installation.id != 'legacy':
+            raise NotImplementedError(
+                f'{installation.id}: sync adapter has not been implemented; '
+                'no legacy emulator fallback is permitted')
         if self._retry_thread and self._retry_thread.is_alive():
             return
 
@@ -4352,7 +4391,9 @@ class LudoBackend:
 
             _default_rom  = _default_roms_dir()
             _default_save = str(_paths.library_dir() / 'saves')
-            retrodeck  = detect_retrodeck()
+            installation = _paths.installation()
+            retrodeck = (detect_retrodeck()
+                         if installation is None or installation.id == 'legacy' else None)
             needs_save = False
             if retrodeck:
                 if not rom_directory or rom_directory == _default_rom:

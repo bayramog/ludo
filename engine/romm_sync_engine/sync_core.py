@@ -15,7 +15,7 @@ import copy
 from functools import wraps
 from pathlib import Path, PureWindowsPath
 
-from .paths import app_id, cache_dir, client_name, config_dir, library_dir, machine_cache_dir, profile_id
+from .paths import app_id, cache_dir, client_name, config_dir, installation, library_dir, machine_cache_dir, profile_id
 from .settings_file import read_settings, write_settings
 from .process_lock import ProcessLock
 from .owned_tasks import OwnedTasks
@@ -1924,6 +1924,10 @@ class SettingsManager:
                 'rom_directory': str(library_dir() / 'roms'),
                 'save_directory': str(library_dir() / 'saves'),
             }
+            selected = installation()
+            if selected is not None and selected.id != 'legacy':
+                self.config['Download']['rom_directory'] = selected.roms
+                self.config['Download']['save_directory'] = str(Path(selected.saves) / profile_id())
             self.config['BIOS'] = {
                 'verify_on_launch': 'false',
                 'backup_existing': 'true',
@@ -7558,7 +7562,12 @@ class RetroArchInterface:
     """Interface for RetroArch network commands and file monitoring"""
     
     def __init__(self, settings=None):
-        self.settings = settings
+        selected = installation()
+        if selected is not None:
+            selected.require_connected()
+        if selected is not None and selected.id != 'legacy':
+            raise NotImplementedError(
+                f'{selected.id}: runtime adapter is not implemented; no legacy fallback')
         self.settings = SettingsManager()
 
         # Discovery caches come first: everything below consults them, and both

@@ -51,8 +51,16 @@ if __name__ == "__main__" and os.name == "nt" and os.environ.pop("LUDO_OWNER_PIP
 # in as LUDO_PROFILE (the shell's --profile); otherwise the Steam account that
 # launched the app picks its own profile (see romm_sync_engine.profiles).
 from romm_sync_engine import paths as _paths, profiles as _profiles  # noqa: E402
+from romm_sync_engine.installations import InstallationStore, select  # noqa: E402
 _paths.set_app_id("ludo")
 _paths.set_library_dir_name("Ludo")
+if os.environ.get("LUDO_INSTALLATION"):
+    selected = os.environ["LUDO_INSTALLATION"]
+    inventory = InstallationStore(_paths.machine_dir()).load()
+    installation = next((p for p in inventory if p.id == selected), None)
+    if installation is None:
+        raise ValueError(f"Unknown installation: {selected}")
+    select(installation)
 _profiles.launch = _profiles.resolve(os.environ.get("LUDO_PROFILE") or None)
 _paths.set_profile(_profiles.launch["id"])
 _profiles.mark_used(_profiles.launch["id"])
@@ -228,6 +236,7 @@ class Engine:
             # Running worker threads cannot be killed; never join the default
             # executor here. The backend owns and bounds its RPC worker drain.
             self.loop.close()
+            self._ready.set()
 
     def start(self, timeout=60):
         self._thread.start()
