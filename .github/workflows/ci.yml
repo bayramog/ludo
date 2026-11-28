@@ -46,8 +46,12 @@ jobs:
         run: pytest
 
   desktop:
-    name: Desktop (typecheck + host contract + render)
-    runs-on: ubuntu-latest
+    name: Desktop (typecheck + host contract + render, ${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -59,6 +63,13 @@ jobs:
       - name: Install
         working-directory: desktop
         run: npm ci
+
+      - name: Record desktop runtime
+        working-directory: desktop
+        shell: bash
+        run: |
+          node -p "JSON.stringify({platform: process.platform, os: require('node:os').release(), arch: process.arch, node: process.version, electron: require('electron/package.json').version})"
+          npx playwright --version
 
       - name: Typecheck
         working-directory: desktop
@@ -77,6 +88,7 @@ jobs:
 
       - name: Tests
         working-directory: desktop
+        shell: bash
         run: |
           set -o pipefail
           npm test 2>&1 | tee test-output.txt
@@ -85,11 +97,19 @@ jobs:
       # suite exists to prevent, so treat it as a failure here.
       - name: Fail if the render suite skipped itself
         working-directory: desktop
+        shell: bash
         run: |
-          if grep -qE "skipping render tests|no build at" test-output.txt; then
+          if grep -qE "skipping|no build|skipped [1-9]" test-output.txt; then
             echo "::error::The render suite skipped itself -- it must run in CI."
             exit 1
           fi
+
+      - name: Retain interaction evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: desktop-interaction-${{ matrix.os }}
+          path: desktop/test-output.txt
 
   decky:
     name: Decky plugin (typecheck)
