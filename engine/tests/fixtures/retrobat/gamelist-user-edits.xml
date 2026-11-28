@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gameList custom="yes">
+  <!-- Synthetic frontend-owned fixture, not a live RetroBat capture. -->
+  <folder><path>./folder</path></folder>
+  <game id="frontend-id">
+    <path>.\Game &amp; Friends.cue</path>
+    <name>My title</name>
+    <favorite>true</favorite>
+    <playcount>8</playcount>
+    <lastplayed>20261115T123000</lastplayed>
+    <emulator>custom</emulator>
+    <image>./my-cover.png</image>
+    <custom x="y">mine</custom>
+  </game>
+</gameList>

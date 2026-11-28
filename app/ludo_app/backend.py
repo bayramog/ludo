@@ -9856,6 +9856,99 @@ class LudoBackend:
             logging.error(f"refresh_game_metadata error: {e}", exc_info=True)
             return {'success': False, 'message': str(e)}
 
+    def _retrobat_export_games(self, selections, client):
+        from romm_sync_engine.retrobat_export import RetroBatGame
+
+        if not client.authenticated:
+            raise ValueError('Connect to RomM before exporting')
+        source = client.base_url
+        if not isinstance(selections, list) or not selections:
+            raise ValueError('Select installed ROMs to export')
+        games = []
+        index = self._games_index()
+        for selection in selections:
+            if not isinstance(selection, dict):
+                raise ValueError('Each export selection must identify an installed ROM')
+            rom_id = selection['rom_id']
+            if type(rom_id) is not int or rom_id <= 0:
+                raise ValueError('Select a positive stable RomM ROM ID')
+            local = index.get(rom_id) or {}
+            if not local.get('is_downloaded') or not local.get('local_path'):
+                raise ValueError(f'ROM {rom_id} is not installed')
+            installed = Path(local['local_path']).resolve()
+            entrypoint = selection.get('entrypoint')
+            if installed.is_dir():
+                if not entrypoint or Path(entrypoint).is_absolute():
+                    raise ValueError(f'ROM {rom_id} needs one relative launch file/playlist')
+                launch_path = (installed / entrypoint).resolve()
+                launch_path.relative_to(installed)
+            else:
+                if entrypoint:
+                    raise ValueError('Single-file ROMs do not accept an entrypoint override')
+                launch_path = installed
+            response = client.session.get(urljoin(source, f'/api/roms/{rom_id}'), timeout=15)
+            response.raise_for_status()
+            metadata = response.json()
+            if not isinstance(metadata, dict) or metadata.get('id') != rom_id:
+                raise ValueError(f'RomM returned a different ROM identity for {rom_id}')
+            if self._romm_client is not client or client.base_url != source:
+                raise ValueError('RomM connection changed during export; preview again')
+            cover = self._get_game_cover_blocking(rom_id, large=True)
+            if not cover.get('success'):
+                raise ValueError(f'Cover download failed for ROM {rom_id}; export not written')
+            media = {}
+            if cover.get('data_uri'):
+                prefix, data = cover['data_uri'].split(',', 1)
+                if prefix not in ('data:image/png;base64', 'data:image/jpeg;base64'):
+                    raise ValueError(f'Unsupported cover format for ROM {rom_id}')
+                media['image'] = base64.b64decode(data, validate=True)
+            games.append(RetroBatGame(rom_id, launch_path, metadata, media))
+        return games
+
+    async def _run_retrobat_export(self, system_path, selections=None, token=None, recovery=False,
+                                   backup=None):
+        import xml.etree.ElementTree as ET
+        import psutil
+        import requests
+        from romm_sync_engine.retrobat_export import RetroBatExporter, ExportConflict
+
+        def run():
+            if recovery:
+                return RetroBatExporter(system_path, 'recovery').recover(backup)
+            client = self._romm_client
+            if not (client and client.authenticated):
+                raise ValueError('Connect to RomM before exporting')
+            source = client.base_url
+            exporter = RetroBatExporter(system_path, source.rstrip('/'))
+            games = self._retrobat_export_games(selections, client)
+            if (self._romm_client is not client or client.base_url != source or
+                    not client.authenticated):
+                raise ValueError('RomM connection changed during export; preview again')
+            return exporter.preview(games) if token is None else exporter.apply(games, token)
+
+        try:
+            result = await asyncio.to_thread(run)
+            return {'success': True, **result}
+        except (OSError, ValueError, KeyError, TypeError, OverflowError, ExportConflict,
+                ET.ParseError, requests.RequestException, psutil.Error) as error:
+            logging.error('RetroBat export failed: %s', error, exc_info=True)
+            return {'success': False, 'message': str(error)}
+
+    async def preview_retrobat_export(self, system_path: str, selections: list):
+        """Read-only review using the explicitly selected effective system path."""
+        return await self._run_retrobat_export(system_path, selections)
+
+    async def export_retrobat_games(self, system_path: str, selections: list, token: str):
+        """Apply exactly the reviewed export; never export on download or shutdown."""
+        if not token:
+            logging.warning('RetroBat export rejected: a preview token is required')
+            return {'success': False, 'message': 'A preview token is required'}
+        return await self._run_retrobat_export(system_path, selections, token)
+
+    async def recover_retrobat_export(self, system_path: str, backup: str = None):
+        """Recover pending writes or roll back a specific export backup."""
+        return await self._run_retrobat_export(system_path, recovery=True, backup=backup)
+
     async def get_game_cover(self, rom_id: int, large: bool = False):
         """Return a base64 data URI for a game's cover art (cached).
 
