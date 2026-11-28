@@ -2,6 +2,7 @@
 
 import gzip
 from dataclasses import replace
+import json
 import os
 from pathlib import Path, PureWindowsPath
 import struct
@@ -26,6 +27,326 @@ from romm_sync_engine import save_channels, save_convert, sigil_saves
 from romm_sync_engine.installations import InstallationProfile
 from romm_sync_engine.retrobat_launcher import LaunchContext
 from romm_sync_engine.save_adapters import FileSaveAdapter, SaveIdentity
+
+
+class CoreFileTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='core-files-', dir=_home.name)
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.roms = self.root / 'roms'
+        self.roms.mkdir()
+        self.saves, self.states = self.root / 'saves', self.root / 'states'
+        self.cfg = self.root / 'retroarch.cfg'
+        self.cfg.write_text(
+            'savefile_directory = ":/saves"\n'
+            'savestate_directory = ":/states"\n'
+            'sort_savefiles_enable = "true"\n', encoding='utf-8')
+        self.profile = InstallationProfile(
+            'retrobat-test', 'Test', 'retrobat', 'retrobat', 'retroarch',
+            str(self.root), str(self.roms), str(self.saves),
+            str(self.states), str(self.root / 'metadata'))
+        self.fixture = json.loads((ENGINE / 'tests' / 'fixtures' / 'retroarch'
+                                   / 'core-b2.json').read_text())
+
+    def adapter(self, core, system, kind, slot, format, core_options=None,
+                content_name='Game (USA).rom', *, subsystem=None):
+        content = self.roms / system / content_name
+        content.parent.mkdir(exist_ok=True)
+        content.write_bytes(b'fixture, not playable content')
+        context = LaunchContext(system, 'libretro', core, str(content), '', '', ())
+        identity = SaveIdentity(
+            1, content.relative_to(self.roms).as_posix(), self.profile.id,
+            'retroarch', 'fixture-1', core, 'fixture-1', kind, slot, format, 'windows')
+        return retroarch_saves.core_file_adapter(
+            self.profile, context, identity, self.cfg, application_dir=self.root,
+            core_options=core_options, subsystem=subsystem, exclusive=True)
+
+    def test_every_manifest_variant_and_file_component(self):
+        for issue, row in self.fixture.items():
+            for system in row['systems']:
+                with self.subTest(issue=issue, system=system):
+                    saves = row.get('save_overrides', {}).get(system, row['saves'])
+                    for format in saves:
+                        adapter = self.adapter(
+                            row['core'], system, 'save', format, format,
+                            row.get('core_options', {}) | row.get('save_options', {}).get(system, {}),
+                            row.get('content_name', 'Game (USA).rom'),
+                            subsystem=row.get('subsystem'))
+                        expected = self.saves / row['library']
+                        self.assertEqual(adapter.path, expected / f'Game (USA).{format}')
+                        adapter.path.parent.mkdir(parents=True, exist_ok=True)
+                        adapter.path.write_bytes(b'emulator-specific opaque fixture')
+                        envelope = self.root / 'artifact.zip'
+                        adapter.pack(envelope)
+                        adapter.path.write_bytes(b'local progress')
+                        adapter.restore(envelope)
+                        self.assertEqual(adapter.path.read_bytes(), b'emulator-specific opaque fixture')
+                        self.assertTrue(list(adapter.path.parent.glob(adapter.path.name + '.backup-*')))
+                        foreign = replace(adapter.identity, os='linux')
+                        with self.assertRaisesRegex(ValueError, 'Cross-OS'):
+                            adapter.compatibility(replace(adapter.read(envelope), identity=foreign))
+                    for slot, suffix in (('quicksave', '.state'), ('slot1', '.state1'),
+                                         ('slot42', '.state42'), ('auto', '.state.auto')):
+                        capability = retroarch_saves.core_file_capability(
+                            row['core'], system, 'state', 'retroarch-state',
+                            row.get('core_options'), row.get('subsystem'))
+                        supported = (row['states'] is True
+                                     or isinstance(row['states'], list) and system in row['states'])
+                        if not supported:
+                            self.assertEqual(capability.state,
+                                             'unsupported' if row['states'] is False else 'unknown')
+                            with self.assertRaises(NotImplementedError):
+                                self.adapter(row['core'], system, 'state', slot, 'retroarch-state')
+                            continue
+                        adapter = self.adapter(
+                            row['core'], system, 'state', slot, 'retroarch-state',
+                            row.get('core_options'), subsystem=row.get('subsystem'))
+                        self.assertEqual(adapter.path, self.states / ('Game (USA)' + suffix))
+                        png = adapter.path.with_name(adapter.path.name + '.png')
+                        retroarch_saves.replace_artifacts({adapter.path: b'state', png: b'png'})
+                        self.assertEqual(adapter.path.read_bytes(), b'state')
+                        self.assertEqual(png.read_bytes(), b'png')
+                        archive = self.root / 'state.zip'
+                        adapter.pack(archive)
+                        adapter.path.write_bytes(b'new local state')
+                        adapter.restore(archive)
+                        self.assertEqual(adapter.path.read_bytes(), b'state')
+                    for format in ('srm', 'rtc', 'srm2', 'fs', 'nv', 'mcr', 'brm', 'rms', 'd64',
+                                   'memcard', 'hdd', 'nand', 'container', 'unknown'):
+                        if format in saves:
+                            continue
+                        with self.assertRaises(NotImplementedError):
+                            self.adapter(row['core'], system, 'save', format, format)
+
+    def test_cd_bram_requires_evidenced_per_game_option(self):
+        for core, option in (
+                ('genesis_plus_gx', 'genesis_plus_gx_system_bram'),
+                ('genesis_plus_gx_wide', 'genesis_plus_gx_wide_system_bram')):
+            with self.subTest(core=core):
+                for options in (None, {option: 'per bios'}, {option: 'invalid'}):
+                    with self.assertRaises(NotImplementedError):
+                        self.adapter(core, 'megacd', 'save', 'brm', 'brm', options)
+                adapter = self.adapter(core, 'megacd', 'save', 'brm', 'brm',
+                                       {option: 'per game'})
+                self.assertEqual(adapter.path.name, 'Game (USA).brm')
+                adapter.path.parent.mkdir(parents=True, exist_ok=True)
+                for shared in ('scd_U.brm', 'scd_E.brm', 'scd_J.brm', '128Kbit_cart.brm'):
+                    (adapter.path.parent / shared).write_bytes(b'other games')
+                adapter.path.write_bytes(b'per game')
+                archive = self.root / 'bram.zip'
+                adapter.pack(archive)
+                adapter.path.write_bytes(b'local game')
+                adapter.restore(archive)
+                self.assertEqual(adapter.path.read_bytes(), b'per game')
+                for shared in ('scd_U.brm', 'scd_E.brm', 'scd_J.brm', '128Kbit_cart.brm'):
+                    self.assertEqual((adapter.path.parent / shared).read_bytes(), b'other games')
+
+    def test_cd_bram_refuses_reserved_names_even_with_exclusive_attestation(self):
+        for core, option in (
+                ('genesis_plus_gx', 'genesis_plus_gx_system_bram'),
+                ('genesis_plus_gx_wide', 'genesis_plus_gx_wide_system_bram')):
+            directory = self.saves / retroarch_saves.CORE_FILE_POLICIES[core][0]
+            directory.mkdir(parents=True)
+            for stem in ('scd_U', 'SCD_e', 'scd_J', '128Kbit_cart', '256Kbit_cart',
+                         '512Kbit_cart', '1Mbit_cart', '2Mbit_cart', '4Mbit_cart',
+                         'Another Game_128Kbit_cart', 'Another Game_4Mbit_cart'):
+                with self.subTest(core=core, stem=stem):
+                    shared = directory / f'{stem}.brm'
+                    shared.write_bytes(b'unrelated progress')
+                    with self.assertRaisesRegex(ValueError, 'reserved BRAM'):
+                        self.adapter(core, 'megacd', 'save', 'brm', 'brm',
+                                     {option: 'per game'}, f'{stem}.chd')
+                    self.assertEqual(shared.read_bytes(), b'unrelated progress')
+
+    def test_selected_installation_member_and_version_are_not_inferred(self):
+        adapter = self.adapter('gambatte', 'gb', 'save', 'srm', 'srm')
+        adapter.path.parent.mkdir(parents=True)
+        adapter.path.write_bytes(b'sram')
+        archive = self.root / 'artifact.zip'
+        adapter.pack(archive)
+        for field, value in (('core_version', 'different'), ('runtime_version', 'different'),
+                             ('member', 'gb/Other.rom'), ('slot', 'rtc')):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                adapter.compatibility(replace(adapter.read(archive),
+                                              identity=replace(adapter.identity, **{field: value})))
+        context = LaunchContext('gb', 'libretro', 'gambatte',
+                                str(self.roms / 'gb' / 'Game (USA).rom'), '', '', ())
+        with self.assertRaisesRegex(ValueError, 'member'):
+            retroarch_saves.core_file_adapter(
+                self.profile, context, replace(adapter.identity, member='gb/Other.rom'),
+                self.cfg, application_dir=self.root)
+        with self.assertRaisesRegex(ValueError, 'format-aware'):
+            retroarch_saves.core_file_adapter(
+                self.profile, context, adapter.identity, self.cfg, application_dir=self.root)
+        with self.assertRaisesRegex(ValueError, 'installation/runtime'):
+            retroarch_saves.core_file_adapter(
+                replace(self.profile, runtime='other-runtime'), context,
+                replace(adapter.identity, runtime='other-runtime'),
+                self.cfg, application_dir=self.root, exclusive=True)
+        foreign = self.root / 'other-install'
+        foreign.mkdir()
+        other_cfg = foreign / 'retroarch.cfg'
+        other_cfg.write_text(self.cfg.read_text(), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'selected installation'):
+            retroarch_saves.core_file_adapter(
+                replace(self.profile, root=str(foreign)), context, adapter.identity,
+                self.cfg, application_dir=self.root, exclusive=True)
+
+    def test_geolith_native_saves_refuse_ambiguous_or_truncated_names(self):
+        for content in ('Game.zip', 'Game.chd', 'A' * 124 + '.neo',
+                        '\u00e9' * 62 + '.neo'):
+            with self.subTest(content=content):
+                with self.assertRaises((NotImplementedError, ValueError)):
+                    self.adapter('geolith', 'neogeo', 'save', 'nv', 'nv',
+                                 content_name=content)
+        adapter = self.adapter('geolith', 'neogeo', 'save', 'nv', 'nv',
+                               content_name='A' * 123 + '.neo')
+        self.assertEqual(adapter.path.name, 'A' * 123 + '.nv')
+        self.assertFalse(adapter.path.exists())
+        deep = self.root / ('d' * 170)
+        self.cfg.write_text(f'savefile_directory = "{deep}"\n', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'destination would be truncated'):
+            self.adapter('geolith', 'neogeo', 'save', 'srm', 'srm',
+                         content_name='Game.neo')
+        self.assertFalse(deep.exists())
+
+    def test_known_custom_containers_are_refused_without_touching_native_storage(self):
+        for core, system, format, native, reason in (
+                ('freej2me', 'j2me', 'rms',
+                 self.saves / 'FreeJ2ME' / 'freej2me' / 'rms' / 'Same Suite' / 'progress',
+                 'suite-name collisions'),
+                ('frodo', 'c64', 'd64', self.roms / 'c64' / 'Mounted.d64',
+                 'mounted image itself'),
+                ('geolith', 'neogeo', 'mcr', self.saves / 'Geolith' / 'Game (USA).mcr',
+                 'format-aware')):
+            with self.subTest(core=core):
+                native.parent.mkdir(parents=True, exist_ok=True)
+                native.write_bytes(b'unrelated native progress')
+                capability = retroarch_saves.core_file_capability(core, system, 'save', format)
+                self.assertEqual(capability.state, 'unsupported')
+                self.assertIn(reason, capability.reason)
+                with self.assertRaises(NotImplementedError):
+                    self.adapter(core, system, 'save', format, format)
+                self.assertEqual(native.read_bytes(), b'unrelated native progress')
+
+    def test_linked_or_unknown_launch_cannot_use_a_single_member_identity(self):
+        row = self.fixture['62']
+        for system in row['systems']:
+            for kind, slot, format in (('save', 'srm', 'srm'),
+                                       ('state', 'slot42', 'retroarch-state')):
+                for options, subsystem, state in (
+                        (None, '', 'unknown'),
+                        ({}, '', 'unknown'),
+                        ({'gearsystem_link_enable': 'Disabled'}, None, 'unknown'),
+                        ({'gearsystem_link_enable': 'Enabled'}, '', 'unsupported'),
+                        ({'gearsystem_link_enable': 'Disabled'}, 'gg_link_2p', 'unsupported')):
+                    with self.subTest(system=system, kind=kind, options=options,
+                                      subsystem=subsystem):
+                        capability = retroarch_saves.core_file_capability(
+                            row['core'], system, kind, format, options, subsystem)
+                        self.assertEqual(capability.state, state)
+                        with self.assertRaises(NotImplementedError):
+                            self.adapter(row['core'], system, kind, slot, format,
+                                         options, subsystem=subsystem)
+        linked = self.saves / row['library'] / 'Game (USA).srm2'
+        linked.parent.mkdir(parents=True)
+        linked.write_bytes(b'screen two progress')
+        with self.assertRaises(NotImplementedError):
+            self.adapter(row['core'], 'gamegear', 'save', 'srm2', 'srm2',
+                         row['core_options'], subsystem='')
+        self.assertEqual(linked.read_bytes(), b'screen two progress')
+
+    def test_system_generated_roots_and_session_relocation_for_every_variant(self):
+        for row in self.fixture.values():
+            for system in row['systems']:
+                with self.subTest(core=row['core'], system=system):
+                    policy = retroarch_saves.CORE_FILE_POLICIES.get(row['core'])
+                    if policy is None:
+                        self.assertEqual(retroarch_saves.core_file_capability(
+                            row['core'], system, 'state', 'retroarch-state').state, 'unknown')
+                        continue
+                    self.cfg.write_text(
+                        f'savefile_directory = ":/saves/{system}"\n'
+                        f'savestate_directory = ":/saves/{system}/libretro.{row["core"]}"\n'
+                        'sort_savefiles_enable = "false"\n', encoding='utf-8')
+                    content = self.roms / system / 'Game (USA).rom'
+                    roots = retroarch_saves.effective_directories(
+                        self.cfg, content, policy[0], {}, self.root)
+                    self.assertEqual(roots, {
+                        'saves': self.saves / system,
+                        'states': self.saves / system / f'libretro.{row["core"]}'})
+                    relocated = self.root / 'configured-external' / system
+                    roots = retroarch_saves.effective_directories(
+                        self.cfg, content, policy[0], {}, self.root,
+                        {'savefile_directory': str(relocated),
+                         'savestate_directory': str(relocated / 'states')})
+                    self.assertEqual(roots['saves'], relocated)
+                    self.assertEqual(roots['states'], relocated / 'states')
+                    self.assertFalse(relocated.exists())
+
+    def test_failed_write_and_running_owner_preserve_original(self):
+        adapter = self.adapter('gambatte', 'gb', 'save', 'rtc', 'rtc')
+        adapter.path.parent.mkdir(parents=True)
+        adapter.path.write_bytes(b'uploaded clock')
+        archive = self.root / 'clock.zip'
+        adapter.pack(archive)
+        adapter.path.write_bytes(b'local clock')
+        adapter.writing = lambda: True
+        with self.assertRaisesRegex(RuntimeError, 'running'):
+            adapter.restore(archive)
+        adapter.writing = lambda: False
+        with patch('romm_sync_engine.save_adapters.os.replace',
+                   side_effect=OSError('fixture sharing violation')):
+            with self.assertRaisesRegex(OSError, 'sharing violation'):
+                adapter.restore(archive)
+        self.assertEqual(adapter.path.read_bytes(), b'local clock')
+        backups = list(adapter.path.parent.glob(adapter.path.name + '.backup-*'))
+        self.assertEqual([p.read_bytes() for p in backups], [b'local clock'])
+        self.assertFalse(list(adapter.path.parent.glob('.ludo-save-*.part')))
+
+    def test_each_core_uses_generated_and_game_override_roots(self):
+        for row in self.fixture.values():
+            core = row['core']
+            if core not in retroarch_saves.CORE_FILE_POLICIES:
+                continue
+            library = row['library']
+            folder = self.root / 'config' / library
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / 'Game (USA).cfg').write_text(
+                'savefile_directory = ":/game-saves"\n'
+                'sort_savefiles_by_content_enable = "true"\n'
+                'sort_savefiles_enable = "true"\n'
+                'savestate_directory = ":/game-states"\n'
+                'sort_savestates_by_content_enable = "true"\n'
+                'sort_savestates_enable = "true"\n', encoding='utf-8')
+            for system in row['systems']:
+                supported = (row['states'] is True
+                             or isinstance(row['states'], list) and system in row['states'])
+                with self.subTest(core=core, system=system):
+                    saves = row.get('save_overrides', {}).get(system, row['saves'])
+                    options = row.get('core_options', {}) | row.get('save_options', {}).get(system, {})
+                    for format in saves:
+                        adapter = self.adapter(
+                            core, system, 'save', format, format, options,
+                            row.get('content_name', 'Game (USA).rom'),
+                            subsystem=row.get('subsystem'))
+                        self.assertEqual(adapter.path, self.root / 'game-saves'
+                                         / system / library / f'Game (USA).{format}')
+                        self.assertFalse(adapter.path.exists())
+                    if not supported:
+                        with self.assertRaises(NotImplementedError):
+                            self.adapter(core, system, 'state', 'slot42', 'retroarch-state')
+                        continue
+                    adapter = self.adapter(
+                        core, system, 'state', 'slot42', 'retroarch-state',
+                        row.get('core_options'), subsystem=row.get('subsystem'))
+                    self.assertEqual(adapter.path, self.root / 'game-states'
+                                     / system / library / 'Game (USA).state42')
+                    self.assertFalse(adapter.path.exists())
+        for slot in ('slot0', 'slot01', 'slot-1', '../state', 'slot1.png'):
+            with self.subTest(slot=slot), self.assertRaises(ValueError):
+                self.adapter('gambatte', 'gb', 'state', slot, 'retroarch-state')
 
 
 class RoundtripTests(unittest.TestCase):
