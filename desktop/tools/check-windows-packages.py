@@ -19,6 +19,24 @@ import zipfile
 DESKTOP = Path(__file__).resolve().parents[1]
 
 
+def require_artifacts(version):
+    artifacts = tuple(DESKTOP / "release" / f"Ludo-v{version}-win-x64-{suffix}"
+                      for suffix in ("setup.exe", "portable.zip"))
+    missing = [str(artifact) for artifact in artifacts if not artifact.is_file()]
+    if missing:
+        raise RuntimeError(
+            "Missing Windows package artifacts:\n" + "\n".join(missing) +
+            "\nRun npm run dist:windows from desktop and resolve any build errors "
+            "(including the hash-locked Python runtime install) before running artifact checks.")
+    for artifact in artifacts:
+        size = artifact.stat().st_size
+        if size <= 1_000_000:
+            raise RuntimeError(
+                f"Incomplete Windows package artifact: {artifact} ({size} bytes; must exceed 1 MB). "
+                "Re-run npm run dist:windows successfully before running artifact checks.")
+    return artifacts
+
+
 def clean_env(home):
     env = {k: v for k, v in os.environ.items()
            if not k.upper().startswith(("PYTHON", "LUDO_", "ROMM_"))
@@ -136,9 +154,7 @@ def main():
                     continue
                 with existing:
                     raise RuntimeError("Artifact checks require a disposable account with no existing Ludo installation")
-    installer = DESKTOP / "release" / f"Ludo-v{version}-win-x64-setup.exe"
-    archive = DESKTOP / "release" / f"Ludo-v{version}-win-x64-portable.zip"
-    assert installer.stat().st_size > 1_000_000 and archive.stat().st_size > 1_000_000
+    installer, archive = require_artifacts(version)
     with tempfile.TemporaryDirectory(prefix="ludo-artifacts-") as tmp:
         root = Path(tmp)
         home = root / "fresh-user-東京"
