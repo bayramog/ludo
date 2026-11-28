@@ -49,6 +49,21 @@ CORE_EVIDENCE = {
         },
     },
     'bsnes-jg': {'systems': ('snes',), 'savestate': 'true', 'libretro_saves': 'true'},
+    'bsnes_hd_beta': {
+        'systems': ('sgb-msu1', 'snes', 'snes-msu1'),
+        'savestate': 'true', 'libretro_saves': 'true',
+    },
+    'cap32': {
+        'systems': ('amstradcpc', 'gx4000'), 'savestate': 'true', 'libretro_saves': 'true',
+    },
+    'crocods': {
+        'systems': ('amstradcpc',), 'savestate': 'true', 'libretro_saves': 'false',
+    },
+    'desmume': {
+        'systems': ('nds',), 'savestate': 'true', 'libretro_saves': 'true',
+        'save_formats': {'nds': {'battery': 'dsv'}},
+    },
+    'desmume2015': {'systems': ('nds',), 'savestate': 'true', 'libretro_saves': 'true'},
 }
 
 
