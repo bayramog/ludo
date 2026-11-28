@@ -1,5 +1,7 @@
 """Shared installation contracts; no frontend/emulator support is inferred."""
 import os
+import subprocess
+import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -209,3 +211,29 @@ async def test_shared_rpc_registration_and_rollback(isolated):
     assert result['profiles'][1]['capabilities']['launch']['evidence'] == 'none'
     assert (await backend.rollback_installation_settings())['success']
     assert [p['id'] for p in (await backend.get_installations())['profiles']] == ['legacy']
+
+
+@pytest.mark.parametrize('selection', ['connected', 'unknown', 'disconnected'])
+def test_desktop_binds_installation_before_backend_import(isolated, selection):
+    entry = profile(isolated / 'RetroBat 東京')
+    InstallationStore(paths.machine_dir()).save([entry])
+    if selection == 'disconnected':
+        Path(entry.root).rmdir()
+    env = {**os.environ, 'LUDO_INSTALLATION': 'missing' if selection == 'unknown' else entry.id}
+    env.pop('LUDO_PROFILE', None)
+    server = Path(__file__).resolve().parents[2] / 'desktop' / 'backend' / 'server.py'
+    script = (
+        "import runpy, sys; runpy.run_path(sys.argv[1]); "
+        "from romm_sync_engine import paths; "
+        "print('selected=' + paths.installation().id); print(paths.config_dir())"
+    )
+    result = subprocess.run([sys.executable, '-c', script, str(server)],
+                            env=env, capture_output=True, text=True,
+                            encoding='utf-8', timeout=30)
+    if selection == 'connected':
+        assert result.returncode == 0, result.stderr
+        assert 'selected=retrobat' in result.stdout
+        assert str(entry.state_dir('default')) in result.stdout
+    else:
+        assert result.returncode != 0
+        assert ('Unknown installation' if selection == 'unknown' else 'disconnected') in result.stderr
