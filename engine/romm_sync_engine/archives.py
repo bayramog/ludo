@@ -36,7 +36,7 @@ def _staging(parent):
         raise
     finally:
         if not preserve:
-            _make_stage_readable(folder, writable=True)
+            _make_stage_readable(folder, cleanup=True)
             shutil.rmtree(folder)
 
 
@@ -50,7 +50,7 @@ def _is_link(path):
             bool(getattr(info, 'st_file_attributes', 0) & 0x400))
 
 
-def _make_stage_readable(folder, writable=False):
+def _make_stage_readable(folder, cleanup=False):
     # 7z can store mode 000, including py7zr 1.1.0's in-memory fixtures.
     # Normalize owner access without following links or granting file execute access.
     pending = [folder]
@@ -62,9 +62,11 @@ def _make_stage_readable(folder, writable=False):
             if stat.S_ISDIR(mode):
                 path.chmod(stat.S_IMODE(mode) | stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
                 pending.append(path)
-            elif stat.S_ISREG(mode):
+            elif stat.S_ISREG(mode) and (not cleanup or os.name == 'nt'):
+                # POSIX unlink needs no file permission change; backups may
+                # share an inode with an original outside this transaction.
                 path.chmod(stat.S_IMODE(mode) | stat.S_IRUSR |
-                           (stat.S_IWUSR if writable else 0))
+                           (stat.S_IWUSR if cleanup else 0))
 
 
 def _member_path(name):

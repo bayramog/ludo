@@ -105,8 +105,10 @@ Destination links/reparse points are checked again immediately before commit
 and rollback operations, not just before decompression.
 Restrictive 7z Unix modes are normalized for owner read/traversal in staging;
 file execute/read-only flags are preserved. This also handles py7zr 1.1.0's
-mode-000 in-memory entries. Discarded staging content is made owner-writable
-for cleanup, without following links or modifying retained recovery backups.
+mode-000 in-memory entries. Discarded staging directories (and Windows
+read-only files) are made owner-writable for cleanup, without following links
+or modifying retained recovery backups. POSIX file permissions are not changed
+on cleanup, preserving originals that share an inode with a discarded backup.
 Cancellation reaps the child, rolls back output and retains the source archive.
 If restoring a backup is itself blocked, the backup directory is retained and
 the diagnostic gives its exact recovery path; original backups are never
