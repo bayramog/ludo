@@ -1,0 +1,42 @@
+name: Windows compatibility baseline
+
+on:
+  push:
+    branches: ['**']
+    tags-ignore: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  contracts:
+    name: Windows contracts (Python ${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11', '3.13']
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install shared engine and backend
+        run: |
+          python -m pip install -e engine
+          python -m pip install -e "app[test]"
+      - name: Baseline collector contracts
+        run: python -m unittest discover -s scripts/tests -v
+      # Existing #6/#7 contracts include simulated Windows paths and native
+      # process contention. Full portable-suite selection belongs to #11.
+      - name: Native contracts and fixture evidence
+        run: python scripts/compat_baseline.py --suite windows-contracts --output compat-evidence/contracts
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: baseline-windows-contracts-${{ matrix.python }}-${{ github.sha }}
+          path: compat-evidence/contracts/
+          if-no-files-found: error
+          retention-days: 14
