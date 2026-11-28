@@ -120,6 +120,9 @@ sigil-build/
 # .venv/ rule above -- that matches the exact name, not this suffixed one.
 engine/.venv-tests/
 
+# Local compatibility baseline reports and raw fixture logs.
+compat-evidence/
+
 # Build-time embedded release token (scripts/embed-token.sh)
 app/ludo_app/_token.py
 
