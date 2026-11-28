@@ -26,6 +26,13 @@ CORE_EVIDENCE = {
         'systems': ('amiga1200', 'amiga4000', 'amiga500', 'amigacd32', 'amigacdtv'),
         'savestate': 'true', 'libretro_saves': None,
     },
+    'applewin': {'systems': ('apple2',), 'savestate': 'true', 'libretro_saves': 'true'},
+    'ardens': {'systems': ('arduboy',), 'savestate': 'true', 'libretro_saves': None},
+    'arduous': {'systems': ('arduboy',), 'savestate': 'false', 'libretro_saves': None},
+    'atari800': {
+        'systems': ('atari5200', 'atari800'), 'savestate': 'true', 'libretro_saves': 'false',
+    },
+    'azahar': {'systems': ('3ds',), 'savestate': 'true', 'libretro_saves': 'true'},
 }
 
 
