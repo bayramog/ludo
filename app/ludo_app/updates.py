@@ -4,16 +4,31 @@ import json
 import re
 import shutil
 import tempfile
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from urllib.parse import quote, urlsplit
+
+from romm_sync_engine.process_lock import ProcessLock
+
+
+def is_release_version(value) -> bool:
+    if not isinstance(value, str) or not re.fullmatch(
+            r"v?(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+            r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+            r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?", value):
+        return False
+    pre = value.split("+", 1)[0].partition("-")[2]
+    return all(not (part.isdigit() and len(part) > 1 and part.startswith("0"))
+               for part in pre.split("."))
 
 
 def validate_asset(release: dict, asset: dict, repository: str, api: str) -> None:
     tag, name = release.get("tag_name", ""), asset.get("name", "")
-    if not re.fullmatch(r"v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?", tag):
+    if not is_release_version(tag):
         raise ValueError("Invalid release version")
     if (not name or name in {".", ".."} or name.endswith((" ", "."))
-            or any(c in '<>:"/\\|?*' or ord(c) < 32 for c in name)):
+            or any(c in '<>:"/\\|?*' or ord(c) < 32 for c in name)
+            or re.match(r"(?i)^(?:CON|PRN|AUX|NUL|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3])(?:\.|$)", name)):
         raise ValueError("Invalid update asset name")
     public = f"https://github.com/{repository}/releases/download/{quote(tag, safe='')}/{quote(name, safe='')}"
     if asset.get("browser_download_url") != public:
@@ -58,17 +73,40 @@ def validate_windows_installer(path: Path) -> None:
             raise ValueError("Invalid Windows x64 installer bootstrap")
 
 
+@contextmanager
+def locked_state(state: Path):
+    """Reject still-draining or foreign sync/install writers before snapshotting."""
+    profiles = state / "profiles"
+    roots = [state]
+    if profiles.exists():
+        roots.extend(sorted(path for path in profiles.iterdir() if path.is_dir()))
+    with ExitStack() as locks:
+        for root in roots:
+            for name in ("autosync.lock", "installs.lock"):
+                lock = ProcessLock(root / name)
+                if not lock.acquire():
+                    raise RuntimeError(f"Sync or installs are still active in {root}; close other Ludo instances")
+                locks.callback(lock.release)
+        yield
+
+
 def backup_state(state: Path, destination: Path, provenance: dict) -> Path:
     """Snapshot all profiles before handoff; never publish a partial backup.
 
     Updates live under the machine state root and are excluded to avoid
     recursively copying downloads/backups. External ROMs/saves are untouched.
     """
+    state, destination = state.resolve(), destination.resolve()
+    updates = state / "updates"
+    if destination.is_relative_to(state) and not destination.is_relative_to(updates):
+        raise ValueError("Backup destination must be outside state or under updates")
     destination.mkdir(parents=True, exist_ok=True, mode=0o700)
     def exclude(directory, names):
         return [name for name in names
-                if (Path(directory) == state and name == "updates")
-                or name.endswith((".lock", ".sock"))]
+                if Path(directory) / name == updates
+                or ((Path(directory) == state or Path(directory).parent == state / "profiles")
+                    and name in {"autosync.lock", "installs.lock"})
+                or (Path(directory) / name).is_socket()]
     with tempfile.TemporaryDirectory(dir=destination, prefix=".backup-") as temp:
         staged = Path(temp) / "snapshot"
         staged.mkdir(mode=0o700)

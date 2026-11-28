@@ -33,6 +33,14 @@ export type LaunchSpec = {
 
 export type UpdateStrategy = "appimage" | "windows-installer" | "manual" | "decky";
 
+export type HostUpdates = {
+  /** False means unavailable; a rejected handoff must not start a second install. */
+  installPlugin(url: string | null, version: string, hooks: {
+    beforeReload(): void;
+    progress(percent: number): void;
+  }): Promise<boolean>;
+};
+
 /**
  * What this shell can do that another might not.
  *
@@ -282,6 +290,7 @@ export type HostShell = {
   readonly launcher: HostLauncher;
   readonly focus: HostFocus;
   readonly events: HostEvents;
+  readonly updates: HostUpdates;
 
   /**
    * The document the UI's focused element actually lives in.

@@ -3,13 +3,16 @@ import hashlib
 import json
 from pathlib import Path
 import struct
+import asyncio
+import threading
 
 import pytest
 import requests
+from romm_sync_engine.process_lock import ProcessLock
 
 from ludo_app import backend as mod
 from ludo_app.host import HostProfile, desktop_host, read_update_distribution
-from ludo_app.updates import backup_state, sha256_file
+from ludo_app.updates import backup_state, sha256_file, validate_asset
 
 
 def pe(machine=0x14C, magic=0x10B):
@@ -20,7 +23,7 @@ def pe(machine=0x14C, magic=0x10B):
     return bytes(header) + b"PE\0\0" + struct.pack("<H", machine) + bytes(18) + struct.pack("<H", magic)
 
 
-def release(version="1.1.0", suffix="-windows-x64-setup.exe", body=None,
+def release(version="1.1.0", suffix="-win-x64-setup.exe", body=None,
             repository="bayramog/ludo"):
     name = f"Ludo-v{version}{suffix}"
     return {"tag_name": f"v{version}", "prerelease": "-" in version, "assets": [{
@@ -36,8 +39,8 @@ async def hosts(tmp_path):
     instances = []
 
     def make(strategy="windows-installer", version="1.0.0"):
-        suffix = {"windows-installer": "-windows-x64-setup.exe",
-                  "manual": "-windows-x64-portable.zip", "decky": "-decky.zip",
+        suffix = {"windows-installer": "-win-x64-setup.exe",
+                  "manual": "-win-x64-portable.zip", "decky": "-decky.zip",
                   "appimage": "-x86_64.AppImage"}[strategy]
         instance = mod.LudoBackend(host=HostProfile(
             version, suffix, tmp_path / "updates", "test", update_strategy=strategy))
@@ -80,8 +83,8 @@ def github(monkeypatch):
 
 
 @pytest.mark.parametrize("system,machine,distribution,strategy,suffix", [
-    ("Windows", "AMD64", "nsis", "windows-installer", "-windows-x64-setup.exe"),
-    ("Windows", "x86_64", "portable", "manual", "-windows-x64-portable.zip"),
+    ("Windows", "AMD64", "nsis", "windows-installer", "-win-x64-setup.exe"),
+    ("Windows", "x86_64", "portable", "manual", "-win-x64-portable.zip"),
     ("Windows", "AMD64", None, "disabled", ""),
     ("Windows", "AMD64", "unknown", "disabled", ""),
     ("Windows", "ARM64", "nsis", "disabled", ""),
@@ -135,7 +138,7 @@ async def test_invalid_provenance_never_becomes_downloadable(hosts, github, muta
     elif mutation == "query":
         artifact["browser_download_url"] += "?redirect=upstream"
     elif mutation == "wrong-version":
-        artifact["name"] = "Ludo-v9.0.0-windows-x64-setup.exe"
+        artifact["name"] = "Ludo-v9.0.0-win-x64-setup.exe"
         artifact["browser_download_url"] = "https://github.com/bayramog/ludo/releases/download/v1.1.0/" + artifact["name"]
     else:
         artifact.pop("digest")
@@ -202,8 +205,9 @@ async def test_draft_and_missing_platform_do_not_outrank_complete_release(hosts,
     assert (await hosts().check_for_update("beta"))["latest"] == "1.1.0"
 
 
-@pytest.mark.parametrize("failure", ["offline", "http", "hash", "html", "arm", "truncated"])
-async def test_failed_download_preserves_previous_artifact_and_user_data(hosts, github, tmp_path, failure):
+@pytest.mark.parametrize("failure", ["offline", "http", "hash", "html", "arm", "truncated", "sharing"])
+async def test_failed_download_preserves_previous_artifact_and_user_data(
+        hosts, github, tmp_path, monkeypatch, failure):
     instance = hosts()
     if failure == "html":
         github["body"] = b"<html>not an installer</html>"
@@ -225,6 +229,10 @@ async def test_failed_download_preserves_previous_artifact_and_user_data(hosts, 
         github["body"] += b"changed"
     elif failure == "truncated":
         github["truncated"] = True
+    elif failure == "sharing":
+        def locked_destination(*args):
+            raise PermissionError("fixture sharing violation")
+        monkeypatch.setattr(mod.os, "replace", locked_destination)
     result = await instance.download_update(offer["url"], offer["asset_name"])
     assert not result["success"]
     assert dest.read_bytes() == b"previous artifact"
@@ -257,13 +265,17 @@ async def test_installer_handoff_backs_up_state_without_claiming_installed_versi
     assert (provenance["current"], provenance["target"], provenance["repository"]) == (
         "1.0.0", "1.1.0", "bayramog/ludo")
     assert provenance["sha256"] == download["sha256"]
-    assert calls == ["stop", ([download["path"]], {"shell": False})]
+    assert calls == ["stop", ([download["path"]], {"shell": False, "creationflags": 0x01000000})]
     assert not (await instance.apply_update(download["path"]))["success"]
-    assert calls == ["stop", ([download["path"]], {"shell": False})]
+    assert calls == ["stop", ([download["path"]], {"shell": False, "creationflags": 0x01000000})]
+    pending = await instance.check_for_update("beta")
+    assert pending["installer_started"] and not pending["available"]
+    assert pending["current"] == "1.0.0" and pending["latest"] == "1.1.0"
+    assert not (await instance.download_update(offer["url"], offer["asset_name"]))["success"]
     assert settings.read_text() == "roms=D:\\Games\nsaves=E:\\Saves"
 
 
-@pytest.mark.parametrize("failure", ["tamper", "backup", "spawn"])
+@pytest.mark.parametrize("failure", ["tamper", "backup", "spawn", "backup-tamper"])
 async def test_installer_failure_never_changes_data_or_version(hosts, github, tmp_path, monkeypatch, failure):
     instance = hosts()
     state = tmp_path / "machine"
@@ -288,6 +300,12 @@ async def test_installer_failure_never_changes_data_or_version(hosts, github, tm
         def failed_backup(*args):
             raise OSError("disk full")
         monkeypatch.setattr(mod, "backup_state", failed_backup)
+    elif failure == "backup-tamper":
+        def tamper_during_backup(*args):
+            snapshot = backup_state(*args)
+            Path(download["path"]).write_bytes(pe() + b"tampered")
+            return snapshot
+        monkeypatch.setattr(mod, "backup_state", tamper_during_backup)
     result = await instance.apply_update(download["path"])
     assert not result["success"] and not calls
     assert settings.read_bytes() == b"original"
@@ -295,7 +313,7 @@ async def test_installer_failure_never_changes_data_or_version(hosts, github, tm
 
 
 async def test_manual_portable_never_downloads_or_applies(hosts, github):
-    github["releases"] = [release(suffix="-windows-x64-portable.zip")]
+    github["releases"] = [release(suffix="-win-x64-portable.zip")]
     instance = hosts("manual")
     offer = await instance.check_for_update("stable")
     assert offer["success"] and offer["available"] and offer["strategy"] == "manual"
@@ -311,7 +329,9 @@ def test_backup_failed_write_recovery_and_manual_rollback(tmp_path, monkeypatch)
     (state / "updates" / "backups").mkdir(parents=True)
     (state / "settings.ini").write_bytes(b"original paths")
     (state / "updates" / "artifact.exe").write_bytes(b"do not copy")
-    (state / "runtime.lock").write_bytes(b"transient lock")
+    (state / "autosync.lock").write_bytes(b"transient lock")
+    (state / "user.lock").write_bytes(b"user data")
+    (state / "user.sock").write_bytes(b"ordinary file")
     (state / "profiles" / "updates").mkdir(parents=True)
     (state / "profiles" / "updates" / "settings.ini").write_bytes(b"profile named updates")
     backups = state / "updates" / "backups"
@@ -329,7 +349,9 @@ def test_backup_failed_write_recovery_and_manual_rollback(tmp_path, monkeypatch)
     monkeypatch.setattr(mod.shutil, "copytree", original)
     snapshot = backup_state(state, backups, {"current": "1.0.0"})
     assert not (snapshot / "state" / "updates").exists()
-    assert not (snapshot / "state" / "runtime.lock").exists()
+    assert not (snapshot / "state" / "autosync.lock").exists()
+    assert (snapshot / "state" / "user.lock").read_bytes() == b"user data"
+    assert (snapshot / "state" / "user.sock").read_bytes() == b"ordinary file"
     assert (snapshot / "state" / "profiles" / "updates" / "settings.ini").read_bytes() == b"profile named updates"
     (state / "settings.ini").write_bytes(b"newer settings")
     mod.shutil.copy2(snapshot / "state" / "settings.ini", state / "settings.ini")
@@ -374,3 +396,131 @@ async def test_appimage_swap_retains_previous_version_and_failure_leaves_target(
     assert Path(result["backup_path"]).read_bytes().endswith(b"old-version")
     assert target.read_bytes().endswith(b"new-version")
     assert await instance.get_plugin_version() == "1.0.0"
+    pending = await instance.check_for_update("stable")
+    assert pending["restart_required"] and not pending["available"]
+    assert not (await instance.apply_appimage_update(str(src)))["success"]
+
+
+async def test_concurrent_installer_requests_stop_sync_and_spawn_only_once(
+        hosts, github, tmp_path, monkeypatch):
+    instance = hosts()
+    state = tmp_path / "machine"
+    state.mkdir()
+    monkeypatch.setattr(mod._paths, "machine_dir", lambda: state)
+    monkeypatch.setattr("platform.system", lambda: "Windows")
+    stops, launches = [], []
+    instance._detach_sync = lambda: (lambda: stops.append("stopped"))
+    monkeypatch.setattr(mod.subprocess, "Popen", lambda *args, **kw: launches.append(args))
+    offer = await instance.check_for_update("stable")
+    download = await instance.download_update(offer["url"], offer["asset_name"])
+    results = await asyncio.gather(*(instance.apply_update(download["path"]) for _ in range(3)))
+    assert sum(result["success"] for result in results) == 1
+    assert stops == ["stopped"] and len(launches) == 1
+
+
+async def test_superseded_check_cannot_restore_offer_after_offline_check(hosts, github, monkeypatch):
+    instance = hosts()
+    entered, resume = threading.Event(), threading.Event()
+    def delayed_select(*args):
+        entered.set()
+        assert resume.wait(5)
+        return release()
+    monkeypatch.setattr(instance, "_select_release", delayed_select)
+    first = asyncio.create_task(instance.check_for_update("stable"))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        def offline(*args):
+            raise requests.ConnectionError("offline")
+        monkeypatch.setattr(instance, "_select_release", offline)
+        assert not (await instance.check_for_update("stable"))["success"]
+    finally:
+        resume.set()
+    assert not (await first)["success"]
+    artifact = release()["assets"][0]
+    assert not (await instance.download_update(artifact["browser_download_url"], artifact["name"]))["success"]
+
+
+async def test_changed_appimage_during_staging_never_replaces_working_install(
+        hosts, tmp_path, monkeypatch):
+    instance = hosts("appimage")
+    elf = b"\x7fELF" + bytes([2, 1, 1]) + bytes(9) + struct.pack("<HH", 2, 0x3E)
+    source, target = tmp_path / "new.AppImage", tmp_path / "Ludo.AppImage"
+    source.write_bytes(elf + b"verified")
+    target.write_bytes(elf + b"working")
+    monkeypatch.setenv("APPIMAGE", str(target))
+    monkeypatch.setattr("platform.machine", lambda: "x86_64")
+    instance._verified_updates[str(source)] = {"sha256": sha256_file(source)}
+    copy = mod.shutil.copy2
+    def replace_source(src, dst):
+        if src == source:
+            source.write_bytes(elf + b"unverified replacement")
+        return copy(src, dst)
+    monkeypatch.setattr(mod.shutil, "copy2", replace_source)
+    result = await instance.apply_update(str(source))
+    assert not result["success"] and "changed" in result["message"]
+    assert target.read_bytes() == elf + b"working"
+    assert not target.with_name(target.name + ".previous").exists()
+    assert not list(tmp_path.glob(".ludo-update-*"))
+
+
+def test_backup_rejects_recursive_destination_without_partial_state(tmp_path):
+    state = tmp_path / "machine"
+    state.mkdir()
+    with pytest.raises(ValueError, match="destination"):
+        backup_state(state, state / "backups", {})
+    assert list(state.iterdir()) == []
+
+
+@pytest.mark.parametrize("name", ["CON.exe", "nul.zip", "COM1.zip", "lpt9.backup",
+                                  "AUX.foo-windows-x64-setup.exe", "file. ", "file:stream"])
+def test_reserved_windows_asset_names_are_rejected(name):
+    artifact = release()["assets"][0]
+    artifact["name"] = name
+    with pytest.raises(ValueError, match="asset name"):
+        validate_asset(release(), artifact, "bayramog/ludo", mod.GITHUB_API)
+
+
+@pytest.mark.parametrize("tag", ["v01.1.0", "v1.1.0-beta..1", "v1.1.0-01",
+                               "v1.1.0+", "v1.1.0-beta.1", "v1\u0662.1.0"])
+async def test_stable_channel_rejects_invalid_or_mislabelled_prereleases(hosts, github, tag):
+    invalid = release(tag.removeprefix("v"))
+    invalid["prerelease"] = False
+    github["releases"] = [invalid, release("1.0.1")]
+    result = await hosts().check_for_update("stable")
+    assert result["success"] and result["latest"] == "1.0.1"
+    assert result["history"] == [{"version": "1.0.1", "notes": ""}]
+
+
+@pytest.mark.parametrize("profile", ["default", "other"])
+@pytest.mark.parametrize("name", ["autosync.lock", "installs.lock"])
+async def test_active_state_writer_blocks_installer_and_releases_other_locks(
+        hosts, github, tmp_path, monkeypatch, profile, name):
+    instance = hosts()
+    state = tmp_path / "machine"
+    root = state if profile == "default" else state / "profiles" / profile
+    root.mkdir(parents=True)
+    settings = root / "settings.ini"
+    settings.write_bytes(b"roms=\\\\server\\share\\Games\r\nsaves=D:\\Saves\r\n")
+    monkeypatch.setattr(mod._paths, "machine_dir", lambda: state)
+    monkeypatch.setattr("platform.system", lambda: "Windows")
+    instance._detach_sync = lambda: (lambda: None)
+    launches = []
+    monkeypatch.setattr(mod.subprocess, "Popen", lambda *args, **kw: launches.append(args))
+    offer = await instance.check_for_update("stable")
+    download = await instance.download_update(offer["url"], offer["asset_name"])
+    writer = ProcessLock(root / name)
+    assert writer.acquire()
+    try:
+        result = await instance.apply_update(download["path"])
+        assert not result["success"] and "still active" in result["message"]
+        assert not launches and not (instance._host.download_dir / "backups").exists()
+        released = ProcessLock(state / "autosync.lock")
+        if profile != "default" or name != "autosync.lock":
+            assert released.acquire()
+            released.release()
+    finally:
+        writer.release()
+    result = await instance.apply_update(download["path"])
+    assert result["success"] and len(launches) == 1
+    saved = Path(result["backup_path"]) / "state" / settings.relative_to(state)
+    assert saved.read_bytes() == settings.read_bytes()

@@ -12,7 +12,7 @@ One release carries **five** artifacts, built from the same tag:
 | Decky plugin (x86_64 and aarch64) | `Ludo-v<version>-decky.zip` | Decky Loader's `install_plugin` |
 | Desktop, x86_64 | `Ludo-v<version>-x86_64.AppImage` | `apply_appimage_update` in `app/ludo_app/backend.py` |
 | Desktop, aarch64 | `Ludo-v<version>-aarch64.AppImage` | `apply_appimage_update` in `app/ludo_app/backend.py` |
-| Windows desktop, x64 | `Ludo-v<version>-win-x64-setup.exe` | Per-user NSIS, manual install/upgrade |
+| Windows desktop, x64 | `Ludo-v<version>-win-x64-setup.exe` | Per-user NSIS, verified installer handoff |
 | Windows desktop, x64 | `Ludo-v<version>-win-x64-portable.zip` | Extract and run `Ludo.exe`, manual replacement |
 
 The Decky zip serves both architectures: compiled dependencies are vendored once
@@ -20,13 +20,15 @@ per arch under `py_modules/_native/`. The AppImage is built once per arch, each 
 a native runner. A machine picks its AppImage by suffix, and neither suffix ends
 with the other.
 
-Windows artifacts use one staged embedded-Python runtime and version. CI builds
+Windows artifacts share the staged embedded-Python runtime and version, but are
+packed separately with hashed `nsis`/`portable` update distribution markers. CI builds
 them on Windows x64, exercises the actual ZIP and NSIS installer, and requires
 both before publication. Hosted Windows Server checks are not Windows 11 live
 acceptance. Native Sigil/NSZ acceptance under F1-04 remains open; see
 [F1-05 status](docs/windows/status/F1-05.md). The Windows shell deliberately
-does not advertise the Linux AppImage self-updater; platform update strategy
-is a separate issue. [Windows packaging](docs/windows/PACKAGING.md) specifies
+does not advertise the Linux AppImage self-updater. F5-02 selects the Windows
+installer handoff or manual ZIP strategy; a missing marker disables automatic
+updates. [Windows packaging](docs/windows/PACKAGING.md) specifies
 the runtime pins, licenses, writable data paths and manual migration/rollback.
 
 **They are never released separately, and never at different versions.** There
@@ -103,13 +105,13 @@ failed writes and recovery. No such live evidence was produced on this macOS hos
 
 The Windows job also requires installer and portable executable product versions
 to match the tag, a portable x64 PE, and a matching packaged `app.asar` version.
-Those checks have not run here because F1-05 packaging is absent. Header/filename
+Those native checks have not run on this macOS integration host. Header/filename
 checks alone do not prove license/provenance completeness, bundled DLL imports,
 installer behavior or device rollback. F1-05/F5-02 must supply that evidence.
 `scripts/verify-release.sh <version>` defaults to the shipping backend's release
 source. `RELEASE_REPOSITORY=bayramog/ludo` explicitly targets the fork for an
 anonymous read-only check. Its tool-only source override is not a substitute
-for the shipping release-source and update-strategy changes in F5-02.
+for a packaged build's explicit shipping release source and update strategy.
 
 ---
 
@@ -225,8 +227,8 @@ Windows artifact names reserved for #15:
 
 | Distribution | Required asset | Strategy |
 | --- | --- | --- |
-| Per-user NSIS | `Ludo-v<version>-windows-x64-setup.exe` | `windows-installer` |
-| Portable ZIP | `Ludo-v<version>-windows-x64-portable.zip` | `manual` |
+| Per-user NSIS | `Ludo-v<version>-win-x64-setup.exe` | `windows-installer` |
+| Portable ZIP | `Ludo-v<version>-win-x64-portable.zip` | `manual` |
 
 **These are packaging contracts, not artifacts produced by this branch.** #15
 must bundle the same version in `desktop/package.json` and generate
@@ -253,7 +255,10 @@ Never infer portable versus installed from the executable's directory.
 Installer offers require GitHub's `sha256:` asset digest. Downloads are staged,
 hash-checked and checked for a PE bootstrap (NSIS may use an x86 bootstrap for
 its x64 payload). Before handoff, the hash is rechecked, owned sync is stopped,
-and all machine/profile settings are copied to
+and existing auto-sync/install process locks are acquired for every profile.
+Still-draining workers or another active instance prevent handoff; bounded
+sync shutdown alone is not proof that writers have stopped. Machine/profile
+settings are then copied to
 `<machine state>/updates/backups/backup-*/state`, with a separate
 `provenance.json` recording source, old/target versions and hash. Failed backup
 prevents installer launch; failed launch leaves the state and running version
@@ -262,6 +267,13 @@ interactively, without a shell command or silent/uninstall flags. The UI asks
 the user to close Ludo; **handoff is not installation success**. Confirm the
 new version after relaunch. No updater service, tray or background lifetime
 policy is introduced.
+
+The installer hash is checked again after backup. AppImage application
+serializes against download publication and verifies the staged replacement,
+not just its source. Both strategies retain pending handoff state until
+relaunch, including across UI reloads, and reject another download/application.
+Snapshots exclude the root updates directory, known sync/install lock files
+and actual sockets, not arbitrary user files ending in `.lock` or `.sock`.
 
 Portable ZIPs are never applied or auto-downloaded by Ludo. Close Ludo, back up
 the machine state and external saves/states, download only the fork's matching
