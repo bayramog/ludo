@@ -34,5 +34,6 @@ def make_link(test, link, target, *, directory=False):
         return 'junction'
     # Reason is exactly the marker. The runner accepts only this skip, and
     # only when this exact one-line record is also printed (after WinError 1314).
-    print(f'{LINK_PROBE_SKIP_MARKER} {test.id()}', flush=True)
+    # Leading newline so unittest progress dots cannot prefix the record.
+    print(f'\n{LINK_PROBE_SKIP_MARKER} {test.id()}', flush=True)
     test.skipTest(LINK_PROBE_SKIP_MARKER)

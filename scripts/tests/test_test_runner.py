@@ -300,6 +300,22 @@ unittest.main()
         self.assertEqual(result['evidence']['skipped'], 1)
         self.assertEqual(result['allowed_skips'], ['__main__.Tests.test_link'])
 
+    def test_link_probe_record_is_recognized_after_unterminated_progress_dots(self):
+        # unittest writes progress dots without a newline; the probe starts a new line.
+        result = self.child(f'''import sys, unittest
+sys.stdout.write('....')
+sys.stdout.flush()
+print('\\n{LINK_PROBE_SKIP_MARKER} __main__.Tests.test_link')
+class Tests(unittest.TestCase):
+    def test_ok(self):
+        pass
+    def test_link(self):
+        self.skipTest('{LINK_PROBE_SKIP_MARKER}')
+unittest.main()
+''')
+        self.assertEqual(result['status'], 'passed')
+        self.assertEqual(result['allowed_skips'], ['__main__.Tests.test_link'])
+
     def test_link_probe_marker_as_a_substring_is_not_allowed(self):
         result = self.child(f'''import unittest
 print('note {LINK_PROBE_SKIP_MARKER} __main__.Tests.test_link')
@@ -345,7 +361,7 @@ unittest.main()
             with self.assertRaises(unittest.SkipTest) as caught:
                 make_link(probe, link, target)
         self.assertEqual(str(caught.exception), LINK_PROBE_SKIP_MARKER)
-        self.assertEqual(stdout.getvalue(), f'{LINK_PROBE_SKIP_MARKER} {probe.id()}\n')
+        self.assertEqual(stdout.getvalue(), f'\n{LINK_PROBE_SKIP_MARKER} {probe.id()}\n')
 
         other = OSError(5, 'access denied')
         other.winerror = 5
