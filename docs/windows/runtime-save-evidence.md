@@ -105,6 +105,28 @@ against the integration worktree read-only. No batch-owned failure remains.
 The batch's own changes do not touch desktop/UI or lifetime policy; imported
 integration changes are not additional emulator support evidence.
 
+### Second-pass verification
+
+Verified on macOS arm64, Python 3.13.16, after the implementation commits:
+
+| Exact command | Fresh result |
+| --- | --- |
+| `cd engine && PATH=$PWD/../.venv/bin:$PATH tests/run.sh retrobat_runtime_saves` | Passed: 16 tests, no skips; all 37 variants and 630 additional jgenesis extension/mode/slot selections. |
+| `cd app && ../.venv/bin/pytest -q` | Passed: 717 tests, no skips; 135.51 seconds. |
+| `cd engine && PATH=$PWD/../.venv/bin:$PATH tests/run.sh` | Exit 1: 100 selected files, 94 passed, six inherited macOS failed groups, two documented native-library exclusions. |
+| `PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -B ../integration-20261128/engine/tests/run.py --native bios_readiness_sigil dreamcast_sync emulator_saves_process play_sessions_linux_boot switch_content_sigil title_ids_sigil` | Read-only comparison: the same six groups failed against integration-worktree scripts; no batch-owned final failure. |
+| `.venv/bin/python -m unittest discover -s scripts/tests -p 'test_test_runner.py' -q` | Passed: 32 runner-contract tests. |
+| `git diff --check` | Passed. |
+
+The failed groups are `test_bios_readiness_sigil`, `test_dreamcast_sync`,
+`test_emulator_saves_process`, `test_play_sessions_linux_boot`,
+`test_switch_content_sigil` and `test_title_ids_sigil`. Native-library exclusions
+are `test_save_convert` and `test_sigil_saves`; neither is an executed pass.
+Intermediate Gopher64 fixture/expectation failures were fixed before the final
+run. The initial merge imported `1dddcd4`; the read-only comparison worktree
+reported a later externally advanced commit `d475caa`. Neither that worktree
+nor any other branch was modified.
+
 ## Live evidence still required
 
 For every variant record Windows 11 x64 build, RetroBat/launcher/emulator version
