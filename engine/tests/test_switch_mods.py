@@ -1,5 +1,6 @@
 """Synthetic packages only; run directly or through tests/run.sh mods."""
 import json
+import queue
 import stat
 import sys
 import tempfile
@@ -7,6 +8,9 @@ import unittest
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
+
+from emudeck_fixture import directory_link, remove_directory_link
+from lock_process_helper import LockProcess, TIMEOUT
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from romm_sync_engine import switch_mods as M
@@ -147,10 +151,56 @@ class ModPackages(unittest.TestCase):
         outside = self.root / 'elsewhere'
         outside.mkdir()
         (self.root / 'load' / TITLE).mkdir(parents=True)
-        (self.root / 'load' / TITLE / 'Example').symlink_to(outside, target_is_directory=True)
+        link = self.root / 'load' / TITLE / 'Example'
+        directory_link(link, outside)
+        self.addCleanup(remove_directory_link, link)
         with self.assertRaises(M.ModError):
             self.install()
         self.assertEqual(list(outside.iterdir()), [])
+
+    def test_transactions_wait_for_other_process_and_preserve_lock_identity(self):
+        path = self.installer.state_dir / 'lock'
+        owner = LockProcess(path, 'mod')
+        self.addCleanup(owner.close)
+        identity = path.stat().st_ino
+        contender = LockProcess(path, 'mod', deferred=True)
+        self.addCleanup(contender.close)
+        self.assertTrue(owner.acquired)
+        self.assertEqual(contender.command('acquire'), {'waiting': True})
+        with self.assertRaises(queue.Empty):
+            contender.messages.get(timeout=.2)
+        owner.command('release')
+        self.assertTrue(contender.receive()['acquired'])
+        self.assertEqual(owner.command('acquire'), {'waiting': True})
+        with self.assertRaises(queue.Empty):
+            owner.messages.get(timeout=.2)
+        contender.command('release')
+        self.assertTrue(owner.receive()['acquired'])
+        owner.command('release')
+        owner.command('release')
+        self.assertEqual(path.stat().st_ino, identity)
+
+    def test_transaction_crash_releases_lock_for_recovery(self):
+        path = self.installer.state_dir / 'lock'
+        owner = LockProcess(path, 'mod')
+        self.addCleanup(owner.close)
+        self.assertTrue(owner.acquired)
+        identity = path.stat().st_ino
+        owner.process.stdin.write('crash\n')
+        owner.process.stdin.flush()
+        owner.process.wait(timeout=TIMEOUT)
+        self.install()
+        self.installer.remove('one', TITLE)
+        self.assertEqual(path.stat().st_ino, identity)
+
+    def test_lock_error_is_visible_before_transaction_mutation(self):
+        from romm_sync_engine.process_lock import ProcessLock
+        with patch.object(ProcessLock, 'acquire', side_effect=PermissionError('lock denied')):
+            with self.assertRaisesRegex(PermissionError, 'lock denied'):
+                self.install()
+        self.assertFalse((self.root / MOD).exists())
+        self.assertFalse((self.installer.state_dir / 'pending.json').exists())
+        self.install()
 
     def test_unowned_different_file_blocks_install_without_any_changes(self):
         path = self.root / CONFIG

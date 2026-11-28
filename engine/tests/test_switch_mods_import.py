@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Importing mod helpers must not require their POSIX transaction lock."""
+"""Mod helpers import without fcntl; native transactions run on every host."""
 import os
 from pathlib import Path
 import subprocess
@@ -9,13 +9,15 @@ import unittest
 
 
 class ModImportTests(unittest.TestCase):
-    def test_missing_fcntl_allows_import_but_refuses_transactions(self):
-        # A fresh interpreter with fcntl explicitly unavailable, not a fake
-        # lock implementation. Native Windows backend tests use the real OS.
+    def test_import_without_fcntl_then_native_transactions(self):
+        # Windows keeps fcntl unavailable throughout the real transaction.
+        # POSIX restores its native locking module after the import probe.
         program = '''
 import importlib.abc
+import os
 from pathlib import Path
 import sys
+import zipfile
 
 class NoFcntl(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
@@ -23,22 +25,29 @@ class NoFcntl(importlib.abc.MetaPathFinder):
             raise ModuleNotFoundError('fcntl is unavailable', name='fcntl')
 
 sys.modules.pop('fcntl', None)
-sys.meta_path.insert(0, NoFcntl())
+finder = NoFcntl()
+sys.meta_path.insert(0, finder)
 sys.path.insert(0, sys.argv[1])
 from romm_sync_engine import switch_mods
+assert 'fcntl' not in sys.modules
+if os.name != 'nt':
+    sys.meta_path.remove(finder)
 
 root = Path.cwd()
 installer = switch_mods.Installer(root / 'state', root / 'load', root / 'sdmc', lambda: False)
-for operation in (installer.recover,
-                  lambda: installer.install(root / 'missing.zip', '0100F2C0115B6000', 'mod', 'Mod'),
-                  lambda: installer.remove('mod', '0100F2C0115B6000')):
-    try:
-        operation()
-    except ModuleNotFoundError as error:
-        assert error.name == 'fcntl', error
-    else:
-        raise AssertionError('mod transaction ran without its lock')
-assert not (root / 'state').exists(), 'state was touched before locking was available'
+title = '0100F2C0115B6000'
+target = root / 'load' / title / 'Mod' / 'exefs' / 'code'
+archive = root / 'mod.zip'
+with zipfile.ZipFile(archive, 'w') as z:
+    z.writestr(f'load/{title}/Mod/exefs/code', b'code')
+installer.recover()
+assert installer.install(archive, title, 'mod', 'Mod')['status'] == 'ok'
+assert target.read_bytes() == b'code'
+installer.remove('mod', title)
+assert not target.exists()
+assert (root / 'state' / 'lock').exists()
+if os.name == 'nt':
+    assert 'fcntl' not in sys.modules
 '''
         with tempfile.TemporaryDirectory(prefix='ludo-mod-import-') as home:
             env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1')

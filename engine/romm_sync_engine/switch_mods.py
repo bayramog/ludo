@@ -17,6 +17,8 @@ import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 
+from .archives import _is_link
+
 MAX_FILES = 10_000
 MAX_FILE_BYTES = 256 * 1024 * 1024
 MAX_TOTAL_BYTES = 1024 * 1024 * 1024
@@ -217,19 +219,16 @@ class Installer:
 
     @contextmanager
     def _locked(self):
-        # Loading the shared backend must not require this POSIX-only feature.
-        # Mod transactions still require flock; fail before touching state if
-        # it is unavailable, without weakening the existing blocking lock.
-        import fcntl
+        from .process_lock import ProcessLock
 
         with _LOCK:
             self.state_dir.mkdir(parents=True, exist_ok=True)
-            with (self.state_dir / 'lock').open('a') as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(lock, fcntl.LOCK_UN)
+            lock = ProcessLock(self.state_dir / 'lock')
+            try:
+                lock.acquire(blocking=True)
+                yield
+            finally:
+                lock.release()
 
     def _path(self, logical, title_id):
         if _target(logical, title_id) != logical:
@@ -239,7 +238,7 @@ class Installer:
         path = base
         for part in parts:
             path = path / part
-            if path.is_symlink():
+            if _is_link(path):
                 raise ModError('Destination contains a symbolic link')
         return path
 

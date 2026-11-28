@@ -41,12 +41,12 @@ jobs:
       - name: Native process locks and autosync ownership
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: python engine/tests/test_process_lock.py 2>&1 | tee process-lock-native.txt
-      - name: Mod helper import and unavailable POSIX lock
+      - name: Mod helper import and native mod transaction locks
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
-        run: python engine/tests/test_switch_mods_import.py 2>&1 | tee process-lock-import.txt
+        run: python engine/tests/run.py --native switch_mod 2>&1 | tee process-lock-mods.txt
       - name: Backend install ownership and actual download shutdown
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
-        run: python -m pytest -q app/tests/test_device_installs.py --junitxml=process-lock-installs.xml 2>&1 | tee process-lock-installs.txt
+        run: python -m pytest -q app/tests/test_device_installs.py app/tests/test_mod_packages_transactions.py --junitxml=process-lock-installs.xml 2>&1 | tee process-lock-installs.txt
       - name: Backend replacement autosync and cancelled restarts
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: python -m pytest -q app/tests/test_autosync_restart.py --junitxml=process-lock-restarts.xml 2>&1 | tee process-lock-restarts.txt
