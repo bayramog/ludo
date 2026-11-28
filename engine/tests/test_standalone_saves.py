@@ -12,6 +12,34 @@ from romm_sync_engine.retrobat_launcher import LaunchContext
 from romm_sync_engine import standalone_saves as S
 
 
+VARIANTS = {
+    ('chihiro', 'xemu-chihiro', ''),
+    ('saturn', 'ymir', ''),
+    ('saturn', 'yabasanshiro', ''),
+    ('switch', 'yuzu', ''),
+    ('xbox', 'xemu', ''),
+    ('xbox360', 'xenia', ''),
+    ('xbox360', 'xenia-canary', ''),
+    ('xbox360', 'xenia-edge', ''),
+    ('xbox360', 'xenia-manager', 'canary'),
+    ('xbox360', 'xenia-manager', 'mousehook'),
+    ('xbox360', 'xenia-manager', 'netplay'),
+    ('amiga500', 'winuae', ''),
+    ('amiga1200', 'winuae', ''),
+    ('amiga4000', 'winuae', ''),
+    ('amigacd32', 'winuae', ''),
+    ('amigacdtv', 'winuae', ''),
+    ('x68000', 'xm6pro', ''),
+    ('zxspectrum', 'zesarux', ''),
+    ('zinc', 'zinc', ''),
+    ('coco', 'xroar', ''),
+    ('dragon32', 'xroar', ''),
+    ('fmtowns', 'tsugaru', 'tsugaru'),
+    ('psvita', 'vita3k', ''),
+}
+ALIASES = {('amigacd32', 'winuae', 'cd32'), ('amigacdtv', 'winuae', 'cdtv')}
+
+
 class StandaloneSaveTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -35,9 +63,8 @@ class StandaloneSaveTests(unittest.TestCase):
                     for core in emulator.findall('cores/core') or [None]:
                         variants.append((system.findtext('name'), runtime,
                                          core.text if core is not None else ''))
-        self.assertEqual({runtime for _, runtime, _ in variants}, set(S.POLICIES))
-        self.assertEqual(len(variants), 23)
-        variants.extend([('amigacd32', 'winuae', 'cd32'), ('amigacdtv', 'winuae', 'cdtv')])
+        self.assertEqual(set(variants), VARIANTS)
+        variants.extend(ALIASES)
         for system, runtime, core in variants:
             with self.subTest(system=system, runtime=runtime, core=core):
                 context = LaunchContext(system, runtime, core, '', '', '', ())
@@ -82,6 +109,55 @@ snapshot_store_path = 'D:\states\shared.qcow2'
                 self.assertEqual(S.storage_locations(runtime, config, self.root),
                                  {'content': None, 'storage': None})
 
+    def test_xenia_relative_content_requires_its_proven_storage_base(self):
+        for runtime in ('xenia', 'xenia-canary', 'xenia-edge', 'xenia-manager'):
+            with self.subTest(runtime=runtime):
+                config = self.config("[Storage]\ncontent_root = 'games/content'\n"
+                                     "storage_root = 'D:\\data'\n")
+                result = S.storage_locations(runtime, config, r'C:\launch', windows=True)
+                expected = r'D:\data\games\content' if runtime in ('xenia', 'xenia-canary') else None
+                self.assertEqual(result, {'content': expected, 'storage': r'D:\data'})
+                config = self.config("[Storage]\ncontent_root = 'games/content'\n")
+                self.assertIsNone(S.storage_locations(runtime, config, r'C:\launch',
+                                                     windows=True)['content'])
+
+    def test_config_resolution_for_every_manifest_variant_and_alias(self):
+        fixtures = {
+            'xemu': ("[sys.files]\nhdd_path = '../disk.qcow2'\neeprom_path = '../eeprom.bin'\n",
+                     {'hdd': r'C:\disk.qcow2', 'eeprom': r'C:\eeprom.bin'}),
+            'xemu-chihiro': ("[sys.files]\nhdd_path = '../disk.qcow2'\n"
+                            "[chihiro.roms]\nsnapshot_store_path = '../snapshots.qcow2'\n",
+                            {'hdd': r'C:\disk.qcow2', 'eeprom': None,
+                             'snapshot_store': r'C:\snapshots.qcow2'}),
+            'winuae': ('[WinUAE]\nStatefilePath=../states\nSaveimagePath=../images\nNVRAMPath=../nvram\n',
+                       {'states': r'C:\states', 'saveimages': r'C:\images', 'nvram': r'C:\nvram'}),
+            'yabasanshiro': ('[0.9.11]\nGeneral\\SaveStates=../states\nMemory\\Path=../bkram.bin\n',
+                            {'states': r'C:\states', 'backup_ram': r'C:\bkram.bin'}),
+            'ymir': ("[General.PathOverrides]\nBackupMemory = '../backup'\n"
+                     "PersistentState = '../persist'\nSaveStates = '../states'\n"
+                     "[System]\nInternalBackupRAMImagePath = 'bup-int.bin'\n"
+                     "[Cartridge.BackupRAM]\nImagePath = 'bup-ext.bin'\n",
+                     {'backup_memory': r'C:\backup', 'persistent_state': r'C:\persist',
+                      'states': r'C:\states', 'internal_backup_ram': r'C:\launch\bup-int.bin',
+                      'cartridge_backup_ram': r'C:\launch\bup-ext.bin'}),
+        }
+        xenia = ("[Storage]\ncontent_root = 'D:\\content'\nstorage_root = 'D:\\storage'\n",
+                 {'content': r'D:\content', 'storage': r'D:\storage'})
+        for runtime in ('xenia', 'xenia-canary', 'xenia-edge', 'xenia-manager'):
+            fixtures[runtime] = xenia
+        for system, runtime, core in VARIANTS | ALIASES:
+            with self.subTest(system=system, runtime=runtime, core=core):
+                if runtime in fixtures:
+                    text, expected = fixtures[runtime]
+                    config = self.config(text)
+                    before = config.read_bytes()
+                    self.assertEqual(S.storage_locations(runtime, config, r'C:\launch',
+                                                         windows=True), expected)
+                    self.assertEqual(config.read_bytes(), before)
+                else:
+                    with self.assertRaises(NotImplementedError):
+                        S.storage_locations(runtime, self.config(''), r'C:\launch', windows=True)
+
     def test_effective_ini_overrides_and_ymir_explicit_image_base(self):
         config = self.config('[WinUAE]\nStatefilePath=..\\states\nNVRAMPath=D:\\nvram\n')
         self.assertEqual(S.storage_locations('winuae', config, r'C:\emu', windows=True),
@@ -100,13 +176,26 @@ snapshot_store_path = 'D:\states\shared.qcow2'
 
     def test_bad_or_unknown_configuration_is_explicit_and_never_written(self):
         for text in ("[Storage]\ncontent_root = 3\n", '[Storage\n',
-                     "[Storage]\ncontent_root = 'C:relative'\n"):
+                     "[Storage]\ncontent_root = 'C:relative'\n", 'Storage = []\n'):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 S.storage_locations('xenia', self.config(text), r'C:\selected', windows=True)
         with self.assertRaises(NotImplementedError):
             S.storage_locations('vita3k', self.config(''), self.root)
         with self.assertRaises(FileNotFoundError):
             S.storage_locations('xemu', self.root / 'missing', self.root)
+
+    def test_ini_defaults_and_path_sentinels_do_not_invent_storage(self):
+        config = self.config('[DEFAULT]\nStatefilePath=D:\\unrelated\n[WinUAE]\nNVRAMPath=   \n')
+        self.assertEqual(S.storage_locations('winuae', config, r'C:\launch', windows=True),
+                         {'states': None, 'saveimages': None, 'nvram': None})
+        config = self.config("[sys.files]\nhdd_path = 'default'\neeprom_path = '   '\n")
+        self.assertEqual(S.storage_locations('xemu', config, r'C:\launch', windows=True),
+                         {'hdd': r'C:\launch\default', 'eeprom': None})
+        config = self.config("[General.PathOverrides]\nSaveStates = 'default'\n"
+                             "[System]\nInternalBackupRAMImagePath = 'default'\n")
+        result = S.storage_locations('ymir', config, r'C:\launch', windows=True)
+        self.assertIsNone(result['states'])
+        self.assertEqual(result['internal_backup_ram'], r'C:\launch\default')
 
 
 if __name__ == '__main__':

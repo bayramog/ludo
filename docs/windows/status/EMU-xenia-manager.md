@@ -24,4 +24,13 @@ Sources: [8.3.1 manifest/core list](https://github.com/RetroBat-Official/retroba
 
 No production sync routing, writes or migration. Use F3 format-aware ownership
 before transfers; real backup/failure recovery/rollback remain open.
+## Second-pass review
+
+Each of canary, mousehook and netplay now exercises effective-config
+diagnostics, in addition to its refusal fixture. Absolute content overrides
+remain readable; relative content stays unresolved rather than using launch
+CWD or inheriting standalone Canary's rule for all managed forks. The manager
+core name alone does not prove the installed executable's path semantics.
+No transfer, default-root inference or cross-core compatibility was enabled.
+
 Fixture command: `cd engine && ../.venv/bin/python tests/test_standalone_saves.py`.

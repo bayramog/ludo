@@ -5,7 +5,7 @@ below are diagnostic storage locations, never proof of per-game ownership.
 """
 import configparser
 from dataclasses import asdict
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import tomllib
 
 from .installations import Capability
@@ -78,6 +78,14 @@ for _runtime in ('xenia-canary', 'xenia-edge', 'xenia-manager'):
     CONFIG_PATHS[_runtime] = CONFIG_PATHS['xenia']
 
 
+def _configured_path(raw, base, *, windows, default=False):
+    if raw is not None and not isinstance(raw, str):
+        raise ValueError('Storage path must be a string')
+    if raw is None or not raw.strip() or (default and raw == 'default'):
+        return None
+    return resolve_path(raw, base, windows=windows)
+
+
 def save_capabilities(installation: RetroBatInstallation, context: LaunchContext) -> dict:
     """F2 installation/launch facts -> F2 capability states, without fallback."""
     if not Path(installation.root).is_dir():
@@ -127,7 +135,8 @@ def storage_locations(runtime: str, config_file: str | Path,
                     raise ValueError(f'Invalid storage config section: {section}')
             return current.get(key)
     else:
-        values = configparser.ConfigParser(interpolation=None)
+        # Emulator INIs do not inherit Python's special [DEFAULT] section.
+        values = configparser.ConfigParser(interpolation=None, default_section='')
         values.read_string(text)
 
         def read(section, key):
@@ -135,12 +144,23 @@ def storage_locations(runtime: str, config_file: str | Path,
 
     base = resolve_path('.', str(working_directory), windows=windows)
     result = {}
+    raw_paths = {}
     for name, (section, key) in fields.items():
         raw = read(section, key)
-        if raw is not None and not isinstance(raw, str):
-            raise ValueError(f'Storage path must be a string: {section}.{key}')
-        result[name] = (resolve_path(raw, base, windows=windows)
-                        if raw and raw != 'default' else None)
+        raw_paths[name] = raw
+        result[name] = _configured_path(
+            raw, base, windows=windows,
+            default=runtime == 'ymir' and section == 'General.PathOverrides')
+    if runtime in ('xenia', 'xenia-canary', 'xenia-edge', 'xenia-manager'):
+        raw = raw_paths['content']
+        if result['content'] is not None:
+            absolute = PureWindowsPath(raw).is_absolute() if windows else Path(raw).is_absolute()
+            if not absolute:
+                # Mainline/Canary source proves this base. Other forks remain
+                # unresolved, rather than inheriting another executable's rule.
+                storage = result['storage'] if runtime in ('xenia', 'xenia-canary') else None
+                result['content'] = (resolve_path(raw, storage, windows=windows)
+                                     if storage else None)
     if runtime == 'ymir':
         per_game = read('System', 'InternalBackupRAMPerGame')
         if per_game is not None and type(per_game) is not bool:

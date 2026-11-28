@@ -20,6 +20,9 @@ path directly (relative to CWD); **do not join it to PersistentState**.
 The PersistentState fallback applies only when the image setting is empty;
 blank diagnostics remain unresolved because installed-version defaults are
 not proved.
+Second-pass parsing limits the `default` sentinel to `General.PathOverrides`;
+an image file literally named `default` is not silently discarded. Fixtures
+cover all override fields and both RAM images as well as missing/blank values.
 
 Current source per-game names use sanitized disc title/product number (or disc
 filename fallback), under `BackupMemory/games/bup-int-<identity>.bin`; cartridge

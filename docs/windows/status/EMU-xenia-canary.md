@@ -24,4 +24,16 @@ Sources: [8.3.1 Canary config](https://github.com/RetroBat-Official/retrobat/blo
 
 No production sync routing, writes or migration; F3 adapters require owned
 artifacts. Backup/failure recovery/rollback acceptance remains open.
+## Second-pass review
+
+Relative content uses the effective storage root, not launch CWD; if that root
+is unknown, relative content stays unresolved. Blank defaults remain unknown.
+The caller must supply session-effective settings: initialization selects the
+storage root before `SetupConfig`, so a raw global config alone is not proof.
+This rule was checked independently in
+[Canary initialization, pinned](https://github.com/xenia-canary/xenia-canary/blob/b85977e21976534e707589614be3730886abc05c/src/xenia/app/xenia_main.cc#L483-L523);
+it is not evidence for the installed 8.3.1 runtime or the managed forks.
+Fixtures cover this manifest row's diagnostics and relative/unknown bases,
+not only its refusal capability.
+
 Fixture command: `cd engine && ../.venv/bin/python tests/test_standalone_saves.py`.

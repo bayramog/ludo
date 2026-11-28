@@ -21,6 +21,10 @@ and `SaveimagePath=.\Saveimages\`. The current generator instead writes
 WHDLoad directories. **Do not silently replace template values with these
 current generator rules**. Read the actual effective INI and UAE launch config.
 Missing path keys remain unresolved (`None`), not another installation's path.
+Second-pass fixtures exercise diagnostic paths separately for all five rows
+and both aliases. Python INI `[DEFAULT]` inheritance is disabled: a setting
+outside `[WinUAE]` cannot supply a missing emulator path. Whitespace-only
+settings remain unresolved.
 
 Sources: [8.3.1 INI](https://github.com/RetroBat-Official/retrobat/blob/ec36b1310a72c9ba5cd159525f96bbf0246170aa/system/templates/winuae/winuae.ini);
 [8.3.1 manifest](https://github.com/RetroBat-Official/retrobat/blob/ec36b1310a72c9ba5cd159525f96bbf0246170aa/system/templates/emulationstation/es_systems.cfg);

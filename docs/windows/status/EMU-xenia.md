@@ -26,4 +26,19 @@ Sources: [8.3.1 config](https://github.com/RetroBat-Official/retrobat/blob/ec36b
 
 No production sync routing or migration. Existing F3 shared-format refusal
 remains authoritative; real backups/failure recovery/rollback remain open.
+## Second-pass review
+
+Corrected relative `content_root`: it is relative to the effective storage
+root, **not launch CWD**. An explicit relative `storage_root` uses launch CWD;
+without an evidenced storage root, relative content remains unresolved.
+Blank/default-root selection remains open. Inputs must describe the effective
+session settings, not merely a pre-launch global config: source calls
+`SetupConfig` after initial storage-root selection.
+
+Source: [mainline initialization, pinned](https://github.com/xenia-project/xenia/blob/95a5c3ee250f80c3b9d139658649d9ffb6db3eec/src/xenia/app/xenia_main.cc#L410-L447).
+This source pin is not installed-version or cross-fork compatibility evidence.
+Fixtures now exercise path diagnostics for this literal manifest row, relative
+content with/without a storage base, whitespace, malformed sections and
+unchanged config bytes.
+
 Fixture command: `cd engine && ../.venv/bin/python tests/test_standalone_saves.py`.

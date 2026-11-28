@@ -24,4 +24,13 @@ Sources: [8.3.1 Edge config](https://github.com/RetroBat-Official/retrobat/blob/
 
 No production sync routing, writes or migration. F3 ownership and
 backup/recovery/rollback acceptance remain open.
+## Second-pass review
+
+An explicit absolute content root is diagnosed, but a relative content root
+now remains unresolved: neither CWD nor mainline/Canary storage-base behavior
+is established for this fork by the cited template. This fixes the previous
+unsupported CWD assumption without borrowing another runtime's rule. The Edge
+manifest row now exercises its own effective-config diagnostic fixture and
+unknown-relative-root behavior; no transfer or compatibility was enabled.
+
 Fixture command: `cd engine && ../.venv/bin/python tests/test_standalone_saves.py`.
