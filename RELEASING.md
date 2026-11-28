@@ -37,13 +37,18 @@ This is enforced, not just agreed:
   branch's green result, and requires all platform builds.
 * `scripts/release_contract.py` rejects missing/extra/wrong-version assets,
   undersized files, bad ZIP CRCs, wrong AppImage architecture/format and invalid
-  PE installers. It checks the embedded Decky version and writes source commit,
-  version, sizes and SHA-256 provenance in `release-manifest.json` and `SHA256SUMS`.
+  PE installers and non-x64 or unsafe Windows ZIP layouts. It checks the embedded
+  Decky version; native builds check packaged AppImage/Windows versions. It writes
+  source commit, version, sizes and SHA-256 provenance in `release-manifest.json`
+  and `SHA256SUMS`.
 * CI stages a draft, downloads and checks every asset before making it public.
   An upload failure leaves a visible-to-maintainers draft, not a partial public
   release. Existing releases (including drafts) are never overwritten.
-* Post-publication verification checks anonymous visibility and the shipping
-  selector for every suffix. A failed check is a failed release run, not a warning.
+* Runs are serialized across versions, and the remote tag's commit is checked
+  again before staging and public exposure.
+* Post-publication verification downloads all five product assets anonymously,
+  checks their sizes/SHA-256, and checks the shipping selector for every suffix.
+  A failed check is a failed release run, not a warning.
 
 ---
 
@@ -78,7 +83,9 @@ withdrawal restoring the previous shipping-selector candidate. Synthetic PE/ZIP
 fixtures are **not** installable Windows evidence.
 
 For real artifacts, dispatch `release.yml` with an existing immutable tag and
-`publish: false`. Download `verified-release`, check `SHA256SUMS`, inspect the
+`publish: false`. Rehearsals may rebuild an already released or older tag;
+only publication refuses existing releases and non-increasing versions.
+Download `verified-release`, check `SHA256SUMS`, inspect the
 manifest's commit/version and retain the run URL and native test results.
 Do not create a production release to test rollback. On disposable Windows 11
 x64, back up settings/ROM/save roots, install/unzip the previous and candidate
@@ -91,7 +98,8 @@ to match the tag, a portable x64 PE, and a matching packaged `app.asar` version.
 Those checks have not run here because F1-05 packaging is absent. Header/filename
 checks alone do not prove license/provenance completeness, bundled DLL imports,
 installer behavior or device rollback. F1-05/F5-02 must supply that evidence.
-`RELEASE_REPOSITORY=bayramog/ludo scripts/verify-release.sh <version>` performs an
+`scripts/verify-release.sh <version>` defaults to the shipping backend's release
+source. `RELEASE_REPOSITORY=bayramog/ludo` explicitly targets the fork for an
 anonymous read-only check. Its tool-only source override is not a substitute
 for the shipping release-source and update-strategy changes in F5-02.
 
