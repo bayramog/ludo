@@ -1,0 +1,211 @@
+"""Conservative, explicit RetroBat runtime artifact selection.
+
+The frontend launch contract does not expose emulatorLauncher's generated
+runtime configuration. Callers must supply that effective file, executable and
+the complete set of resolved launch members; templates are not defaults here.
+"""
+
+import configparser
+from pathlib import Path, PureWindowsPath
+import tomllib
+
+from .frontend_installations import checked_path
+from .installations import Capability
+from .save_adapters import FileSaveAdapter, portable_member
+
+
+VARIANTS = {
+    'desmume': (('nds', None),),
+    'dolphin': (('gamecube', None), ('triforce', None), ('wii', None)),
+    'dolphin-triforce': (('triforce', None),),
+    'dosbox': (('dos', None),),
+    'dosbox-pure': (('dos', None),),
+    'dosbox-staging': (('dos', None),),
+    'duckstation': (('psx', None),),
+    'eden': (('switch', None),),
+    'eka2l1': (('ngage', None),),
+    'exodos': (('exodos', None), ('exowin3x', None), ('exowin9x', None)),
+    'fbneo': (('fbneo', 'arcade'),),
+    'flycast': (('atomiswave', None), ('dreamcast', None),
+                ('naomi2', None), ('naomi', None)),
+    'gopher64': (('n64', None),),
+    'groovymame': (('mame', None),),
+    'gsplus': (('apple2gs', 'gsplus'),),
+    'hatari': (('atarist', None),),
+    'hbmame': (('hbmame', None),),
+    'hypseus': (('actionmax', 'hypseus'), ('daphne', 'hypseus'), ('singe', 'hypseus')),
+    'jgenesis': tuple((s, None) for s in (
+        'gamegear', 'gb', 'gba', 'gbc', 'mastersystem', 'megacd',
+        'megadrive', 'nes', 'sega32x', 'snes')),
+}
+
+_UNRESOLVED = {
+    'dolphin': 'GCI ownership, raw cards, Wii NAND/SD and native state identity need format-aware evidence.',
+    'dolphin-triforce': 'Triforce storage and state layout are not established for the shipped binary.',
+    'dosbox': 'Guest mounts and game-owned files are unresolved; never copy a mounted disk or directory.',
+    'dosbox-pure': 'Standalone path_saves is not a libretro contract; ZIP/HDD ownership is unresolved.',
+    'dosbox-staging': 'Guest mounts and native state availability need versioned evidence.',
+    'duckstation': 'Card mode, serial/title/playlist identity and native state version are unresolved.',
+    'eden': 'Effective save_directory and account/title ownership are unresolved; never copy NAND.',
+    'eka2l1': 'Symbian UID and device/drive ownership are unresolved; never copy device userdata.',
+    'exodos': 'Collection shortcuts need per-title guest-emulation and disk/file ownership evidence.',
+    'fbneo': 'Driver identity and EEPROM/state version are unresolved; never copy support HDDs.',
+    'flycast': 'VMU/arcade NVRAM ownership and native state identity require format-aware evidence.',
+    'gopher64': 'Portable and RetroBat mirror synchronization plus native game identity are unresolved.',
+    'groovymame': 'Driver/clone identity, effective argv and state support need versioned evidence.',
+    'gsplus': 'Writable mounted disk images need game-aware extraction; whole-image copying is refused.',
+    'hatari': 'Writable floppy/HDD ownership and generated snapshot paths need versioned evidence.',
+    'hbmame': 'Driver/clone identity, effective argv and state support need versioned evidence.',
+    'hypseus': 'Daphne NVRAM and Singe script storage are title-specific; native states are unverified.',
+}
+
+# jgenesis v0.11.2 uses the loaded extension as its namespace, except Sega CD.
+_JGENESIS_EXTENSIONS = {
+    'gamegear': ('gg', 'sms'), 'mastersystem': ('sms', 'gg'),
+    'gb': ('gb', 'gbc'), 'gbc': ('gbc', 'gb'),
+    'gba': ('gba', 'bin'), 'megacd': ('cue', 'chd'),
+    'megadrive': ('gen', 'md', 'bin', 'smd'), 'nes': ('nes',),
+    'sega32x': ('32x', 'bin'), 'snes': ('sfc', 'smc'),
+}
+_SINGLE_SAVE_SYSTEMS = {'gamegear', 'mastersystem', 'megadrive', 'nes', 'sega32x'}
+
+
+def artifact_capability(system, emulator, core, kind):
+    if (system, core) not in VARIANTS.get(emulator, ()):
+        raise ValueError('Unknown RetroBat runtime variant')
+    if kind not in ('save', 'state'):
+        raise ValueError('Invalid artifact kind')
+    if emulator in _UNRESOLVED:
+        return Capability('unknown', 'automated', _UNRESOLVED[emulator])
+    if emulator == 'jgenesis' and kind == 'save' and system not in _SINGLE_SAVE_SYSTEMS:
+        return Capability('unsupported', 'automated',
+                          'Auxiliary RTC/coprocessor files or Sega CD backup RAM need an owned-set adapter.')
+    return Capability('available', 'automated',
+                      'Explicit effective config and collision-free resolved members only; no live evidence.')
+
+
+def _directory(value, relative_to):
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError('Effective artifact directory is missing')
+    windows = PureWindowsPath(value)
+    if (windows.drive and not windows.is_absolute()
+            or windows.root and not windows.drive and not Path(value).is_absolute()):
+        raise ValueError('Ambiguous Windows artifact directory')
+    path = checked_path(value)
+    path = path if path.is_absolute() else relative_to / path
+    if any(parent.is_symlink() for parent in (path, *path.parents)):
+        raise ValueError('Linked artifact directory is not supported')
+    if path.exists() and not path.is_dir():
+        raise ValueError('Artifact root is not a directory')
+    return path.resolve()
+
+
+def _ini(path):
+    config = configparser.ConfigParser(interpolation=None, strict=True)
+    config.read_string(path.read_text(encoding='utf-8-sig'))
+    return config
+
+
+def artifact_adapter(profile, system, emulator, core, identity, *,
+                     executable, effective_config, working_dir, owned_members, writing):
+    """Select one evidenced file using F2 identity and F3's existing adapter.
+
+    No discovery scan, config generation, archive-member guess, cross-OS
+    compatibility assertion or whole-card/disk fallback is performed.
+    """
+    capability = artifact_capability(system, emulator, core, identity.kind)
+    if capability.state != 'available':
+        raise NotImplementedError(capability.reason)
+    if profile.frontend != 'retrobat' or identity.installation_id != profile.id:
+        raise ValueError('Artifact must identify the selected RetroBat installation')
+    if identity.runtime != emulator or identity.core != (core or emulator) or identity.os != 'windows':
+        raise ValueError('Artifact runtime/core/OS differs from the resolved launch')
+    profile.require_connected()
+    root = Path(profile.root).resolve()
+    executable, effective_config = Path(executable), Path(effective_config)
+    for path in (executable, effective_config):
+        if (not path.is_absolute() or not path.is_file()
+                or not path.resolve().is_relative_to(root) or path.is_symlink()):
+            raise ValueError('Executable and effective config must belong to the selected installation')
+    application = executable.resolve().parent
+    working_dir = Path(working_dir)
+    if not working_dir.is_absolute() or not working_dir.is_dir():
+        raise ValueError('Exact runtime working directory is required')
+    working_dir = working_dir.resolve()
+    members = tuple(owned_members)
+    if not members or identity.member not in members or len(set(members)) != len(members):
+        raise ValueError('Complete resolved member inventory is required')
+    for member in members:
+        portable_member(member)
+    roms = Path(profile.roms).resolve()
+    content = roms.joinpath(*portable_member(identity.member).parts)
+    if not content.is_file() or not content.resolve().is_relative_to(roms):
+        raise ValueError('Resolved launch member is missing or outside the installation ROM root')
+
+    if emulator == 'desmume':
+        if identity.runtime_version != '0.9.13':
+            raise NotImplementedError('Only DeSmuME 0.9.13 source layout has been reviewed')
+        if content.suffix.lower() != '.nds':
+            raise NotImplementedError('DeSmuME archive/alternate launch member is unresolved')
+        config = _ini(effective_config)
+        key = 'Battery' if identity.kind == 'save' else 'StateSlots'
+        directory = _directory(config.get('PathSettings', key), application)
+        namespace = ''
+        if identity.kind == 'save':
+            if identity.slot != 'battery' or identity.format != 'desmume-dsv':
+                raise ValueError('Expected DeSmuME battery DSV identity')
+            suffix = '.dsv'
+        else:
+            if identity.format != 'desmume-state':
+                raise ValueError('Expected DeSmuME native state identity')
+            suffix = f'.ds{_slot(identity.slot)}'
+    else:
+        if identity.runtime_version != '0.11.2':
+            raise NotImplementedError('Only jgenesis 0.11.2 source layout has been reviewed')
+        extension = content.suffix[1:].lower()
+        if extension not in _JGENESIS_EXTENSIONS[system]:
+            raise NotImplementedError('jgenesis archive/playlist/alternate member is unresolved')
+        config = tomllib.loads(effective_config.read_text(encoding='utf-8-sig'))['common']
+        kind = 'save' if identity.kind == 'save' else 'state'
+        mode = config[f'{kind}_path']
+        namespace = 'scd' if system == 'megacd' else extension
+        if mode == 'RomFolder':
+            directory, namespace = content.parent, ''
+        elif mode == 'EmulatorFolder':
+            directory = application / ('saves' if kind == 'save' else 'states') / namespace
+        elif mode == 'Custom':
+            directory = _directory(config[f'custom_{kind}_path'], working_dir) / namespace
+        else:
+            raise NotImplementedError('Unknown jgenesis path mode')
+        directory = _directory(str(directory), application)
+        if identity.kind == 'save':
+            if identity.slot != 'battery' or identity.format != 'jgenesis-sav':
+                raise ValueError('Expected jgenesis battery SAV identity')
+            suffix = '.sav'
+        else:
+            if identity.format != 'jgenesis-jst':
+                raise ValueError('Expected jgenesis native state identity')
+            suffix = f'_{_slot(identity.slot)}.jst'
+
+    # Equal stems collide even across folders; RomFolder confines that check.
+    collisions = []
+    for member in members:
+        candidate = Path(member)
+        if candidate.stem.casefold() != content.stem.casefold():
+            continue
+        if emulator == 'jgenesis':
+            if config[f'{kind}_path'] == 'RomFolder':
+                if str(candidate.parent).casefold() != str(Path(identity.member).parent).casefold():
+                    continue
+            elif namespace != ('scd' if system == 'megacd' else candidate.suffix[1:].lower()):
+                continue
+        collisions.append(member)
+    if len(collisions) != 1:
+        raise ValueError('Save basename collides with another resolved launch member')
+    return FileSaveAdapter(identity, directory / (content.stem + suffix), writing, exclusive=True)
+
+
+def _slot(value):
+    if value not in tuple(str(n) for n in range(10)):
+        raise ValueError('Native state slot must be 0 through 9')
+    return int(value)
