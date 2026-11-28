@@ -421,3 +421,22 @@ def test_7z_unreadable_metadata_is_accessible_and_cleaned_up(tmp_path):
     assert archives.extract(archive, tmp_path / 'output')
     assert (tmp_path / 'output/nested/file').read_bytes() == b'fixture'
     assert not list(tmp_path.glob('.ludo-extract-*'))
+
+
+def test_cleanup_preserves_permissions_of_original_hardlinked_files(tmp_path):
+    destination = tmp_path / 'output'
+    destination.mkdir()
+    original = destination / 'existing'
+    original.write_bytes(b'original')
+    original.chmod(0o400 if os.name == 'posix' else 0o600)
+    other_link = tmp_path / 'other-link'
+    os.link(original, other_link)
+    mode = other_link.stat().st_mode
+    archive = tmp_path / 'fixture.zip'
+    with zipfile.ZipFile(archive, 'w') as z:
+        z.writestr('existing', b'replacement')
+    assert archives.extract(archive, destination)
+    assert (destination / 'existing').read_bytes() == b'replacement'
+    assert other_link.read_bytes() == b'original'
+    assert other_link.stat().st_mode == mode
+    assert not list(tmp_path.glob('.ludo-extract-*'))
