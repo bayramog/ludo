@@ -276,6 +276,9 @@
     "zinc/psxmame",
     "zinc/zinc"
   ],
+  "ambiguous_duplicate_systems": [
+    "starship"
+  ],
   "decision": "Keep 8.3.1 pinned; candidate changes require scope, issue and capability review before adoption.",
   "untracked_candidate_variants": [
     "3ds/azahar-plus",

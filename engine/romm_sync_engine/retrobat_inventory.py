@@ -14,7 +14,7 @@ SOURCE_URL = (
     f"{PINNED_COMMIT}/system/templates/emulationstation/es_systems.cfg"
 )
 
-_NATIVE = {"amazon", "steam", "gog", "epic", "eagames", "Windows", "recomp", "flash"}
+_NATIVE = {"amazon", "steam", "gog", "epic", "eagames", "windows", "recomp", "flash"}
 _FANTASY = {"pico8", "tic80", "wasm4", "lowresnx", "vircon32"}
 _REVIEW = {
     "singe": "Mixed laserdisc emulation and Singe game engines; review each title, exclude source ports.",
@@ -33,6 +33,7 @@ _REVIEW_BACKENDS = {
 
 
 def _scope(name, hardware):
+    name = name.casefold()
     if name in _NATIVE:
         return "excluded", "Native games, storefronts, recompilations and web runtimes are outside scope."
     if name in _FANTASY:
@@ -72,8 +73,8 @@ def parse_manifest(raw, *, require_pin=False):
     systems = []
     for element in root:
         name = element.findtext("name")
-        if not name or not name.strip():
-            raise ValueError("System without a name.")
+        if not name or name != name.strip():
+            raise ValueError("Missing or whitespace-padded system name.")
         seen[name] += 1
         system_id = name if seen[name] == 1 else f"{name}#{seen[name]}"
         hardware = element.findtext("hardware")
@@ -82,8 +83,8 @@ def parse_manifest(raw, *, require_pin=False):
         backend_seen = set()
         for backend in element.findall("./emulators/emulator"):
             emulator = backend.get("name")
-            if not emulator or emulator in backend_seen:
-                raise ValueError(f"{system_id}: missing or duplicate emulator name.")
+            if not emulator or emulator != emulator.strip() or emulator in backend_seen:
+                raise ValueError(f"{system_id}: missing, whitespace-padded or duplicate emulator name.")
             backend_seen.add(emulator)
             cores = backend.findall("./cores/core")
             core_seen = set()
@@ -142,6 +143,9 @@ def parse_manifest(raw, *, require_pin=False):
         })
     if len({s["id"] for s in systems}) != len(systems):
         raise ValueError("Duplicate inventory IDs.")
+    variant_ids = [v["id"] for s in systems for v in s["variants"]]
+    if len(set(variant_ids)) != len(variant_ids):
+        raise ValueError("Duplicate variant IDs.")
     return systems
 
 
@@ -163,7 +167,7 @@ def select_variant(system, *, emulator, core=None):
         raise ValueError(f"{system['id']}: {system['scope_reason']}")
     matches = [
         v for v in system["variants"]
-        if v["emulator"] == emulator and (core is None or v["core"] == core)
+        if v["emulator"] == emulator and v["core"] == core
     ]
     if len(matches) != 1:
         raise ValueError("Unknown or ambiguous backend override; select an exact emulator/core variant.")
@@ -224,5 +228,15 @@ def reconcile_manifests(pinned, candidate):
         ),
         "added_variants": sorted(new_variants - old_variants),
         "removed_variants": sorted(old_variants - new_variants),
+        "ambiguous_duplicate_systems": sorted(
+            name for name in {s["system"] for s in pinned + candidate}
+            if (
+                sum(s["system"] == name for s in pinned) > 1
+                or sum(s["system"] == name for s in candidate) > 1
+            ) and (
+                [s["manifest_fingerprint"] for s in pinned if s["system"] == name]
+                != [s["manifest_fingerprint"] for s in candidate if s["system"] == name]
+            )
+        ),
         "decision": "Keep 8.3.1 pinned; candidate changes require scope, issue and capability review before adoption.",
     }

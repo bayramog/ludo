@@ -24,14 +24,24 @@ CANDIDATE_SHA256 = "217e19443cecfebdf6843cc82534717dbf3de6328598500e9cc8499430ee
 def generate():
     pinned = parse_manifest((DOCS / "sources/es_systems-8.3.1.cfg").read_bytes(), require_pin=True)
     receipts = json.loads((DOCS / "tracking.json").read_text(encoding="utf-8"))["issues"]
+    if not isinstance(receipts, dict):
+        raise ValueError("Expected an issue receipt object.")
+    issue_numbers = set()
+    for tracking_id, receipt in receipts.items():
+        if not isinstance(receipt, dict):
+            raise ValueError(f"Invalid issue receipt: {tracking_id}")
+        number = receipt.get("number")
+        if (
+            type(number) is not int or number <= 0 or number in issue_numbers
+            or receipt.get("url") != f"https://github.com/bayramog/ludo/issues/{number}"
+        ):
+            raise ValueError(f"Invalid or duplicate issue receipt: {tracking_id}")
+        issue_numbers.add(number)
     adapters = defaultdict(list)
     for system in pinned:
         for variant in system["variants"]:
             receipt = receipts.get(variant["tracking_id"])
-            if receipt:
-                expected = f"https://github.com/bayramog/ludo/issues/{receipt['number']}"
-                if type(receipt["number"]) is not int or receipt["url"] != expected:
-                    raise ValueError(f"Invalid issue receipt: {variant['tracking_id']}")
+            if receipt is not None:
                 variant["issue"] = receipt["url"]
             elif variant["scope"] == "included":
                 raise ValueError(f"Included variant has no issue: {variant['id']}")

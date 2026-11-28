@@ -1,18 +1,20 @@
 """Offline F0-04 fixture/contracts. Run directly or through tests/run.sh."""
 
-import hashlib
 import importlib.util
 import json
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
+import shutil
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "engine"))
 
 from romm_sync_engine.retrobat_inventory import (  # noqa: E402
-    PINNED_SHA256, parse_manifest, reconcile_manifests, resolve_romm_platform,
+    parse_manifest, reconcile_manifests, resolve_romm_platform,
     select_system, select_variant,
 )
 
@@ -24,6 +26,11 @@ class InventoryTests(unittest.TestCase):
     def setUpClass(cls):
         cls.raw = SOURCE.read_bytes()
         cls.systems = parse_manifest(cls.raw, require_pin=True)
+        spec = importlib.util.spec_from_file_location(
+            "matrix_generator", ROOT / "scripts/windows/generate-support-matrix.py"
+        )
+        cls.generator = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.generator)
 
     def test_every_active_xml_variant_is_preserved(self):
         xml = ET.fromstring(self.raw)
@@ -81,6 +88,16 @@ class InventoryTests(unittest.TestCase):
             select_variant(n64, emulator="libretro")
         self.assertTrue(select_variant(n64, emulator="libretro", core="mupen64plus_next")["core_attributes"])
 
+    def test_omitted_core_does_not_infer_the_only_core(self):
+        for name, emulator, core in (("gamecube", "libretro", "dolphin"),
+                                     ("daphne", "hypseus", "hypseus")):
+            with self.subTest(name=name):
+                system = select_system(self.systems, name)
+                with self.assertRaises(ValueError):
+                    select_variant(system, emulator=emulator)
+                self.assertEqual(select_variant(system, emulator=emulator, core=core)["core"], core)
+        self.assertIsNone(select_variant(select_system(self.systems, "neogeo"), emulator="raine")["core"])
+
     def test_defaults_and_extension_constraints_survive(self):
         core = select_variant(select_system(self.systems, "gamecube"), emulator="libretro", core="dolphin")
         self.assertEqual(core["core_attributes"]["incompatible_extensions"], ".zip .7z")
@@ -118,13 +135,39 @@ class InventoryTests(unittest.TestCase):
                 self.assertIsNone(variant["runtime_version"])
                 self.assertEqual(variant["live_evidence"], [])
 
-    def test_windows_paths_and_commands_are_read_only(self):
-        system = select_system(self.systems, "psx")
-        self.assertEqual(PureWindowsPath(system["path"]).parts, ("~", "..", "roms", "psx"))
-        self.assertIn("%HOME%\\emulatorLauncher.exe", system["command"])
-        self.assertIn("%EMULATOR%", system["command"])
-        self.assertIn("%CORE%", system["command"])
-        self.assertEqual(hashlib.sha256(SOURCE.read_bytes()).hexdigest(), PINNED_SHA256)
+    def test_windows_paths_unicode_and_crlf_are_preserved_without_expansion(self):
+        paths = [r'C:\RetroBat\roms\日本語', r'\\server\share\roms\CON',
+                 r'\\?\C:\RetroBat\\' + 'a' * 270, r'\\?\UNC\server\share\roms']
+        command = r'"%HOME%\emulatorLauncher.exe" -system %SYSTEM% -rom "%ROM_RAW%"'
+        for path in paths:
+            with self.subTest(path=path):
+                raw = (
+                    '<systemList>\r\n<system><name>fixture</name><hardware>console</hardware>'
+                    f'<path>{path}</path><command>{command}</command>'
+                    '</system>\r\n</systemList>\r\n'
+                ).encode("utf-8")
+                system = parse_manifest(raw)[0]
+                self.assertEqual(system["path"], path)
+                self.assertEqual(system["command"], command)
+
+    def test_malformed_identity_and_colliding_variant_ids_are_rejected(self):
+        for body in (
+            '<name> Windows </name><hardware>computer</hardware>',
+            '<name>x</name><emulators><emulator name=" libretro "/></emulators>',
+            '<name>x</name><emulators><emulator name="libretro"><cores><core> </core>'
+            '</cores></emulator></emulators>',
+            '<name>x</name><emulators><emulator name="e/a"><cores><core>b</core></cores>'
+            '</emulator><emulator name="e"><cores><core>a/b</core></cores></emulator></emulators>',
+        ):
+            with self.subTest(body=body), self.assertRaises(ValueError):
+                parse_manifest(f"<systemList><system>{body}</system></systemList>".encode())
+        for name in ("windows", "WINDOWS", "PICO8"):
+            with self.subTest(name=name):
+                system = parse_manifest(
+                    f"<systemList><system><name>{name}</name><hardware>console</hardware>"
+                    "</system></systemList>".encode()
+                )[0]
+                self.assertEqual(system["scope"], "excluded")
 
     def test_reconciliation_detects_attributes_variants_and_system_changes(self):
         before = parse_manifest(b"""<systemList><system><name>test</name><hardware>console</hardware>
@@ -140,15 +183,23 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(result["added_variants"], ["test/libretro/y"])
         self.assertEqual(reconcile_manifests(before, before)["changed_systems"], [])
 
+    def test_duplicate_drift_requires_identity_review_not_positional_matching(self):
+        rows = [
+            '<system><name>x</name><fullname>A</fullname></system>',
+            '<system><name>x</name><fullname>B</fullname></system>',
+        ]
+        before = parse_manifest(("<systemList>" + "".join(rows) + "</systemList>").encode())
+        for changed in (rows[::-1], rows[1:], rows + [rows[0]]):
+            after = parse_manifest(("<systemList>" + "".join(changed) + "</systemList>").encode())
+            with self.subTest(changed=changed):
+                self.assertEqual(reconcile_manifests(before, after)["ambiguous_duplicate_systems"], ["x"])
+        self.assertEqual(reconcile_manifests(before, before)["ambiguous_duplicate_systems"], [])
+
     def test_generated_coverage_and_issue_receipts(self):
-        spec = importlib.util.spec_from_file_location(
-            "matrix_generator", ROOT / "scripts/windows/generate-support-matrix.py"
-        )
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        for name, value in module.generate().items():
+        artifacts = self.generator.generate()
+        for name, value in artifacts.items():
             self.assertEqual(json.loads((ROOT / "docs/windows" / name).read_text(encoding="utf-8")), value)
-        matrix = module.generate()["support-matrix.json"]
+        matrix = artifacts["support-matrix.json"]
         for system in matrix["systems"]:
             for variant in system["variants"]:
                 if variant["scope"] == "included":
@@ -160,6 +211,31 @@ class InventoryTests(unittest.TestCase):
         self.assertIn("laseractive/ares/MegaLD", ares)
         self.assertIn("laseractive/ares/NecLD", ares)
         self.assertIn("n64/ares/Nintendo64", ares)
+
+    def test_invalid_or_missing_receipts_cannot_claim_variant_coverage(self):
+        tracking = json.loads((ROOT / "docs/windows/tracking.json").read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as temp:
+            docs = Path(temp)
+            (docs / "sources").mkdir()
+            for source in (ROOT / "docs/windows/sources").glob("*.cfg"):
+                shutil.copyfile(source, docs / "sources" / source.name)
+            bad_receipts = [
+                None, {}, {"number": True, "url": "https://github.com/bayramog/ludo/issues/True"},
+                {"number": -1, "url": "https://github.com/bayramog/ludo/issues/-1"},
+                {"number": 0, "url": "https://github.com/bayramog/ludo/issues/0"},
+                {"number": 155, "url": "https://github.com/other/repo/issues/155"},
+                tracking["issues"]["EMU-bizhawk"],
+            ]
+            with patch.object(self.generator, "DOCS", docs):
+                for receipt in bad_receipts:
+                    altered = {**tracking, "issues": {**tracking["issues"], "EMU-ares": receipt}}
+                    (docs / "tracking.json").write_text(json.dumps(altered), encoding="utf-8")
+                    with self.subTest(receipt=receipt), self.assertRaises(ValueError):
+                        self.generator.generate()
+                altered["issues"].pop("EMU-ares")
+                (docs / "tracking.json").write_text(json.dumps(altered), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    self.generator.generate()
 
 
 class RomMMetadataTests(unittest.TestCase):

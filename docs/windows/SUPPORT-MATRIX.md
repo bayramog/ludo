@@ -41,7 +41,8 @@ From the repository root:
 ```
 
 Generation is offline and deterministic. It rejects either source hash changing,
-missing included-variant issues and inconsistent issue receipts. `--check`
+missing included-variant issues, nonpositive/duplicate issue numbers and
+inconsistent issue receipts. `--check`
 checks both artifacts without writing. Regenerate artifacts with the script,
 not by editing JSON. Artifacts are disposable source-controlled outputs:
 review the diff and restore from the prior Git revision to roll back generation.
@@ -64,6 +65,10 @@ used as implicit aliases or RomM IDs.
 
 `select_variant(system, emulator=..., core=...)` validates an explicit backend
 selection. It rejects excluded/review-needed choices and ambiguous subcores.
+Omitting `core` selects only a core-less variant, never an implicit sole core.
+Colliding inventory/variant IDs and whitespace-padded system/emulator names
+are rejected. Scope exclusions are case-insensitive; original identifiers,
+paths and commands are preserved, not treated as Windows filenames.
 Emulator/core attributes, declared defaults, incompatible extensions, command
 templates and Windows path strings are retained verbatim. The helper does not
 evaluate launcher precedence, execute templates, guess the default from list
@@ -116,8 +121,12 @@ the unresolved core-less entry). System fingerprints include all XML fields,
 attributes and child order, so controller/launch/default/extension changes
 cannot disappear behind unchanged names.
 
-The duplicate `starship#2` disappears in that candidate; `zinc` is removed and
-`psxarcade` appears, but they are not automatically equated. `model1`, `playdia`
+Duplicate suffixes describe positions within one snapshot, not stable identities
+across revisions. `ambiguous_duplicate_systems` flags `starship`: the candidate
+has only one row, so the positional removal of `starship#2` cannot establish
+which original row survived. Reordering, insertion or removal of duplicate
+rows requires explicit identity review before transferring any evidence.
+`zinc` is removed and `psxarcade` appears, but they are not automatically equated. `model1`, `playdia`
 and multiplayer entries also need individual review. Reconciliation decisions:
 retain 8.3.1, retain duplicate rows, retain standalone subcores as separate
 variants, do not transfer capability evidence across changed rows, and do not
@@ -129,7 +138,7 @@ coverage**. Changing the pin is a separately reviewed inventory update.
 
 The native Linux/Windows Python 3.11/3.13 job in
 [retrobat-inventory.yml](../../.github/workflows/retrobat-inventory.yml) checks
-both generated artifacts and runs 15 fixture/selection/metadata tests. It needs
+both generated artifacts and runs 19 fixture/selection/metadata tests. It needs
 only the standard library and never touches a user profile or live emulator.
 Existing general Linux, Decky, path/settings and locking jobs are unchanged.
 Adding the Windows job is not evidence that it has run.
