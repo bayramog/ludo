@@ -2,6 +2,12 @@
 
 One release carries **three** artifacts, built from the same tag:
 
+Windows dependency payloads are preparatory work, not a fourth release asset.
+Their pinned build, integrity and redistribution contract is documented in
+[docs/windows/native-deps.md](docs/windows/native-deps.md). Installer/portable
+assembly and clean-machine acceptance remain F1-05 work; the release gate below
+is unchanged.
+
 | Front-end | Asset | Consumed by |
 |---|---|---|
 | Decky plugin (x86_64 and aarch64) | `Ludo-v<version>-decky.zip` | Decky Loader's `install_plugin` |
