@@ -142,8 +142,8 @@ const PROBE = () => {
  * The caller must `close()`. Use this when a test needs to keep interacting;
  * `renderRoute` below is the open-probe-close shorthand.
  */
-export async function openRoute(browser, origin, path, { settleMs = 1200, waitUntil = "networkidle" } = {}) {
-  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+export async function openRoute(browser, origin, path, { settleMs = 1200, waitUntil = "networkidle", viewport = { width: 1280, height: 800 }, deviceScaleFactor = 1 } = {}) {
+  const page = await browser.newPage({ viewport, deviceScaleFactor });
   const errors = [];
   const record = (text) => { if (!isBenign(text)) errors.push(text); };
 
