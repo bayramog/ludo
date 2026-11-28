@@ -23,11 +23,11 @@ from .save_adapters import FileSaveAdapter, _is_link, portable_member, require_i
 # selected installation's effective configuration, never from this table.
 ROOT_KEYS = {
     'arcadeduck': ('ini', {'states': ('Folders', 'SaveStates')}),
-    'azahar': ('ini', {
+    'azahar': ('qt', {
         'nand': ('Data%20Storage', 'nand_directory'),
         'sdmc': ('Data%20Storage', 'sdmc_directory'),
     }),
-    'citra': ('ini', {
+    'citra': ('qt', {
         'nand': ('Data%20Storage', 'nand_directory'),
         'sdmc': ('Data%20Storage', 'sdmc_directory'),
     }),
@@ -35,6 +35,19 @@ ROOT_KEYS = {
     'cemu': ('xml', {'mlc': ('mlc_path',)}),
     'demul': ('ini', {'nvram': ('files', 'nvram')}),
 }
+
+
+def _qt_string(value):
+    """Decode the path subset of QSettings; refuse other QVariant encodings."""
+    if value.startswith('"') and value.endswith('"'):
+        value = value[1:-1]
+    elif '"' in value or ',' in value:
+        raise NotImplementedError('QSettings path is not a single quoted/string value')
+    if '"' in value or value.startswith('@'):
+        raise NotImplementedError('QSettings typed path values are unknown')
+    if '\\' in value.replace('\\\\', ''):
+        raise NotImplementedError('QSettings path escape is unsupported')
+    return value.replace('\\\\', '\\')
 
 
 def configured_roots(emulator, values, working_dir, *, windows=False):
@@ -45,6 +58,11 @@ def configured_roots(emulator, values, working_dir, *, windows=False):
     """
     if emulator not in ROOT_KEYS:
         raise NotImplementedError(f'{emulator}: effective storage mapping is unknown')
+    if ROOT_KEYS[emulator][0] == 'qt':
+        enabled = values.get(('Data%20Storage', 'use_custom_storage'), 'false').lower()
+        default = values.get(('Data%20Storage', 'use_custom_storage\\default'), 'false').lower()
+        if enabled not in ('true', '1') or default not in ('false', '0'):
+            raise NotImplementedError(f'{emulator}: custom storage is not explicitly enabled')
     roots = {}
     for name, key in ROOT_KEYS[emulator][1].items():
         flag = values.get((*key[:-1], key[-1] + '\\default'), 'false').lower()
@@ -79,12 +97,20 @@ def effective_roots(profile, system, emulator, core, config_file, working_dir,
             or not working_dir.is_dir()):
         raise ValueError('Configuration and working directory must belong to the selected installation')
     parser, keys = ROOT_KEYS[emulator]
-    if parser == 'ini':
+    if parser in ('ini', 'qt'):
         config = configparser.ConfigParser(interpolation=None, strict=True)
         config.optionxform = str
         config.read_string(config_file.read_text(encoding='utf-8-sig'))
         values = {(section, key): value
                   for section in config.sections() for key, value in config.items(section)}
+        if parser == 'qt':
+            relevant = set(keys.values()) | {
+                ('Data%20Storage', 'use_custom_storage'),
+                ('Data%20Storage', 'use_custom_storage\\default'),
+                *(key[:-1] + (key[-1] + '\\default',) for key in keys.values()),
+            }
+            values = {key: _qt_string(value) for key, value in values.items()
+                      if key in relevant}
     else:
         config = ET.parse(config_file).getroot()
         values = {key: (config.findtext('/'.join(key)) or '') for key in keys.values()}
@@ -141,8 +167,6 @@ class CemuSaveAdapter(FileSaveAdapter):
             for path in (folder, *folder.parents):
                 if _is_link(path):
                     raise ValueError(f'symlink in Cemu save path: {path}')
-                if path == self.mlc:
-                    break
             for path in folder.rglob('*'):
                 if _is_link(path):
                     raise ValueError(f'symlink in Cemu save path: {path}')

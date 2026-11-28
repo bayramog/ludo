@@ -7,11 +7,11 @@
       "roots": {"states": "emulators/arcadeduck/savestates"}
     },
     "azahar": {
-      "text": "[Data%20Storage]\nnand_directory\\default=false\nnand_directory=../../saves/3ds/azahar/nand/\nsdmc_directory\\default=false\nsdmc_directory=../../saves/3ds/azahar/sdmc/\n",
+      "text": "[Data%20Storage]\nuse_custom_storage\\default=false\nuse_custom_storage=true\nnand_directory\\default=false\nnand_directory=../../saves/3ds/azahar/nand/\nsdmc_directory\\default=false\nsdmc_directory=../../saves/3ds/azahar/sdmc/\n",
       "roots": {"nand": "saves/3ds/azahar/nand", "sdmc": "saves/3ds/azahar/sdmc"}
     },
     "citra": {
-      "text": "[Data%20Storage]\nnand_directory\\default=false\nnand_directory=..\\\\..\\\\saves\\\\3ds\\\\Citra\\\\nand\nsdmc_directory\\default=false\nsdmc_directory=..\\\\..\\\\saves\\\\3ds\\\\Citra\\\\sdmc\n",
+      "text": "[Data%20Storage]\nuse_custom_storage\\default=false\nuse_custom_storage=true\nnand_directory\\default=false\nnand_directory=..\\\\..\\\\saves\\\\3ds\\\\Citra\\\\nand\nsdmc_directory\\default=false\nsdmc_directory=..\\\\..\\\\saves\\\\3ds\\\\Citra\\\\sdmc\n",
       "roots": {"nand": "saves/3ds/Citra/nand", "sdmc": "saves/3ds/Citra/sdmc"}
     },
     "capriceforever": {

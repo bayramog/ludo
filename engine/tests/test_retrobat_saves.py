@@ -168,8 +168,36 @@ class RetroBatSaveTests(unittest.TestCase):
             R.configured_roots('cemu', {('mlc_path',): 'D:save'}, r'C:\RetroBat', windows=True)
         with self.assertRaisesRegex(NotImplementedError, 'default'):
             R.configured_roots('azahar', {
+                ('Data%20Storage', 'use_custom_storage'): 'true',
                 ('Data%20Storage', 'nand_directory'): '/ignored',
                 ('Data%20Storage', 'nand_directory\\default'): 'true'}, self.root)
+
+    def test_qt_storage_enable_defaults_and_path_encoding(self):
+        for emulator, core in [('azahar', None), ('citra', 'citra-qt')]:
+            config, cwd = self.config(emulator)
+            system = next(s for s in self.systems if s['system'] == '3ds')
+            original = config.read_text(encoding='utf-8-sig')
+            for text in (original.replace('use_custom_storage=true', 'use_custom_storage=false'),
+                         original.replace('use_custom_storage\\default=false',
+                                          'use_custom_storage\\default=true'),
+                         original.replace('use_custom_storage=true\n', '')):
+                with self.subTest(emulator=emulator, config=text):
+                    config.write_text(text)
+                    with self.assertRaisesRegex(NotImplementedError, 'custom storage'):
+                        R.effective_roots(self.profile, system, emulator, core, config, cwd)
+            config.write_text(original)
+            self.assertEqual(R.effective_roots(
+                self.profile, system, emulator, core, config, cwd),
+                {k: self.root / p for k, p in self.fixtures[emulator]['roots'].items()})
+            config.write_text('[Data%20Storage]\nuse_custom_storage=true\n'
+                              'nand_directory="../../saves/3ds/Folder, A/nand"\n'
+                              'sdmc_directory="../../saves/3ds/Folder, A/sdmc"\n')
+            roots = R.effective_roots(self.profile, system, emulator, core, config, cwd)
+            self.assertEqual(roots['nand'], self.root / 'saves/3ds/Folder, A/nand')
+            config.write_text('[Data%20Storage]\nuse_custom_storage=true\n'
+                              'nand_directory=C:\\new\\nand\nsdmc_directory=sdmc\n')
+            with self.assertRaisesRegex(NotImplementedError, 'escape'):
+                R.effective_roots(self.profile, system, emulator, core, config, cwd)
 
     def test_wrong_variant_disconnected_config_and_non_directory_are_refused(self):
         config, cwd = self.config('cemu')
@@ -298,6 +326,27 @@ class RetroBatSaveTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 adapter.restore(archive)
         self.assertEqual(save.read_bytes(), b'local')
+
+    def test_cemu_link_above_mlc_cannot_redirect_restore_to_shared_storage(self):
+        source = self.adapter()
+        self.put(source.unit['account'] / 'data', b'uploaded')
+        archive = self.root / 'save.zip'
+        source.pack(archive)
+        shared = self.root / 'shared'
+        shared.mkdir()
+        alias = self.root / 'redirect'
+        alias.symlink_to(shared, target_is_directory=True)
+        target = R.CemuSaveAdapter(
+            self.profile, source.identity, alias / 'mlc01',
+            source.title_id, source.account, lambda: False)
+        unrelated = cemu_saves.unit(
+            shared / 'mlc01', source.title_id, source.account)['account'] / 'data'
+        self.put(unrelated, b'unrelated')
+        for operation in (target.discover, lambda: target.pack(self.root / 'redirect.zip'),
+                          lambda: target.restore(archive)):
+            with self.assertRaisesRegex(ValueError, 'symlink'):
+                operation()
+        self.assertEqual(unrelated.read_bytes(), b'unrelated')
 
     def test_cemu_identity_versions_title_and_unowned_payload_are_refused(self):
         adapter = self.adapter()

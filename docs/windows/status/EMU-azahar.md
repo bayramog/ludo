@@ -21,3 +21,14 @@ rewrites these paths and adds a state monitor, but its association with the
 
 Opt-in shared engine seam only; installation-wide capabilities stay unknown.
 Legacy desktop/Decky behavior, settings and save payloads are unchanged.
+
+Second-pass correction: the pinned template also enables `use_custom_storage`.
+Paths are ignored by the emulator when that switch is false, missing (default
+false), or reset by `use_custom_storage\default=true`; all three now refuse
+resolution rather than reporting unused roots. See [Azahar 2123.1
+QtConfig::ReadDataStorageValues/ReadSetting](https://github.com/azahar-emu/azahar/blob/2123.1/src/citra_qt/configuration/config.cpp)
+and [the default setting](https://github.com/azahar-emu/azahar/blob/2123.1/src/common/settings.h).
+The resolver decodes quoted single paths and doubled backslashes per
+[Qt 6.8.3 QSettings](https://github.com/qt/qtbase/blob/v6.8.3/src/corelib/io/qsettings.cpp);
+lists, typed values and unimplemented escapes refuse explicitly. These are
+source references, not installed-version claims.

@@ -32,3 +32,9 @@ legacy payload migration occurs. Restore retains unique sibling backups; use
 existing F3 recovery guidance in [F3-01](F3-01.md). Removing this opt-in seam
 does not move legacy data; preserve current saves and backups before rollback.
 Fixtures are `test_retrobat_saves.py` and existing `test_cemu_saves.py`.
+
+Second-pass safety correction: link/reparse checks cover every ancestor,
+including ancestors **above** an externally configured MLC. A link containing
+`mlc01` could previously redirect the title/account restore into another
+installation. The new fixture rejects discovery, pack and restore through that
+alias and verifies the unrelated original remains unchanged.
