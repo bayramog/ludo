@@ -19,11 +19,18 @@ generalized saves and frontend metadata implementations belong to #12, #16,
 Both shell transports expose the same backend RPCs: `get_installations`,
 `register_installation`, `migrate_installation_settings` and
 `rollback_installation_settings`. Registration accepts the `InstallationProfile`
-fields as a dictionary, rejects duplicate IDs and overlapping save/state/metadata
-destinations, and requires a connected root. No setup screen was added.
+fields as a dictionary, rejects duplicate IDs and overlapping ROM/save/state/metadata
+destinations, and requires a connected root. New installations also reject
+overlap between their own destinations or with Ludo's configuration directory.
+Windows reserved components, trailing-dot/space aliases and device namespaces
+are rejected; drive and UNC extended-length spellings are compared with their
+ordinary counterparts. Native symlink/junction targets are resolved when
+checking overlap. No setup screen was added.
 On desktop, `LUDO_INSTALLATION=<id>` binds the installation before account
 selection and engine imports. Unknown/disconnected IDs fail explicitly; changes
-require a restart. Existing desktop and Decky starts without this variable
+require a restart. Selecting an integration with no runtime adapter currently
+fails backend startup with its explicit adapter error, not a readiness timeout.
+Existing desktop and Decky starts without this variable
 retain their original behavior and paths. Decky does not implicitly select a
 desktop installation.
 
@@ -32,8 +39,13 @@ New installation account state lives in
 `installations/<id>/profiles/<account>/`; account registries and machine caches
 are also installation-scoped. ROM paths are explicit. Save/state roots receive
 an account subdirectory, including `default`. Account removal deletes only that
-account's two destinations, never the installation's root. Equal ROM filenames
-do not select configuration or destinations.
+account's two destinations, never the installation's root. Sharing violations
+during new-installation account deletion propagate before removing the registry
+entry, so deletion can be retried. Corrupt or unreadable installation account
+registries are not silently reset. Equal ROM filenames do not select
+configuration or destinations. Disconnection checks also apply after selection,
+including to explicitly selected legacy profiles. New installations do not
+auto-configure themselves from a detected legacy RetroDECK installation.
 
 Legacy migration is opt-in and idempotent. It inventories existing settings
 without moving, rewriting or copying credentials, account state or emulator
@@ -41,12 +53,19 @@ files. Empty path settings use existing library defaults, and `~` is expanded
 for the inventory only. Legacy emulator-config discovery stays authoritative;
 inventory defaults are not proof of emulator save support. Migration does not
 force new setup, and the legacy installation retains its effective paths.
+If other installations were registered first, migration adds the legacy entry
+without replacing them; rollback restores that preceding inventory.
 
 Every inventory update holds the existing native `ProcessLock`, writes an
 owner-only temporary file, flushes/fsyncs, and atomically replaces the target.
 `installations.rollback.json` contains the previous inventory (an empty
 inventory before initial migration). A failed backup or target replacement
-propagates the error and preserves the current inventory. Rollback validates
+propagates the error and preserves the current inventory. A failed target
+replacement also restores the preceding rollback snapshot; a failure restoring
+that snapshot propagates as well. The temporary descriptor is closed even if
+opening its Python stream fails. File contents are fsynced, but directory
+metadata durability and power-loss recovery have not been demonstrated.
+Rollback validates
 and atomically restores the backup; it never restores or edits emulator data.
 Stop using an explicit installation before rollback. Neither this inventory
 nor the adapter contracts change backend/tray/service lifetime.
@@ -54,5 +73,7 @@ nor the adapter contracts change backend/tray/service lifetime.
 The native Windows/Linux CI matrix is
 `.github/workflows/installation-profiles.yml`. Local tests use
 `python -m pytest -q app/tests/test_installations.py`; they exercise isolation,
-coexistence, failed writes, rollback, contention, Windows path aliases,
-disconnection, runtime fallback prevention and shared RPCs.
+coexistence, UTF-8/CRLF migration, failed writes, rollback, process contention,
+Windows path aliases, reserved names, disconnection, runtime fallback prevention
+and shared RPCs. Windows-native junction/sharing behavior still needs an executed
+Windows CI run and device evidence; macOS fault injection is not NTFS evidence.
