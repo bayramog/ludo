@@ -18,28 +18,43 @@ from romm_sync_engine import archives, switch_nsz, title_ids
 
 
 @pytest.mark.parametrize('extension', ['zip', '7z'])
-def test_unicode_archive_without_global_tools(tmp_path, extension):
+@pytest.mark.parametrize('long_path', [False, True])
+def test_unicode_archive_without_global_tools(tmp_path, extension, long_path):
+    if long_path:
+        for _ in range(5):
+            tmp_path /= 'unicode-\u65e5\u672c-' + 'x' * 48
+        if os.name == 'nt':
+            tmp_path = Path('\\\\?\\' + str(tmp_path.absolute()))
+        tmp_path.mkdir(parents=True)
     source = tmp_path / 'source'
     source.write_bytes(b'fixture')
-    archive = tmp_path / f'fixture.{extension}'
+    archive = tmp_path / f'Pok\u00e9mon.{extension}'
     name = 'Pok\u00e9mon/\u65e5\u672c.bin'
+    (tmp_path / 'empty').mkdir()
     if extension == 'zip':
         with zipfile.ZipFile(archive, 'w') as z:
             z.writestr(name, source.read_bytes())
+            z.writestr('empty/', b'')
     else:
         with py7zr.SevenZipFile(archive, 'w') as z:
             z.write(source, name)
+            z.write(tmp_path / 'empty', 'empty')
     destination = tmp_path / 'output'
     seen = []
     assert archives.extract(archive, destination, seen.append)
     assert (destination / name).read_bytes() == b'fixture'
+    assert (destination / 'empty').is_dir()
     assert archive.exists()
     assert seen[-1] == 100
     assert not list(tmp_path.glob('.ludo-extract-*'))
 
 
 @pytest.mark.parametrize('name', ['../escape', '/escape', 'C:/escape', r'..\escape',
-                                 r'\\server\share', 'file:stream', 'NUL.txt', 'dir/file.'])
+                                 r'\\server\share', 'file:stream', 'NUL.txt', 'dir/file.',
+                                 'CONIN$.txt', 'CONOUT$', 'COM\u00b9.txt', 'LPT\u00b2',
+                                 'NUL .txt', 'COM1 .bin',
+                                 'dir/file?', 'dir/file*', 'dir/file|', 'dir/file<',
+                                 'dir/file>', 'dir/file"', 'dir/file\r\n'])
 @pytest.mark.parametrize('extension', ['zip', '7z'])
 def test_traversal_is_rejected_before_writes(tmp_path, name, extension, monkeypatch):
     archive = tmp_path / f'bad.{extension}'
@@ -48,12 +63,6 @@ def test_traversal_is_rejected_before_writes(tmp_path, name, extension, monkeypa
             z.writestr('safe', b'safe')
             z.writestr(name, b'bad')
     else:
-        # py7zr normalizes some names on write; validate its reader metadata
-        # separately for those names, and use a real traversal fixture here.
-        if name != '../escape':
-            with pytest.raises(ValueError):
-                archives._validate([(name, False)])
-            return
         with py7zr.SevenZipFile(archive, 'w') as z:
             z.writestr(b'safe', 'safe')
             with monkeypatch.context() as patch:
@@ -67,9 +76,6 @@ def test_traversal_is_rejected_before_writes(tmp_path, name, extension, monkeypa
 
 
 def test_links_duplicates_and_destination_symlinks(tmp_path):
-    for entries in ([('link', True)], [('File', False), ('file', False)]):
-        with pytest.raises(ValueError):
-            archives._validate(entries)
     archive = tmp_path / 'link.zip'
     with zipfile.ZipFile(archive, 'w') as z:
         entry = zipfile.ZipInfo('link')
@@ -87,6 +93,43 @@ def test_links_duplicates_and_destination_symlinks(tmp_path):
         with pytest.raises(ValueError, match='symlink'):
             archives.extract(archive, dest)
         assert not list(outside.iterdir())
+
+
+def test_zip_null_filename_is_not_silently_truncated(tmp_path):
+    archive = tmp_path / 'nul.zip'
+    with zipfile.ZipFile(archive, 'w') as z:
+        z.writestr('safeXbad', b'fixture')
+    archive.write_bytes(archive.read_bytes().replace(b'safeXbad', b'safe\0bad'))
+    with pytest.raises(ValueError, match='Unsafe'):
+        archives.extract(archive, tmp_path / 'output')
+    assert not (tmp_path / 'output').exists()
+    assert archive.exists()
+    assert not list(tmp_path.glob('.ludo-extract-*'))
+
+
+@pytest.mark.parametrize('extension', ['zip', '7z'])
+@pytest.mark.parametrize('names', [('File', 'file'), ('Dir/one', 'dir/two'),
+                                 ('file', 'file/child'),
+                                 ('Pok\u00e9mon', 'Poke\u0301mon')])
+def test_conflicting_archive_names_leave_destination_untouched(tmp_path, extension, names):
+    archive = tmp_path / f'conflict.{extension}'
+    if extension == 'zip':
+        with zipfile.ZipFile(archive, 'w') as z:
+            for name in names:
+                z.writestr(name, b'fixture')
+    else:
+        with py7zr.SevenZipFile(archive, 'w') as z:
+            for name in names:
+                z.writestr(b'fixture', name)
+    destination = tmp_path / 'output'
+    destination.mkdir()
+    (destination / 'old').write_bytes(b'original')
+    with pytest.raises(ValueError):
+        archives.extract(archive, destination)
+    assert [p.name for p in destination.iterdir()] == ['old']
+    assert (destination / 'old').read_bytes() == b'original'
+    assert archive.exists()
+    assert not list(tmp_path.glob('.ludo-extract-*'))
 
 
 def test_cancel_and_failed_commit_restore_existing_files(tmp_path, monkeypatch):
@@ -162,6 +205,7 @@ def test_7z_cancellation_reaps_worker(tmp_path, monkeypatch):
     monkeypatch.setattr(archives.subprocess, 'Popen', slow_worker)
     with pytest.raises(archives.ArchiveCancelled):
         archives.extract(archive, tmp_path / 'output', cancelled=lambda: bool(workers))
+    assert workers
     assert workers[0].poll() is not None
     assert not (tmp_path / 'output').exists()
     assert not list(tmp_path.glob('.ludo-extract-*'))
@@ -191,6 +235,30 @@ def test_windows_junction_destination_is_rejected(tmp_path, monkeypatch):
         archives.extract(tmp_path / 'fixture.zip', destination)
 
 
+def test_destination_junction_is_rechecked_after_decompression(tmp_path, monkeypatch):
+    archive = tmp_path / 'fixture.zip'
+    with zipfile.ZipFile(archive, 'w') as z:
+        z.writestr('file', b'new')
+    destination = tmp_path / 'output'
+    destination.mkdir()
+    changed = False
+    original = Path.lstat
+    def junction(path):
+        if changed and path == destination:
+            return types.SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=0x410)
+        return original(path)
+    def progress(percent):
+        nonlocal changed
+        if percent == 99:
+            changed = True
+    monkeypatch.setattr(Path, 'lstat', junction)
+    with pytest.raises(ValueError, match='symlink'):
+        archives.extract(archive, destination, progress)
+    assert not list(destination.iterdir())
+    assert archive.exists()
+    assert not list(tmp_path.glob('.ludo-extract-*'))
+
+
 def test_7z_links_are_checked_without_new_fileinfo_fields(tmp_path, monkeypatch):
     archive = tmp_path / 'link.7z'
     archive.write_bytes(b'fixture')
@@ -198,7 +266,8 @@ def test_7z_links_are_checked_without_new_fileinfo_fields(tmp_path, monkeypatch)
     reader.__enter__.return_value = reader
     reader.list.return_value = [types.SimpleNamespace(filename='link', uncompressed=0)]
     reader.files = [types.SimpleNamespace(
-        filename='link', is_symlink=True, is_junction=False, is_socket=False)]
+        filename='link', is_symlink=True, is_junction=False, is_socket=False,
+        is_directory=False)]
     monkeypatch.setattr(py7zr, 'SevenZipFile', lambda *args, **kwargs: reader)
     with pytest.raises(ValueError, match='Link'):
         archives.extract(archive, tmp_path / 'output')
@@ -261,3 +330,113 @@ def test_windows_aes_ctr_known_vector_and_nsz_cancellation(tmp_path, monkeypatch
     assert src.read_bytes() == b'fixture'
     assert target.read_bytes() == b'previous good output'
     assert not (tmp_path / 'fixture.nsp.part').exists()
+    assert not list(tmp_path.glob('.ludo-nsz-*'))
+
+
+def test_nsz_concatenated_zstd_frames_are_not_silently_dropped(tmp_path, monkeypatch):
+    monkeypatch.setattr(switch_nsz, '_use_wheels', lambda: True)
+    compressor = zstandard.ZstdCompressor()
+    first, second = compressor.compress(b'first'), compressor.compress(b'second')
+    stream = switch_nsz._ZstdStream()
+    try:
+        assert stream.feed(first + second) == b'firstsecond'
+        assert stream.frame_done
+    finally:
+        stream.close()
+    stream = switch_nsz._ZstdStream()
+    try:
+        assert stream.feed(first) == b'first'
+        assert stream.feed(second[:3]) == b''
+        assert not stream.frame_done
+        assert stream.feed(second[3:]) == b'second'
+        assert stream.frame_done
+    finally:
+        stream.close()
+
+
+def test_nsz_does_not_overwrite_another_partial_and_cancels_before_commit(tmp_path, monkeypatch):
+    src = tmp_path / 'fixture.nsz'
+    src.write_bytes(b'fixture')
+    target = tmp_path / 'fixture.nsp'
+    target.write_bytes(b'previous good output')
+    other_partial = tmp_path / 'fixture.nsp.part'
+    other_partial.write_bytes(b'another operation')
+    def convert(source, destination, progress):
+        destination.write(b'new output')
+    monkeypatch.setattr(switch_nsz, '_nsz_to_nsp', convert)
+    def cancel(percent):
+        raise archives.ArchiveCancelled('cancel before commit')
+    with pytest.raises(archives.ArchiveCancelled):
+        switch_nsz.decompress(src, cancel)
+    assert src.read_bytes() == b'fixture'
+    assert target.read_bytes() == b'previous good output'
+    assert other_partial.read_bytes() == b'another operation'
+    assert not list(tmp_path.glob('.ludo-nsz-*'))
+
+
+def test_7z_preserves_runtime_import_paths_without_relaunching_frozen_host(tmp_path, monkeypatch):
+    source = tmp_path / 'source'
+    source.write_bytes(b'fixture')
+    archive = tmp_path / 'fixture.7z'
+    with py7zr.SevenZipFile(archive, 'w') as z:
+        z.write(source, 'nested/fixture.bin')
+    monkeypatch.setattr(sys, 'executable', '/not-a-python-interpreter')
+    # Frozen Decky is POSIX-only; Windows still exercises a fresh interpreter.
+    if os.name == 'nt':
+        monkeypatch.setattr(sys, 'executable', os.fspath(Path(sys.prefix) / 'python.exe'))
+    else:
+        monkeypatch.setattr(sys, 'frozen', True, raising=False)
+    assert archives.extract(archive, tmp_path / 'output')
+    assert (tmp_path / 'output/nested/fixture.bin').read_bytes() == b'fixture'
+    assert not list(tmp_path.glob('.ludo-extract-*'))
+
+
+def test_7z_worker_uses_the_same_engine_package_as_its_parent(tmp_path, monkeypatch):
+    shadow = tmp_path / 'shadow/romm_sync_engine'
+    shadow.mkdir(parents=True)
+    (shadow / '__init__.py').write_text('', encoding='utf-8')
+    (shadow / 'archives.py').write_text(
+        'raise RuntimeError("foreign engine package")', encoding='utf-8')
+    monkeypatch.syspath_prepend(str(shadow.parent))
+    archive = tmp_path / 'fixture.7z'
+    with py7zr.SevenZipFile(archive, 'w') as z:
+        z.writestr(b'fixture', 'file')
+    assert archives.extract(archive, tmp_path / 'output')
+    assert (tmp_path / 'output/file').read_bytes() == b'fixture'
+    assert not list(tmp_path.glob('.ludo-extract-*'))
+
+
+def test_7z_unreadable_metadata_is_accessible_and_cleaned_up(tmp_path):
+    directory = tmp_path / 'empty'
+    directory.mkdir()
+    archive = tmp_path / 'fixture.7z'
+    with py7zr.SevenZipFile(archive, 'w') as z:
+        z.write(directory, 'nested')
+        z.writestr(b'fixture', 'nested/file')
+        for entry in z.header.files_info.files:
+            is_dir = entry['filename'] == 'nested'
+            entry['attributes'] = 0x8000 | ((stat.S_IFDIR if is_dir else stat.S_IFREG) << 16)
+            if is_dir:
+                entry['attributes'] |= 0x10
+    assert archives.extract(archive, tmp_path / 'output')
+    assert (tmp_path / 'output/nested/file').read_bytes() == b'fixture'
+    assert not list(tmp_path.glob('.ludo-extract-*'))
+
+
+def test_cleanup_preserves_permissions_of_original_hardlinked_files(tmp_path):
+    destination = tmp_path / 'output'
+    destination.mkdir()
+    original = destination / 'existing'
+    original.write_bytes(b'original')
+    original.chmod(0o400 if os.name == 'posix' else 0o600)
+    other_link = tmp_path / 'other-link'
+    os.link(original, other_link)
+    mode = other_link.stat().st_mode
+    archive = tmp_path / 'fixture.zip'
+    with zipfile.ZipFile(archive, 'w') as z:
+        z.writestr('existing', b'replacement')
+    assert archives.extract(archive, destination)
+    assert (destination / 'existing').read_bytes() == b'replacement'
+    assert other_link.read_bytes() == b'original'
+    assert other_link.stat().st_mode == mode
+    assert not list(tmp_path.glob('.ludo-extract-*'))

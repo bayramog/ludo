@@ -6,10 +6,12 @@ import os
 from pathlib import Path
 import platform
 import re
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,21 +27,26 @@ def select_tests(suite, patterns=(), native=False, *, root=ROOT, manifest=MANIFE
     spec = json.loads(manifest.read_text(encoding='utf-8'))[suite]
     portable = spec['portable']
     excluded = spec['windows_exclusions']
+    macos_excluded = spec.get('macos_exclusions', {})
     classified = set(portable) | set(excluded)
     if len(portable) != len(set(portable)) or set(portable) & set(excluded):
         raise ValueError(f'{suite}: duplicate test classification')
     if actual != classified:
         raise ValueError(f'{suite}: unclassified={sorted(actual - classified)}; '
                          f'missing={sorted(classified - actual)}')
-    for name, why in excluded.items():
+    if set(macos_excluded) - classified:
+        raise ValueError(f'{suite}: unclassified macOS exclusions')
+    for name, why in [*excluded.items(), *macos_excluded.items()]:
         if not why.get('reason') or not re.fullmatch(
                 r'https://github.com/bayramog/ludo/issues/[1-9][0-9]*', why.get('issue', '')):
             raise ValueError(f'{name}: exclusion needs a reason and a fork issue')
     matching = sorted(n for n in actual if not patterns or any(p in n for p in patterns))
     if not matching:
         raise ValueError(f'No test files matched: {list(patterns)}')
-    omitted = {n: excluded[n] for n in matching
-               if native and sys.platform == 'win32' and n in excluded}
+    platform_excluded = (excluded if sys.platform == 'win32' else
+                         macos_excluded if sys.platform == 'darwin' else {})
+    omitted = {n: platform_excluded[n] for n in matching
+               if native and n in platform_excluded}
     selected = [folder / n for n in matching if n not in omitted]
     for name, why in omitted.items():
         print(f'EXCLUDED {suite}/{name}: {why["reason"]} ({why["issue"]})', flush=True)
@@ -63,6 +70,7 @@ def fixture_environment(profile: Path, *, root=ROOT):
                TMPDIR=str(profile / 'tmp'), TMP=str(profile / 'tmp'), TEMP=str(profile / 'tmp'),
                XDG_CONFIG_HOME=str(profile / 'home' / '.config'),
                XDG_CACHE_HOME=str(profile / 'home' / '.cache'),
+               XDG_DATA_HOME=str(profile / 'home' / '.local' / 'share'),
                PYTHONPATH=os.pathsep.join(str(root / p) for p in ('engine', 'app', 'scripts')),
                PYTHONUTF8='1', PYTHONIOENCODING='utf-8', PYTHONUNBUFFERED='1',
                PYTHONDONTWRITEBYTECODE='1', PYTEST_DISABLE_PLUGIN_AUTOLOAD='1')
@@ -98,7 +106,7 @@ def scan_engine_output(stream):
             text = chunk.decode('utf-8', errors='replace')
             for key, value in engine_evidence(text).items():
                 counts[key] += value
-            explicit_failure |= bool(re.match(r'^FAIL(?:\s|$)', text))
+            explicit_failure |= bool(re.match(r'^(?:FAIL|FAILED)(?:\s|\(|$)', text))
         start_of_line = chunk.endswith(b'\n')
     return counts, explicit_failure
 
@@ -111,6 +119,106 @@ def configure_output():
             stream.reconfigure(encoding='utf-8', errors='backslashreplace')
 
 
+class WindowsJob:
+    """Owned test tree; wait for termination before deleting locked fixtures."""
+
+    def __init__(self, name=None):
+        import ctypes
+        from ctypes import wintypes as W
+
+        class BasicLimits(ctypes.Structure):
+            _fields_ = [('process_time', ctypes.c_int64), ('job_time', ctypes.c_int64),
+                        ('flags', W.DWORD), ('min_working_set', ctypes.c_size_t),
+                        ('max_working_set', ctypes.c_size_t), ('active_processes', W.DWORD),
+                        ('affinity', ctypes.c_size_t), ('priority', W.DWORD),
+                        ('scheduling', W.DWORD)]
+
+        class IOCounters(ctypes.Structure):
+            _fields_ = [(field, ctypes.c_uint64) for field in
+                        ('read_ops', 'write_ops', 'other_ops', 'read_bytes', 'write_bytes', 'other_bytes')]
+
+        class ExtendedLimits(ctypes.Structure):
+            _fields_ = [('basic', BasicLimits), ('io', IOCounters),
+                        ('process_memory', ctypes.c_size_t), ('job_memory', ctypes.c_size_t),
+                        ('peak_process_memory', ctypes.c_size_t), ('peak_job_memory', ctypes.c_size_t)]
+
+        class Accounting(ctypes.Structure):
+            _fields_ = [(field, ctypes.c_int64) for field in
+                        ('user_time', 'kernel_time', 'period_user_time', 'period_kernel_time')] + [
+                            (field, W.DWORD) for field in
+                            ('page_faults', 'total_processes', 'active_processes', 'terminated_processes')]
+
+        self.ctypes, self.accounting = ctypes, Accounting
+        self.kernel = kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, W.LPCWSTR]
+        kernel.CreateJobObjectW.restype = W.HANDLE
+        kernel.OpenJobObjectW.argtypes = [W.DWORD, W.BOOL, W.LPCWSTR]
+        kernel.OpenJobObjectW.restype = W.HANDLE
+        kernel.SetInformationJobObject.argtypes = [W.HANDLE, ctypes.c_int, ctypes.c_void_p, W.DWORD]
+        kernel.SetInformationJobObject.restype = W.BOOL
+        kernel.GetCurrentProcess.argtypes = []
+        kernel.GetCurrentProcess.restype = W.HANDLE
+        kernel.AssignProcessToJobObject.argtypes = [W.HANDLE, W.HANDLE]
+        kernel.AssignProcessToJobObject.restype = W.BOOL
+        kernel.TerminateJobObject.argtypes = [W.HANDLE, W.UINT]
+        kernel.TerminateJobObject.restype = W.BOOL
+        kernel.QueryInformationJobObject.argtypes = [
+            W.HANDLE, ctypes.c_int, ctypes.c_void_p, W.DWORD, ctypes.c_void_p]
+        kernel.QueryInformationJobObject.restype = W.BOOL
+        kernel.CloseHandle.argtypes = [W.HANDLE]
+        kernel.CloseHandle.restype = W.BOOL
+        self.name = name or f'Local\\ludo-tests-{uuid.uuid4().hex}'
+        self.handle = (kernel.OpenJobObjectW(1, False, name) if name else
+                       kernel.CreateJobObjectW(None, self.name))
+        if not self.handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if name is None:
+            limits = ExtendedLimits()
+            limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not kernel.SetInformationJobObject(
+                    self.handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+                error = ctypes.WinError(ctypes.get_last_error())
+                self.close()
+                raise error
+
+    def join(self):
+        if not self.kernel.AssignProcessToJobObject(self.handle, self.kernel.GetCurrentProcess()):
+            raise self.ctypes.WinError(self.ctypes.get_last_error())
+
+    def terminate(self):
+        if not self.kernel.TerminateJobObject(self.handle, 1):
+            raise self.ctypes.WinError(self.ctypes.get_last_error())
+        deadline = time.monotonic() + 10
+        while True:
+            accounting = self.accounting()
+            if not self.kernel.QueryInformationJobObject(
+                    self.handle, 1, self.ctypes.byref(accounting),
+                    self.ctypes.sizeof(accounting), None):
+                raise self.ctypes.WinError(self.ctypes.get_last_error())
+            if accounting.active_processes == 0:
+                return
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Owned Windows test processes did not terminate')
+            time.sleep(0.01)
+
+    def close(self):
+        if self.handle:
+            if not self.kernel.CloseHandle(self.handle):
+                raise self.ctypes.WinError(self.ctypes.get_last_error())
+            self.handle = None
+
+
+def windows_child(job_name, command, started):
+    job = WindowsJob(job_name)
+    # Join before spawning; if the runner has died, OpenJobObject fails instead
+    # of recreating an orphaned job. The runner retains its handle through cleanup.
+    job.join()
+    job.close()
+    child = subprocess.Popen(command)
+    started.touch()
+    raise SystemExit(child.wait())
+
+
 def run_child(command, cwd, profile, *, kind='engine', timeout=300, junit=None,
               file_report=None, expected_files=()):
     configure_output()
@@ -118,14 +226,46 @@ def run_child(command, cwd, profile, *, kind='engine', timeout=300, junit=None,
     result = {'status': 'failed', 'exit_code': None, 'failure': None}
     file_failure = None
     with tempfile.TemporaryFile() as stream:
+        env = fixture_environment(profile)
+        started = profile / 'process-started'
+        started.unlink(missing_ok=True)
+        child = job = None
         try:
-            child = subprocess.run(command, cwd=cwd, env=fixture_environment(profile),
-                                   stdout=stream, stderr=subprocess.STDOUT, timeout=timeout)
-            result['exit_code'] = child.returncode
+            if os.name == 'nt':
+                job = WindowsJob()
+                invocation = [sys.executable, str(Path(__file__).resolve()),
+                              job.name, str(started), *command]
+            else:
+                invocation = command
+            child = subprocess.Popen(invocation, cwd=cwd, env=env, stdout=stream,
+                                     stderr=subprocess.STDOUT, start_new_session=os.name != 'nt')
+            result['exit_code'] = child.wait(timeout=timeout)
+            if os.name == 'nt' and not started.exists():
+                result['failure'] = 'spawn_error'
         except subprocess.TimeoutExpired:
             result['failure'] = 'timeout'
         except OSError:
             result['failure'] = 'spawn_error'
+        finally:
+            try:
+                if job is not None:
+                    job.terminate()
+            finally:
+                try:
+                    if child is not None:
+                        if os.name == 'nt':
+                            if child.poll() is None:
+                                child.kill()
+                        else:
+                            try:
+                                os.killpg(child.pid, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                        child.wait()
+                finally:
+                    if job is not None:
+                        job.close()
+            started.unlink(missing_ok=True)
         if kind == 'engine':
             evidence, explicit_failure = scan_engine_output(stream)
         stream.seek(0, 2)
@@ -194,13 +334,8 @@ def run_child(command, cwd, profile, *, kind='engine', timeout=300, junit=None,
             result['failure'] = file_failure
         else:
             result['status'] = 'passed'
-    # Artifacts intentionally exclude stdout/stderr, exception messages, test
-    # values, environment, profile files and raw JUnit (which embeds output).
-    # A few traceback locations still make a failed file actionable.
-    result['traceback_locations'] = [
-        {'file': Path(path.replace('\\', '/')).name, 'line': int(line)}
-        for path, line in re.findall(r'File "([^"]+\.py)", line (\d+)', output)[-12:]
-    ]
+    # Traceback filenames can themselves contain fixture/account values.
+    # Selected repository files and sanitized pytest identities suffice.
     if result['status'] != 'passed':
         print(output, end='' if output.endswith('\n') else '\n', flush=True)
     return result
@@ -280,3 +415,7 @@ def run_suite(suite, patterns=(), native=False, report_dir=None, timeout=300):
         return 2
     finally:
         save_report(report, report_dir)
+
+
+if __name__ == '__main__':
+    windows_child(sys.argv[1], sys.argv[3:], Path(sys.argv[2]))

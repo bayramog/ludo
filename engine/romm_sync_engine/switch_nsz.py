@@ -24,6 +24,7 @@ import logging
 import os
 import re
 import struct
+import tempfile
 from pathlib import Path
 
 log = logging.getLogger(__name__)
@@ -187,11 +188,16 @@ class _ZstdStream:
         if self._decoder is not None:
             import zstandard
             try:
-                result = self._decoder.decompress(data)
+                chunks = []
+                while data:
+                    if self._decoder.eof:
+                        self._decoder = zstandard.ZstdDecompressor().decompressobj()
+                    chunks.append(self._decoder.decompress(data))
+                    data = self._decoder.unused_data
             except zstandard.ZstdError as exc:
                 raise DecompressError(f'zstd: {exc}') from exc
             self.frame_done = self._decoder.eof
-            return result
+            return b''.join(chunks)
         src = ctypes.create_string_buffer(data, len(data))
         inbuf = _InBuf(ctypes.cast(src, ctypes.c_void_p), len(data), 0)
         chunks = []
@@ -527,12 +533,13 @@ def decompress(path, progress=None):
     if target_ext is None:
         raise DecompressError(f'not a compressed Switch container: {path.name}')
     target = path.with_suffix(target_ext)
-    partial = target.with_name(target.name + '.part')
     total = max(path.stat().st_size, 1)
+    fd, temporary = tempfile.mkstemp(prefix='.ludo-nsz-', suffix='.part', dir=target.parent)
+    partial = Path(temporary)
     last = -1
 
     try:
-        with open(path, 'rb') as src, open(partial, 'w+b') as dst:
+        with os.fdopen(fd, 'w+b') as dst, open(path, 'rb') as src:
             def on_bytes(_n):
                 # How far through the compressed file we are -- the output
                 # size is not known until the end.
@@ -546,8 +553,10 @@ def decompress(path, progress=None):
                 _nsz_to_nsp(src, dst, on_bytes)
             else:
                 _xcz_to_xci(src, dst, on_bytes)
+            if progress:
+                progress(99)
         os.replace(partial, target)
-    except Exception:
+    except BaseException:
         partial.unlink(missing_ok=True)
         raise
     path.unlink()

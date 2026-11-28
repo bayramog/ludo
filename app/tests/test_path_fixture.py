@@ -17,7 +17,9 @@ def test_running_suite_imports_this_checkout_inside_isolated_roots():
     assert home == Path(os.environ['USERPROFILE']) == Path.home()
     assert Path(os.environ['LOCALAPPDATA']).is_relative_to(home)
     assert Path(os.environ['APPDATA']).is_relative_to(home)
-    assert backend.CONFIG_DIR.is_relative_to(home)
+    from conftest import _test_home
+    assert backend.CONFIG_DIR.resolve().is_relative_to(Path(_test_home.name).resolve())
+    assert paths.machine_dir().is_relative_to(home)
     assert paths.config_dir().is_relative_to(home)
     assert paths.library_dir().is_relative_to(home)
 

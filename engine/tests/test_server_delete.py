@@ -59,6 +59,7 @@ def _manager(inventory, ops):
     m.mark_all_synced = lambda exclude=None: False
     m._notify_sync_result = lambda *a, **k: None
     m.log = lambda *a, **k: None
+    m.is_retroarch_running = lambda: False
     return m
 
 
