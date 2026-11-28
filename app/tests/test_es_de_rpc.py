@@ -1,6 +1,8 @@
 """Shared ES-DE RPC seam; no frontend or Windows device is implied."""
+import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -26,7 +28,9 @@ def backend(tmp_path):
         ('ES-DE', 'executable'): str(executable),
         ('ES-DE', 'home'): str(tmp_path),
     }.get((section, key), default))
-    return backend, [{'id': 42, 'path': str(game), 'metadata': {'name': 'Game'}}]
+    with patch('psutil.process_iter', return_value=[]), patch.dict(
+            'os.environ', {'ESDE_APPDATA_DIR': ''}):
+        yield backend, [{'id': 42, 'path': str(game), 'metadata': {'name': 'Game'}}]
 
 
 async def test_shared_preview_commit_and_explicit_rollback(backend):
@@ -65,3 +69,20 @@ async def test_unconfigured_and_disconnected_are_distinct(backend):
     assert not (await backend.export_es_de('snes', 'fixture-server', games))['success']
     backend._settings = SimpleNamespace(get=lambda *args: '/missing/es-de.exe')
     assert not (await backend.inspect_es_de())['success']
+
+
+async def test_malformed_ownership_and_recovery_data_return_explicit_errors(backend):
+    backend, games = backend
+    preview = await backend.export_es_de('snes', 'fixture-server', games)
+    written = await backend.export_es_de('snes', 'fixture-server', games, preview['token'], True)
+    assert written['success']
+    target = Path(written['gamelist'])
+    original = target.read_bytes()
+    target.with_name('.ludo-esde.json').write_text(json.dumps([]))
+    result = await backend.export_es_de('snes', 'fixture-server', games)
+    assert not result['success'] and 'ledger' in result['message']
+    target.with_name('.ludo-esde-pending.json').write_text(
+        json.dumps({'version': 1, 'before': [], 'after': []}))
+    result = await backend.rollback_es_de('snes', True)
+    assert not result['success'] and 'snapshot' in result['message']
+    assert target.read_bytes() == original
