@@ -2476,13 +2476,12 @@ def _find_7z():
     static 7zz has no dependencies, avoiding py7zr's C-extension bundling issues.
     """
     import shutil as _sh
+    if os.name == 'nt':
+        return None
     env = os.environ.get('ROMM_7ZIP')
     if env and os.path.isfile(env) and os.access(env, os.X_OK):
         return env
     here = Path(__file__).resolve().parent
-    if os.name == 'nt':
-        # Windows uses packaged py7zr; never pick up a global 7z executable.
-        return None
     for cand in (here / 'bin' / '7zz', here.parent / 'bin' / '7zz'):
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)
@@ -2600,74 +2599,6 @@ def _extract_wiiu_archive(archive_path, on_progress=None, cancellation_checker=N
                 pass
     archive_path.unlink()
     return True, ''
-
-
-def _sevenzip_total_size(exe, archive_path):
-    """Total uncompressed byte size of a .7z's members, via `7z l -slt`.
-
-    Returns 0 when it can't be determined (caller then skips % and just shows a
-    spinner). 7z overwrites progress on a tty, not a pipe, so we can't read a
-    live percentage from it — instead we size the payload up front and watch the
-    output directory grow (see _extract_7z_cli).
-    """
-    import subprocess, re
-    try:
-        out = subprocess.run([exe, 'l', '-slt', str(archive_path)],
-                             capture_output=True, text=True, timeout=60).stdout
-    except Exception:
-        return 0
-    total = 0
-    for m in re.finditer(r'^Size = (\d+)', out, re.MULTILINE):
-        total += int(m.group(1))
-    return total
-
-
-def _dir_size(path):
-    """Sum of regular-file sizes under path (best-effort, ignores races)."""
-    total = 0
-    try:
-        for root, _dirs, files in os.walk(path):
-            for f in files:
-                try:
-                    total += os.path.getsize(os.path.join(root, f))
-                except OSError:
-                    pass
-    except OSError:
-        pass
-    return total
-
-
-def _extract_7z_cli(exe, archive_path, dest_dir, emit):
-    """Run `7z x` in a child process and report progress by output-dir growth.
-
-    The child releases the GIL (so the async engine keeps serving progress
-    polls); a watcher thread samples the destination size against the archive's
-    known uncompressed total and emits a 0..99 percentage, snapping to 100 when
-    the process exits cleanly.
-    """
-    import subprocess, threading, time
-    dest_dir = Path(dest_dir)
-    total = _sevenzip_total_size(exe, archive_path)
-    emit(0)
-    cmd = [exe, 'x', '-y', '-bso0', '-bse0', f'-o{dest_dir}', str(archive_path)]
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-    stop = threading.Event()
-    def _watch():
-        while not stop.wait(0.2):
-            if total > 0:
-                # Cap at 99 so the jump to 100 marks real completion.
-                emit(min(99, _dir_size(dest_dir) * 100 // total))
-    if total > 0:
-        threading.Thread(target=_watch, daemon=True, name='7z-progress').start()
-
-    proc.wait()
-    stop.set()
-    if proc.returncode != 0:
-        logging.warning(f"7z extraction exited {proc.returncode} for {archive_path}")
-        return False
-    emit(100)
-    return True
 
 
 # Rows per /api/roms request during a full library fetch. RomM charges a fixed
@@ -12475,10 +12406,11 @@ class RetroArchInterface:
             if stem.lower().endswith('.state.auto'):
                 stem = stem[:-len('.state.auto')]
             stem = re.sub(r'\.state\d*$', '', stem, flags=re.IGNORECASE)
-            existing = {p.name.casefold() if os.name == 'nt' else p.name
-                        for p in dest_dir.iterdir()} if dest_dir.is_dir() else set()
+            existing = {f.get('name', '').casefold() for f in local}
+            if dest_dir.is_dir():
+                existing.update(p.name.casefold() for p in dest_dir.iterdir())
             n = 1
-            while any((name.casefold() if os.name == 'nt' else name) in existing
+            while any(name.casefold() in existing
                       for name in (f"{stem}.state{n}", f"{stem}.state{n}.png")):
                 n += 1
             tgt_name = f"{stem}.state{n}"
@@ -12504,7 +12436,9 @@ class RetroArchInterface:
             else:
                 logging.info(msg)
         try:
-            writing = lambda: bool(emulator_saves.runtime_pids('retroarch'))
+            writing = lambda: self.emulator_process_running() or bool(emulator_saves.runtime_pids('retroarch'))
+            if self.emulator_process_running():
+                raise RuntimeError('Close RetroArch before restoring a save or state; then retry.')
             dest_dir, tgt_name = self.resolve_restore_dest(game, entry, save_type, as_copy,
                                                            local_name=local_name,
                                                            default_dir=default_dir)
@@ -12516,8 +12450,6 @@ class RetroArchInterface:
                 raise ValueError('Restore filename must be a single member')
             dest = Path(dest_dir) / tgt_name
             save_id = entry.get('id')
-            if self.emulator_process_running():
-                raise RuntimeError('Close RetroArch before restoring a save or state version.')
             import tempfile
             dest.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix='.ludo-download-', dir=dest.parent) as td:
@@ -12527,6 +12459,8 @@ class RetroArchInterface:
                 if not ok:
                     return {'success': False, 'dest': str(dest), 'tgt_name': tgt_name,
                             'error': f'Failed to restore {save_type} id={save_id}'}
+                if self.emulator_process_running():
+                    raise RuntimeError('RetroArch started during restore; close it and retry.')
                 artifacts = {dest: staged.read_bytes()}
                 if save_type == 'saves' and dest.exists():
                     local = dest.read_bytes()
@@ -12539,10 +12473,7 @@ class RetroArchInterface:
                     if entry.get('screenshot') and data is None:
                         raise RuntimeError(f'Failed to restore thumbnail for state id={save_id}')
                     artifacts[dest.with_name(dest.name + '.png')] = data
-                # Recheck after network I/O: RetroArch may have started meanwhile.
-                if self.emulator_process_running():
-                    raise RuntimeError('Close RetroArch before restoring a save or state version.')
-                retroarch_saves.replace_artifacts(artifacts, backup=not as_copy,
+                retroarch_saves.replace_artifacts(artifacts, backup=False,
                                                  overwrite=not as_copy, writing=writing)
             _log(f"✅ Restored {save_type[:-1]} → {dest.name}")
             return {'success': True, 'dest': str(dest), 'tgt_name': tgt_name, 'error': None}
@@ -17115,16 +17046,19 @@ class AutoSyncManager:
             data = sync.api.save_content(save['id'])
             if data is None:
                 return save_channels.ChannelOutcome('failed', reason='download failed')
-            import tempfile
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix='.ludo-convert-', dir=path.parent) as td:
-                staged = Path(td) / path.name
-                if path.exists():
-                    shutil.copy2(path, staged)
-                tmp = Path(td) / 'download.part'
-                tmp.write_bytes(data)
-                converted = self._convert_channel_save(tmp, staged, save, game)
-                artifacts[path] = staged.read_bytes() if converted else data
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(prefix='.ludo-convert-', dir=path.parent) as td:
+                    staged = Path(td) / path.name
+                    if path.exists():
+                        shutil.copy2(path, staged)
+                    tmp = Path(td) / 'download.part'
+                    tmp.write_bytes(data)
+                    converted = self._convert_channel_save(tmp, staged, save, game)
+                    artifacts[path] = tmp.read_bytes() if converted else data
+            except (OSError, RuntimeError, ValueError) as error:
+                self.log(f"Channel save conversion failed for {path.name}: {error}")
+                return save_channels.ChannelOutcome('failed', reason=str(error))
         if states is not None and not self._write_channel_states(
                 sync, game, states, out.snapshot, overwrite=True, artifacts=artifacts):
             # States before the save is held: a save held without its states
@@ -17132,8 +17066,12 @@ class AutoSyncManager:
             return save_channels.ChannelOutcome('failed', reason='state download failed')
         if not save and states is None:
             return save_channels.ChannelOutcome('up_to_date', channel=out.channel)
-        retroarch_saves.replace_artifacts(artifacts, backup=out.backup or converted,
-                                         writing=self._save_restore_writing)
+        try:
+            retroarch_saves.replace_artifacts(artifacts, backup=out.backup or converted,
+                                             writing=self._save_restore_writing)
+        except (OSError, RuntimeError, ValueError) as error:
+            self.log(f"Channel restore failed for {path.name}: {error}")
+            return save_channels.ChannelOutcome('failed', reason=str(error))
         sync.finish_download(rom_file_id, out.channel, out.snapshot)
         if converted:
             # The snapshot's hashes are of the other client's unit, which
@@ -17154,7 +17092,7 @@ class AutoSyncManager:
 
     def _convert_channel_save(self, tmp, path, save, game):
         """Turn a channel save another client pushed (Argosy's N64 zip of
-        eeprom/pak/sram, a DuckStation card) into the core's file at ``path``.
+        eeprom/pak/sram, a DuckStation card) into bytes for the core at ``path``.
         True when ``tmp`` holds converted bytes; False leaves it for a raw write."""
         if game is None:
             return False
@@ -17168,14 +17106,18 @@ class AutoSyncManager:
                 platform in ('psx', 'ps1', 'ps') and path.exists()
                 and path.stat().st_size == 128 * 1024):
             return False
-        unit = tmp.with_name(tmp.name + (Path(save.get('file_name') or '').suffix or '.bin'))
-        os.replace(tmp, unit)
-        if save_convert.convert_into_core(unit, path, platform, core,
-                                          game.get('local_path'), self.log):
-            return True
-        os.replace(unit, tmp)
-        raise ValueError(f"Save conversion refused for {save.get('file_name')} ({core}); "
-                         "the local save was not replaced")
+        with tempfile.TemporaryDirectory(dir=path.parent, prefix='.convert-') as directory:
+            unit = Path(directory) / ('input' + (Path(save.get('file_name') or '').suffix or '.bin'))
+            os.replace(tmp, unit)
+            converted = Path(directory) / path.name
+            if path.exists():
+                shutil.copy2(path, converted)
+            if save_convert.convert_into_core(unit, converted, platform, core,
+                                              game.get('local_path'), self.log):
+                os.replace(converted, tmp)
+                return True
+            raise ValueError(f"Save conversion refused for {save.get('file_name')} ({core}); "
+                             "the local save was not replaced")
 
     def _channel_states(self, game, emulator):
         """This game's states on disk as save_channels.LocalStates, under the
@@ -17271,8 +17213,12 @@ class AutoSyncManager:
             artifacts.update({dest: data, dest.with_name(dest.name + '.png'): shot})
             written += 1
         if not deferred:
-            retroarch_saves.replace_artifacts(artifacts, backup=backup,
-                                             writing=self._save_restore_writing)
+            try:
+                retroarch_saves.replace_artifacts(artifacts, backup=backup,
+                                                 writing=self._save_restore_writing)
+            except (OSError, RuntimeError, ValueError) as error:
+                self.log(f"State restore failed: {error}")
+                return False
         if written and not deferred:
             self.log(f"⬇️ {written} state(s) for {game.get('name') or stem} "
                      f"← {states.core}")

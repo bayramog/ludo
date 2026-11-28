@@ -476,10 +476,11 @@ import runpy, sys
 engine = runpy.run_path(sys.argv[1])['Engine']()
 try:
     engine.start(timeout=2)
-except NotImplementedError as error:
-    assert 'no legacy emulator fallback' in str(error)
+except RuntimeError as error:
+    assert isinstance(error.__cause__, NotImplementedError)
+    assert 'no legacy emulator fallback' in str(error.__cause__)
     assert engine.loop.is_closed()
-    print(error)
+    print(error.__cause__)
 else:
     raise AssertionError('An unimplemented adapter started successfully')
 """

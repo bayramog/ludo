@@ -1,12 +1,9 @@
 """Read-only RetroArch directory resolution and recoverable artifact writes."""
 
-import os
 import re
-import shutil
-import tempfile
 from pathlib import Path
 from .installations import Capability
-from .save_adapters import portable_member, require_idle
+from .save_adapters import portable_member, replace_artifacts
 
 
 # Source observations, not installed binary versions or cross-OS compatibility.
@@ -271,82 +268,3 @@ def resolve_core_artifacts(profile, context, identity, *, config_file,
     if identity.kind == 'state':
         result['thumbnail'] = destination.with_name(destination.name + '.png')
     return result
-
-
-def replace_artifacts(artifacts, backup=False, overwrite=True, writing=lambda: False):
-    """Stage every byte before replacement; roll back a failed paired write.
-
-    Each rename is atomic, but a state and its PNG are not a filesystem
-    transaction. Recovery copies remain available if rollback itself fails.
-    None removes an obsolete artifact; overwrite=False exclusively creates
-    copies. Failed rollback retains the staging directories with originals.
-    """
-    destinations = [Path(p) for p in artifacts]
-    if not destinations:
-        return
-    require_idle(writing)
-    for dest in destinations:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-    folders, staged, originals, written = {}, {}, {}, []
-    keep_recovery = False
-    try:
-        for i, (dest, data) in enumerate(zip(destinations, artifacts.values())):
-            if dest.parent not in folders:
-                folders[dest.parent] = Path(tempfile.mkdtemp(
-                    prefix='.ludo-restore-', dir=dest.parent))
-            stage = folders[dest.parent]
-            if dest.exists():
-                if not overwrite:
-                    raise FileExistsError(f"Restore copy already exists: {dest}")
-                originals[dest] = stage / f'{i}.original'
-                shutil.copy2(dest, originals[dest])
-            if data is not None:
-                staged[dest] = stage / f'{i}.new'
-                with staged[dest].open('wb') as f:
-                    f.write(data)
-                    f.flush()
-                    os.fsync(f.fileno())
-                if dest in originals:
-                    shutil.copymode(originals[dest], staged[dest])
-        if backup:
-            for dest, original in originals.items():
-                # Never overwrite a previous recovery copy.
-                with tempfile.NamedTemporaryFile(prefix=dest.name[:30] + '.local-',
-                                                 dir=dest.parent, delete=False) as f:
-                    recovery = Path(f.name)
-                shutil.copy2(original, recovery)
-        try:
-            require_idle(writing)
-            for dest, data in zip(destinations, artifacts.values()):
-                if data is None:
-                    if not overwrite:
-                        continue
-                    dest.unlink(missing_ok=True)
-                elif not overwrite:
-                    if os.name == 'nt':
-                        # Windows rename refuses an existing destination, even on FAT.
-                        os.rename(staged[dest], dest)
-                    else:
-                        os.link(staged[dest], dest)
-                else:
-                    os.replace(staged[dest], dest)
-                written.append(dest)
-        except OSError as write_error:
-            failures = []
-            for dest in reversed(written):
-                try:
-                    if dest in originals:
-                        os.replace(originals[dest], dest)
-                    else:
-                        dest.unlink(missing_ok=True)
-                except OSError as error:
-                    failures.append(f"{dest}: {error}; original: {originals.get(dest)}")
-            if failures:
-                keep_recovery = True
-                raise OSError("Restore rollback failed; retained recovery directories "
-                              f"{list(folders.values())}: {'; '.join(failures)}") from write_error
-            raise
-    finally:
-        if not keep_recovery:
-            for folder in folders.values():
-                shutil.rmtree(folder)

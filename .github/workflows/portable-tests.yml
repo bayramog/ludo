@@ -33,13 +33,19 @@ jobs:
           python -m pip install -e engine
           python -m pip install -e "app[test]"
       - name: Runner negative contracts
+        id: runner
         run: python -m unittest discover -s scripts/tests -v
       - name: Native engine scripts
+        id: engine
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: python engine/tests/run.py --native --report-dir test-evidence/engine
       - name: Native backend tests
+        id: backend
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: python scripts/test_backend.py --native --report-dir test-evidence/backend
+      - name: Record failure stages
+        if: failure()
+        run: python -c "from scripts.test_support import new_report, save_report; r = new_report('job'); r['steps'] = dict(install='${{ steps.install.outcome }}', runner='${{ steps.runner.outcome }}', engine='${{ steps.engine.outcome }}', backend='${{ steps.backend.outcome }}'); save_report(r, 'test-evidence/job')"
       # Only bounded structural summaries: never profile files or raw logs/XML.
       - name: Upload failure evidence
         if: failure()
