@@ -7597,11 +7597,12 @@ class RetroArchInterface:
     
     def __init__(self, settings=None):
         selected = installation()
-        if selected is not None and selected.id != 'legacy':
+        if selected is not None:
             selected.require_connected()
+        if selected is not None and selected.id != 'legacy':
             raise NotImplementedError(
                 f'{selected.id}: runtime adapter is not implemented; no legacy fallback')
-        self.settings = settings if settings is not None else SettingsManager()
+        self.settings = SettingsManager()
 
         # Discovery caches come first: everything below consults them, and both
         # the BIOS manager and (on Windows) config-dir lookup resolve eagerly,

@@ -43,6 +43,8 @@ def installation():
 
 
 def installation_dir() -> Path:
+    if _installation is not None:
+        _installation.require_connected()
     if _installation is None or _installation.id == 'legacy':
         return machine_dir()
     return machine_dir() / 'installations' / _installation.id
@@ -118,6 +120,8 @@ def library_dir() -> Path:
     Not created here — callers that write make their own subdirectory, and a
     folder conjured up just by asking the question would defeat the check above.
     """
+    if _installation is not None:
+        _installation.require_connected()
     if _installation is not None and _installation.id != 'legacy':
         return installation_dir() / 'library'
     legacy = Path.home() / DEFAULT_LIBRARY_DIR_NAME
@@ -186,6 +190,8 @@ def machine_dir() -> Path:
 def profile_dir(profile: str) -> Path:
     """Where a profile's own state lives (not created here)."""
     _validate_profile(profile)
+    if _installation is not None:
+        _installation.require_connected()
     if _installation is not None and _installation.id != 'legacy':
         return _installation.state_dir(profile)
     if profile == DEFAULT_PROFILE:
@@ -196,7 +202,7 @@ def profile_dir(profile: str) -> Path:
 def config_dir() -> Path:
     """The current profile's state directory. Created on first use."""
     global _profile_locked
-    if _installation is not None and _installation.id != 'legacy':
+    if _installation is not None:
         _installation.require_connected()
     _profile_locked = True
     d = profile_dir(_profile)

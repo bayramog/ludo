@@ -7,6 +7,7 @@ import json
 import ntpath
 import os
 import re
+import sys
 import tempfile
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -51,20 +52,35 @@ class InstallationProfile:
     metadata: str
 
     def __post_init__(self):
-        if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,31}', self.id):
+        if not isinstance(self.id, str) or not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,31}', self.id):
             raise ValueError('invalid installation id')
+        paths._validate_directory_name(self.id)
         if self.frontend not in ('legacy', 'retrobat', 'es-de'):
             raise ValueError('invalid frontend')
         if (self.id == 'legacy') != (self.frontend == 'legacy'):
             raise ValueError('legacy identity is reserved for the existing installation')
         if self.installer_owner not in ('user', 'retrobat', 'emudeck'):
             raise ValueError('invalid installer owner')
-        if not self.name.strip() or not self.runtime.strip():
+        if any(not isinstance(value, str) or not value.strip()
+               for value in (self.name, self.runtime)):
             raise ValueError('name and runtime are required')
         for field in ('root', 'roms', 'saves', 'states', 'metadata'):
             value = getattr(self, field)
-            if not value or not (Path(value).is_absolute() or PureWindowsPath(value).is_absolute()):
+            if not isinstance(value, str) or not value or '\0' in value:
                 raise ValueError(f'{field} must be an absolute path')
+            windows = PureWindowsPath(value)
+            if not (Path(value).is_absolute() or windows.is_absolute()):
+                raise ValueError(f'{field} must be an absolute path')
+            if windows.is_absolute():
+                drive = windows.drive
+                if (drive.startswith('\\\\.\\')
+                        or (drive.startswith('\\\\?\\')
+                            and not re.fullmatch(r'[A-Za-z]:', drive[4:])
+                            and not drive[4:].upper().startswith('UNC\\'))):
+                    raise ValueError(f'{field} uses an unsupported Windows namespace')
+                for part in windows.parts[1:]:
+                    if part not in ('.', '..'):
+                        paths._validate_directory_name(part)
 
     def require_connected(self):
         # Never mkdir a disconnected removable installation or discover a
@@ -118,7 +134,7 @@ def capabilities(profile: InstallationProfile) -> dict:
 
 
 class InstallationStore:
-    """Versioned inventory with atomic commits and a durable rollback snapshot."""
+    """Versioned inventory with atomic replacement and a rollback snapshot."""
 
     def __init__(self, directory: Path):
         self.directory = Path(directory)
@@ -127,24 +143,48 @@ class InstallationStore:
 
     def _decode(self, data: bytes):
         value = json.loads(data)
-        if value.get('version') != 1:
+        if (not isinstance(value, dict) or value.get('version') != 1
+                or not isinstance(value.get('profiles'), list)):
             raise ValueError('unsupported installation schema')
+        if any(not isinstance(entry, dict) for entry in value['profiles']):
+            raise ValueError('invalid installation profile')
         entries = [InstallationProfile(**entry) for entry in value['profiles']]
         if len({p.id for p in entries}) != len(entries):
             raise ValueError('duplicate installation id')
         # Configuration is keyed by id; destinations must not overlap either.
         # normcase on the host is insufficient for simulated Windows paths.
         def normalized(value):
+            if sys.platform == 'win32' or not PureWindowsPath(value).is_absolute():
+                value = str(Path(value).resolve())
             if PureWindowsPath(value).is_absolute():
-                return ntpath.normpath(value).casefold().rstrip('\\') + '\\'
-            return str(Path(value).resolve()).rstrip('/') + '/'
+                value = ntpath.normpath(value)
+                # Extended-length spellings address the same files as ordinary
+                # drive/UNC paths, including paths reached through junctions.
+                if value.startswith('\\\\?\\'):
+                    value = value[4:]
+                    if value[:4].upper() == 'UNC\\':
+                        value = '\\\\' + value[4:]
+                return value.casefold().rstrip('\\') + '\\'
+            return value.rstrip('/') + '/'
+        fields = ('roms', 'saves', 'states', 'metadata')
+        def overlaps(a, b):
+            return a.startswith(b) or b.startswith(a)
         for index, profile in enumerate(entries):
+            if profile.id != 'legacy':
+                destinations = [normalized(getattr(profile, field)) for field in fields]
+                config = normalized(str(self.directory.resolve()))
+                if any(overlaps(destination, config) for destination in destinations):
+                    raise ValueError('destinations overlap installation configuration')
+                for position, destination in enumerate(destinations):
+                    if any(overlaps(destination, previous)
+                           for previous in destinations[:position]):
+                        raise ValueError('overlapping destinations within installation')
             for other in entries[:index]:
-                for field in ('saves', 'states', 'metadata'):
-                    for other_field in ('saves', 'states', 'metadata'):
+                for field in fields:
+                    for other_field in fields:
                         a = normalized(getattr(profile, field))
                         b = normalized(getattr(other, other_field))
-                        if a.startswith(b) or b.startswith(a):
+                        if overlaps(a, b):
                             raise ValueError(f'overlapping {field}/{other_field} destinations')
         return entries
 
@@ -158,7 +198,12 @@ class InstallationStore:
     def _write(self, target: Path, data: bytes):
         fd, tmp = tempfile.mkstemp(prefix='.installations-', dir=self.directory)
         try:
-            with os.fdopen(fd, 'wb') as stream:
+            try:
+                stream = os.fdopen(fd, 'wb')
+            except BaseException:
+                os.close(fd)
+                raise
+            with stream:
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -182,8 +227,16 @@ class InstallationStore:
         self._decode(data)
         old = self.file.read_bytes() if self.file.exists() else b'{"version":1,"profiles":[]}'
         self._decode(old)
+        previous_backup = self.backup.read_bytes() if self.backup.exists() else None
         self._write(self.backup, old)
-        self._write(self.file, data)
+        try:
+            self._write(self.file, data)
+        except OSError:
+            if previous_backup is None:
+                self.backup.unlink()
+            else:
+                self._write(self.backup, previous_backup)
+            raise
 
     def save(self, profiles: list[InstallationProfile]):
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -226,10 +279,12 @@ class InstallationStore:
             str(library / 'metadata'))
         self.directory.mkdir(parents=True, exist_ok=True)
         with self._locked():
-            if self.file.exists():
-                return self.load()
-            self._commit([profile])
-            return [profile]
+            inventory = self.load()
+            if any(entry.id == 'legacy' for entry in inventory):
+                return inventory
+            inventory = [*inventory, profile]
+            self._commit(inventory)
+            return inventory
 
 
 def select(profile: InstallationProfile):

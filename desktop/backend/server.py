@@ -177,6 +177,7 @@ class Engine:
         self.loop = asyncio.new_event_loop()
         self.plugin = LudoBackend(host=DESKTOP_HOST)
         self._ready = threading.Event()
+        self._startup_error = None
         self._state_lock = threading.Lock()
         self._stopping = False
         self._thread = threading.Thread(target=self._run, name="engine-loop",
@@ -187,7 +188,11 @@ class Engine:
         # _main() constructs the sync managers and starts the watchdog threads,
         # exactly as Decky's load path does.
         try:
-            self.loop.run_until_complete(self.plugin._main())
+            try:
+                self.loop.run_until_complete(self.plugin._main())
+            except Exception as error:
+                self._startup_error = error
+                return
             self._ready.set()
             self.loop.run_forever()
         finally:
@@ -199,11 +204,14 @@ class Engine:
             # Running worker threads cannot be killed; never join the default
             # executor here. The backend owns and bounds its RPC worker drain.
             self.loop.close()
+            self._ready.set()
 
     def start(self, timeout=60):
         self._thread.start()
         if not self._ready.wait(timeout):
             raise RuntimeError("engine _main() did not complete in time")
+        if self._startup_error is not None:
+            raise self._startup_error
 
     def call(self, method: str, args: list):
         fn = getattr(self.plugin, method, None)

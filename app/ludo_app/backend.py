@@ -1268,7 +1268,7 @@ class LudoBackend:
 
     async def rollback_installation_settings(self):
         if _paths.installation() is not None:
-            raise RuntimeError('Restart without LUDO_INSTALLATION before rollback')
+            raise RuntimeError('Restart without an explicit installation before rollback')
         InstallationStore(_paths.machine_dir()).rollback()
         return {'success': True}
 
@@ -1279,8 +1279,9 @@ class LudoBackend:
             logging.error("sync_core not available, cannot start sync")
             return
         installation = _paths.installation()
-        if installation is not None and installation.id != 'legacy':
+        if installation is not None:
             installation.require_connected()
+        if installation is not None and installation.id != 'legacy':
             raise NotImplementedError(
                 f'{installation.id}: sync adapter has not been implemented; '
                 'no legacy emulator fallback is permitted')
@@ -4389,7 +4390,9 @@ class LudoBackend:
 
             _default_rom  = _default_roms_dir()
             _default_save = str(_paths.library_dir() / 'saves')
-            retrodeck  = detect_retrodeck()
+            installation = _paths.installation()
+            retrodeck = (detect_retrodeck()
+                         if installation is None or installation.id == 'legacy' else None)
             needs_save = False
             if retrodeck:
                 if not rom_directory or rom_directory == _default_rom:
