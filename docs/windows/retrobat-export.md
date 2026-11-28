@@ -31,7 +31,8 @@ not a new setup/export UI or a competing installation resolver.
 
 Metadata comes from the authenticated RomM detail endpoint; covers use the
 existing authenticated large-cover cache. A failed/partial cover aborts the
-whole plan. The backend never posts metadata back to RomM. Recovery works
+whole plan. A connection change during metadata/cover fetching aborts instead
+of mixing source identities. The backend never posts metadata back to RomM. Recovery works
 offline and does not require a RomM login.
 
 ## Fields and identity
@@ -40,12 +41,14 @@ RomM title/summary map to `name`/`desc`; genres/developers/publishers map to
 `genre`/`developer`/`publisher`. Release dates become `YYYYMMDDT000000`;
 `total_rating` on RomM's 0-100 scale becomes RetroBat's 0-1 `rating`;
 `player_count` becomes string `players` (including ranges).
+CRLF and bare CR in metadata are normalized to XML's LF representation so a
+reload does not mistake unchanged exported text for a user edit.
 
 The backend exports covers as `image`. The engine adapter also accepts complete
 PNG/JPEG bytes for `thumbnail` and `marquee` when a caller has those resources.
 There is no speculative mapping of videos, manuals, fanart or achievements.
 Unknown/frontend fields, favorites, play history, emulator/core choices, custom
-attributes, folders and comments remain untouched.
+attributes, folders, comments and in-document processing instructions remain untouched.
 
 Identity is a hash of the RomM base URL plus its positive ROM ID, recorded in
 `<system>/.ludo-retrobat/ledger.json`. The frontend's own `id` attribute is not
@@ -58,19 +61,27 @@ fields; later exports do not reclaim them. An ID-based ROM rename moves its
 managed entry, keeping frontend statistics. User path moves, duplicate
 case-insensitive paths, duplicate IDs, and rename collisions require intervention
 instead of creating duplicate entries or choosing a winner.
+Path identities use Windows pathlib-style lowercase, not Unicode casefold
+expansion that would conflate distinct names such as sharp-s and `ss`.
+Extended drive/UNC prefixes are normalized after native resolution; ambiguous
+drive-relative paths and Windows-reserved launch filenames are rejected.
 
 ## Writes and recovery
 
-Preview writes no frontend files. Its token includes old gamelist/ledger bytes
-and the proposed metadata/media. Changed input or concurrent frontend edits
+Preview writes no frontend files. Its token includes old gamelist/ledger bytes,
+the proposed metadata/media and observed managed-media content hashes.
+Changed input or concurrent frontend edits
 invalidate the token. Apply uses the existing cross-platform process lock and
 refuses while EmulationStation is running; preview remains available while open.
 Process-inspection permission failures are errors, not proof the frontend closed.
 The adapter never stops the frontend or changes its service/tray policy.
 
-Media filenames include source, ROM ID, field and content hash. Media is validated
-before mutation and installed before XML references it; a user-modified managed
-file is not overwritten. Missing input rows and old media are retained, not
+Media filenames include source, ROM ID, field and content hash. PNG/JPEG media
+is verified and fully decoded under Pillow's image-size limits before mutation,
+and installed before XML references it. Replaced/deleted managed artwork becomes
+protected, without blocking unrelated metadata updates or reinstalling deleted
+art. Preserved frontend art does not cause unused incoming media to be installed.
+Missing input rows and old media are retained, not
 deleted. An interrupted/conflicting plan may leave unreferenced immutable media;
 automatic garbage collection/deletion is deliberately outside this adapter.
 
@@ -80,7 +91,9 @@ Gamelist and ledger are individually written with same-directory temporary
 files, flush/fsync and atomic replacement. A failure or process interruption
 leaves `pending.json`; further exports refuse until recovery. Recovery restores
 the exact previous bytes (or absence) only if both files still match recorded
-before/after states. Unexpected frontend edits leave the journal intact and
+before/after states. Apply and recovery recheck each file immediately before
+mutating it, including after the final process check and journal creation.
+Unexpected frontend edits leave the journal intact and
 return a conflict; preserve these files and resolve manually rather than force
 restoring over new edits. Backup rollback likewise refuses later changes and
 is resumable if interrupted.
@@ -101,9 +114,10 @@ remains an acceptance gate.
 
 The synthetic fixture is
 `engine/tests/fixtures/retrobat/gamelist-user-edits.xml`, not a real device capture.
-Field/path contracts were checked on 2026-11-28 against RetroBat's
+Design references are RetroBat's
 [GAMELISTS.md](https://github.com/RetroBat-Official/emulationstation/blob/master/GAMELISTS.md)
 and [MetaData.cpp](https://github.com/RetroBat-Official/emulationstation/blob/master/es-app/src/MetaData.cpp).
-These are moving source references, not proof of a particular RetroBat release.
+These moving references were not fetched or release-validated during the second
+review; they are not executed acceptance evidence or proof of a particular release.
 The program's pinned RetroBat 8.3.1 inventory is not converted into support
 evidence. See [F4-02 status](status/F4-02.md) for the remaining device checks.
