@@ -37,6 +37,7 @@ from romm_sync_engine.settings_file import read_settings, write_settings
 from romm_sync_engine.owned_tasks import OwnedTasks
 from romm_sync_engine.installations import InstallationStore, InstallationProfile, capabilities
 from romm_sync_engine import retrobat
+from romm_sync_engine.frontend_metadata import MetadataExporter
 
 from .host import HostProfile
 from .install_socket import InstallSocket, ScanSocket
@@ -3075,6 +3076,38 @@ class LudoBackend:
         except Exception as e:
             logging.debug(f"drain_notifications error: {e}")
         return {'events': []}
+
+    async def preview_frontend_metadata(self, gamelist: str, source_id: str,
+                                        games: list, case_sensitive: bool | None = None):
+        """Preview a complete, normalized RomM set supplied by a metadata adapter.
+
+        Source and destination selection belong to installation profiles, not
+        the desktop/Decky transport. This never reads scraped values into RomM.
+        """
+        def preview(work):
+            work.check()
+            return MetadataExporter(gamelist, case_sensitive=case_sensitive).preview(source_id, games)
+        return await self._run_rpc_io(preview)
+
+    async def apply_frontend_metadata(self, gamelist: str, source_id: str,
+                                      games: list, token: str,
+                                      frontend_closed: bool = False,
+                                      case_sensitive: bool | None = None):
+        def apply(work):
+            result = {}
+            exporter = MetadataExporter(gamelist, case_sensitive=case_sensitive)
+            work.commit(lambda: result.update(exporter.apply(
+                source_id, games, token, frontend_closed=frontend_closed)))
+            return result
+        return await self._run_rpc_io(apply)
+
+    async def recover_frontend_metadata(self, gamelist: str, frontend_closed: bool = False):
+        def recover(work):
+            result = {}
+            exporter = MetadataExporter(gamelist)
+            work.commit(lambda: result.update(exporter.recover(frontend_closed=frontend_closed)))
+            return result
+        return await self._run_rpc_io(recover)
 
     async def get_recent_activity(self, limit: int = 10):
         """Recent plugin activity (downloads, syncs, save events) newest-first

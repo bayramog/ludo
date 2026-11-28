@@ -1,0 +1,36 @@
+name: Managed frontend metadata
+
+on:
+  push:
+    branches: ['**']
+    tags-ignore: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  metadata:
+    name: Metadata (${{ matrix.os }}, Python ${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.11', '3.13']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Record native runtime
+        run: python -c "import platform, sys; print(platform.platform()); print(sys.version)"
+      - name: Install shared engine and backend
+        run: |
+          python -m pip install -e engine
+          python -m pip install -e "app[test]"
+      - name: Export, ownership, media, concurrent edits and crash recovery
+        run: python engine/tests/test_frontend_metadata.py
+      - name: Shared shell RPCs and off-loop export
+        run: python -m pytest -q app/tests/test_frontend_metadata.py
