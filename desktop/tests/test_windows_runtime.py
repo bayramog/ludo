@@ -20,6 +20,66 @@ checker_spec.loader.exec_module(checker)
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_path_budget_counts_separator_and_windows_utf16_and_fails_over_limit(self):
+        self.assertEqual(checker.assert_path_budget("r" * 85, "p" * 169), 255)
+        self.assertEqual(checker.assert_path_budget("r" * 89, "p" * 169), 259)
+        with self.assertRaisesRegex(RuntimeError, "96 chars.*169 chars = 266 > 259.*MAX_PATH"):
+            checker.assert_path_budget("r" * 96, "p" * 169)
+        self.assertEqual(checker.assert_path_budget("İ zmir", "a", limit=8), 8)
+        self.assertEqual(checker.assert_path_budget("root", "\U0001f600"), 7)
+        with self.assertRaisesRegex(RuntimeError, "> 240"):
+            checker.assert_path_budget("r" * 80, "p" * 160, limit=240)
+
+    def test_longest_relative_path_matches_zip_and_extracted_tree(self):
+        paths = ["short", "nested/" + "x" * 20, "folder/"]
+        self.assertEqual(checker.longest_relative_path(paths), paths[1])
+        self.assertEqual(checker.longest_relative_path([]), "")
+        with tempfile.TemporaryDirectory() as tmp:
+            package = Path(tmp)
+            (package / paths[1]).parent.mkdir()
+            (package / paths[1]).write_text("fixture")
+            (package / "short").write_text("fixture")
+            self.assertEqual(checker.tree_longest_relative_path(package), paths[1])
+
+    def test_short_install_root_escapes_nested_temp_tree_and_keeps_unicode_spaces(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            nested = Path(tmp) / ("nested" * 12) / ("artifacts" * 8)
+            nested.mkdir(parents=True)
+            with patch.object(checker.tempfile, "gettempdir", return_value=str(nested)):
+                with checker.short_install_directory("p" * 169) as install:
+                    self.assertIn("İ zmir", install.name)
+                    self.assertTrue(install.is_dir())
+                    self.assertLessEqual(checker.assert_path_budget(install, "p" * 169), 240)
+                    self.assertNotEqual(install.parent, nested)
+                self.assertFalse(install.exists())
+
+    def test_long_notice_shortening_is_deterministic_preserves_extension_and_source_prefix(self):
+        original = Path("deep/" * 12) / ("LICENSE_" + "x" * 100 + ".txt")
+        first = runtime.notice_path("fixture", original)
+        self.assertEqual(first, runtime.notice_path("fixture", original))
+        self.assertNotEqual(first, runtime.notice_path("fixture", Path("other") / original))
+        self.assertEqual(first.suffix, ".txt")
+        self.assertTrue(first.stem.startswith("LICENSE_"))
+        self.assertLessEqual(runtime.windows_path_length(Path("resources/notices") / first), 160)
+        self.assertEqual(runtime.notice_path("fixture", Path("LICENSE.txt")),
+                         Path("python-packages/fixture/LICENSE.txt"))
+
+    def test_runtime_path_guard_accepts_boundary_and_rejects_long_payloads_not_just_notices(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp)
+            for directory in ("python", "app-src", "notices"):
+                parent = target / directory
+                parent.mkdir()
+                available = 160 - len(f"resources/{directory}/")
+                boundary = parent / ("x" * available)
+                boundary.write_text("fixture")
+                runtime.assert_packaged_path_limit(target)
+                too_long = parent / ("x" * (available + 1))
+                too_long.write_text("fixture")
+                with self.assertRaisesRegex(RuntimeError, "161 > 160.*NSIS MAX_PATH"):
+                    runtime.assert_packaged_path_limit(target)
+                too_long.unlink()
+
     def test_package_process_filter_includes_names_paths_commands_and_cwd(self):
         def process(pid, **fields):
             return {"ProcessId": pid, "Name": "other.exe", **fields}
@@ -144,9 +204,13 @@ class RuntimeTests(unittest.TestCase):
             diagnose.assert_called_once_with(child, "setup")
             child.wait.side_effect = None
             child.wait.return_value = 2
+            with self.assertRaisesRegex(RuntimeError, "code 2.*First suspect.*MAX_PATH") as error:
+                checker.run_package_command("setup", Path("fixture/app"), {})
+            self.assertEqual(error.exception.__cause__.returncode, 2)
+            child.wait.return_value = 3
             with self.assertRaises(subprocess.CalledProcessError) as error:
                 checker.run_package_command("setup", Path("fixture/app"), {})
-            self.assertEqual(error.exception.returncode, 2)
+            self.assertEqual(error.exception.returncode, 3)
 
     def test_application_smoke_waits_for_remaining_app_tree(self):
         with patch.object(checker.shutil, "which", return_value="node"), \
@@ -389,7 +453,14 @@ class RuntimeTests(unittest.TestCase):
             info.mkdir(parents=True)
             (info / "METADATA").write_text("Name: fixture\nVersion: 1.2\n")
             (info / "LICENSE.rst").write_text("Fixture redistribution notice")
-            (info / "RECORD").write_text("fixture-1.2.dist-info/LICENSE.rst,,\n")
+            long_source = Path(
+                "extra/romm_sync_engine/bin/windows-x86_64/licenses/"
+                "third_party__libchdr__deps__zlib-1.3.1__contrib__dotzlib__LICENSE_1_0.txt")
+            long_file = info.parent / long_source
+            long_file.parent.mkdir(parents=True)
+            long_file.write_text("Long redistribution notice")
+            (info / "RECORD").write_text(
+                f"fixture-1.2.dist-info/LICENSE.rst,,\n{long_source.as_posix()},,\n")
             (target / "_cache").mkdir()
             (target / "_cache" / Path(runtime.PYTHON_URL).name).write_bytes(b"build-time download")
             (target / "unshipped.txt").write_text("not selected by electron-builder")
@@ -399,10 +470,16 @@ class RuntimeTests(unittest.TestCase):
                 runtime.write_notices(target, "1.2.3", "fixture-commit")
             notices = target / "notices"
             payload = json.loads((notices / "provenance.json").read_text())
-            self.assertEqual(payload["packages"][0]["licenses"],
-                             ["python-packages/fixture/fixture-1.2.dist-info/LICENSE.rst"])
+            self.assertEqual(payload["packages"][0]["licenses"][0],
+                             "python-packages/fixture/fixture-1.2.dist-info/LICENSE.rst")
             self.assertEqual((notices / payload["packages"][0]["licenses"][0]).read_text(),
                              "Fixture redistribution notice")
+            renamed = payload["packages"][0]["licenses"][1]
+            self.assertNotEqual(renamed, f"python-packages/fixture/{long_source.as_posix()}")
+            self.assertEqual(payload["packages"][0]["license_sources"][renamed], long_source.as_posix())
+            self.assertEqual((notices / renamed).read_text(), "Long redistribution notice")
+            self.assertEqual(payload["files"][f"notices/{renamed}"], runtime.sha256(notices / renamed))
+            self.assertLessEqual(runtime.windows_path_length(f"resources/notices/{renamed}"), 160)
             self.assertEqual(payload["files"]["python/LICENSE.txt"],
                              runtime.sha256(target / "python" / "LICENSE.txt"))
             self.assertEqual(payload["version"], "1.2.3")

@@ -23,6 +23,47 @@ DESKTOP = Path(__file__).resolve().parents[1]
 READ_ONLY_DENY_RIGHTS = "WD,AD,WEA,WA,DC"
 
 
+def longest_relative_path(paths):
+    """Select a relative path by Windows UTF-16 length, including directories."""
+    return max(paths, key=lambda path: (len(str(path).encode("utf-16-le")) // 2, str(path)),
+               default="")
+
+
+def assert_path_budget(root, longest_rel, limit=259):
+    root_len = len(str(root).rstrip("\\/").encode("utf-16-le")) // 2
+    relative_len = len(str(longest_rel).encode("utf-16-le")) // 2
+    total = root_len + 1 + relative_len
+    if total > limit:
+        raise RuntimeError(
+            f"install dir {root_len} chars + separator 1 + longest packaged path "
+            f"{relative_len} chars = {total} > {limit}; NSIS uninstall/upgrade cannot "
+            f"rename files beyond MAX_PATH. Use a shorter install root or shorten packaged "
+            f"paths. Longest path: {longest_rel}")
+    return total
+
+
+def tree_longest_relative_path(package):
+    return longest_relative_path(p.relative_to(package).as_posix() for p in package.rglob("*"))
+
+
+@contextmanager
+def short_install_directory(longest_rel):
+    # Avoid the nested runner/artifact roots, but retain Unicode and spaces.
+    anchor = Path(tempfile.gettempdir())
+    while True:
+        try:
+            assert_path_budget(anchor / ("Ludo İ zmir-" + "x" * 8), longest_rel, limit=240)
+            break
+        except RuntimeError:
+            if anchor == anchor.parent:
+                raise
+            anchor = anchor.parent
+    with tempfile.TemporaryDirectory(prefix="Ludo İ zmir-", dir=anchor) as tmp:
+        install = Path(tmp)
+        assert_path_budget(install, longest_rel, limit=240)
+        yield install
+
+
 def process_cwd(pid):
     """Read same-account process cwd (CIM does not expose it), without injection."""
     import ctypes
@@ -246,6 +287,13 @@ def run_package_command(command, package, env, timeout=180):
     except subprocess.TimeoutExpired as error:
         raise RuntimeError(diagnose_timeout(child, command)) from error
     if code:
+        if code == 2:
+            raise RuntimeError(
+                f"Package command exited with code 2: {command}. First suspect for NSIS "
+                "reinstall: MAX_PATH budget; check the real install dir plus longest "
+                "packaged path against 259 (NSIS Rename does not use the extended-path "
+                "prefix). This is not a transient failure; do not retry.") from \
+                subprocess.CalledProcessError(code, command)
         raise subprocess.CalledProcessError(code, command)
 
 
@@ -428,6 +476,11 @@ def main():
         ui_state.write_bytes(b"retained UI state fixture")
         package = root / "portable İzmir"
         with zipfile.ZipFile(archive) as bundle:
+            paths = [entry.filename.rstrip("/") for entry in bundle.infolist()]
+            print("Top 10 longest portable ZIP relative paths (Windows UTF-16 chars):")
+            for path in sorted(paths, key=lambda p: (len(p.encode("utf-16-le")) // 2, p),
+                               reverse=True)[:10]:
+                print(f"{len(path.encode('utf-16-le')) // 2}: {path}")
             bundle.extractall(package)
         provenance = verify_files(package, version, "portable")
         roms = home / "ROMs-東京"
@@ -451,21 +504,27 @@ def main():
             smoke_application(moved, env)
             verify_files(moved, version)
         shutil.copy2(state, backup)
-        install = root / "installed İzmir"
-        for attempt in range(2):
-            # NSIS requires /D last and unquoted, even when the path contains spaces.
-            run_package_command(f'"{installer}" /S /D={install}', install, env)
-            installed = verify_files(install, version, "nsis")
-            marker = "app-src/desktop/update-distribution.json"
-            assert installed == {**provenance, "files": {
-                **provenance["files"], marker: installed["files"][marker]}}
-            settings_roundtrip(install, env, roms)
-            if attempt == 0:
-                smoke_application(install, env)
-            print(f"NSIS {'install' if attempt == 0 else 'reinstall'}: OK")
-        uninstaller = install / "Uninstall Ludo.exe"
-        run_package_command(f'"{uninstaller}" /S _?={install}', install, env)
-        assert not (install / "Ludo.exe").exists(), "Uninstall left the application executable"
+        longest_rel = tree_longest_relative_path(moved)
+        with short_install_directory(longest_rel) as install:
+            print(f"NSIS path budget: {assert_path_budget(install, longest_rel)} <= 240 "
+                  f"(MAX_PATH ceiling 259); install root: {install}")
+            for attempt in range(2):
+                assert_path_budget(install, longest_rel)
+                # NSIS requires /D last and unquoted, even when the path contains spaces.
+                run_package_command(f'"{installer}" /S /D={install}', install, env)
+                assert_path_budget(install, tree_longest_relative_path(install))
+                installed = verify_files(install, version, "nsis")
+                marker = "app-src/desktop/update-distribution.json"
+                assert installed == {**provenance, "files": {
+                    **provenance["files"], marker: installed["files"][marker]}}
+                settings_roundtrip(install, env, roms)
+                if attempt == 0:
+                    smoke_application(install, env)
+                print(f"NSIS {'install' if attempt == 0 else 'reinstall'}: OK")
+            uninstaller = install / "Uninstall Ludo.exe"
+            assert_path_budget(install, tree_longest_relative_path(install))
+            run_package_command(f'"{uninstaller}" /S _?={install}', install, env)
+            assert not (install / "Ludo.exe").exists(), "Uninstall left the application executable"
         assert state.read_bytes() == backup.read_bytes(), "Uninstall altered settings"
         assert (roms / "keep.rom").read_bytes() == b"user selected data fixture"
         assert (roms / "saves" / "keep.sav").read_bytes() == b"retained save fixture"

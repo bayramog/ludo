@@ -22,6 +22,7 @@ for (const [target, distribution] of [["nsis", "nsis"], ["zip", "portable"]]) {
     const manifestPath = path.join(notices, "provenance.json");
     const original = { version, commit: "fixture", files: { "python/LICENSE.txt": "retained-hash" } };
     fs.writeFileSync(manifestPath, JSON.stringify(original));
+    fs.writeFileSync(path.join(appOutDir, "x".repeat(160)), "path budget boundary");
     await afterPack({ appOutDir, electronPlatformName: "win32", targets: [{ name: target }] });
     const markerName = "app-src/desktop/update-distribution.json";
     const marker = fs.readFileSync(path.join(resources, markerName));
@@ -30,6 +31,10 @@ for (const [target, distribution] of [["nsis", "nsis"], ["zip", "portable"]]) {
       ...original,
       files: { ...original.files, [markerName]: createHash("sha256").update(marker).digest("hex") },
     });
+    fs.writeFileSync(path.join(appOutDir, "x".repeat(161)), "over budget");
+    await assert.rejects(
+      afterPack({ appOutDir, electronPlatformName: "win32", targets: [{ name: target }] }),
+      /Packaged relative path 161 > 160 chars.*NSIS MAX_PATH/);
   });
 }
 

@@ -19,6 +19,40 @@ PYTHON_VERSION = "3.13.7"
 PYTHON_URL = f"https://www.python.org/ftp/python/{PYTHON_VERSION}/python-{PYTHON_VERSION}-embed-amd64.zip"
 PYTHON_SHA256 = "f6cca216a359be84797cabb54149ce5e062afb16cc7567eb7fc51cacb2d86b65"
 RENDERER_PACKAGES = ("@fontsource-variable/inter", "react", "react-dom", "react-icons", "pdfjs-dist", "scheduler")
+# Includes resources/: a 90-character install root stays below MAX_PATH (251).
+MAX_PACKAGED_RELATIVE_PATH = 160
+
+
+def windows_path_length(path):
+    return len(str(path).encode("utf-16-le")) // 2
+
+
+def notice_path(distribution, original, limit=MAX_PACKAGED_RELATIVE_PATH):
+    relative = Path("python-packages") / distribution / original
+    if windows_path_length(Path("resources/notices") / relative) <= limit:
+        return relative
+    # Flatten only long notices; the full source path remains in provenance.
+    digest = hashlib.sha256(relative.as_posix().encode("utf-8")).hexdigest()[:16]
+    parent = Path("python-packages") / distribution
+    suffix = Path(original).suffix
+    available = limit - windows_path_length(Path("resources/notices") / parent) - 1
+    stem = Path(original).stem
+    while stem and windows_path_length(f"{stem}-{digest}{suffix}") > available:
+        stem = stem[:-1]
+    if not stem:
+        raise RuntimeError(f"Cannot shorten redistribution notice within {limit} chars: {relative}")
+    return parent / f"{stem}-{digest}{suffix}"
+
+
+def assert_packaged_path_limit(runtime, limit=MAX_PACKAGED_RELATIVE_PATH):
+    for directory in ("python", "app-src", "notices"):
+        for file in (runtime / directory).rglob("*"):
+            relative = Path("resources") / file.relative_to(runtime)
+            length = windows_path_length(relative)
+            if length > limit:
+                raise RuntimeError(
+                    f"Packaged relative path {length} > {limit} chars: {relative.as_posix()}; "
+                    "shorten the staged path to preserve NSIS MAX_PATH install/upgrade headroom")
 
 
 def sha256(file):
@@ -81,13 +115,18 @@ def write_notices(runtime, version, commit, tag=None):
     site = runtime / "python" / "Lib" / "site-packages"
     for dist in sorted(importlib.metadata.distributions(path=[str(site)]), key=lambda d: d.metadata["Name"]):
         copied = []
+        license_sources = {}
         for file in dist.files or []:
             if any(part.lower().split(".")[0] in ("licenses", "license", "licence", "copying", "notice")
                    for part in file.parts):
-                destination = notices / "python-packages" / dist.metadata["Name"] / file
+                relative = notice_path(dist.metadata["Name"], file)
+                destination = notices / relative
+                if destination.exists():
+                    raise RuntimeError(f"Redistribution notice destination collision: {relative}")
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(dist.locate_file(file), destination)
                 copied.append(destination.relative_to(notices).as_posix())
+                license_sources[relative.as_posix()] = file.as_posix()
         # Local projects are covered by the repository's GPL license.
         if not copied and dist.metadata["Name"] not in ("ludo-app", "romm-sync-engine"):
             raise RuntimeError(f"No redistribution license found for {dist.metadata['Name']}")
@@ -95,6 +134,7 @@ def write_notices(runtime, version, commit, tag=None):
             "name": dist.metadata["Name"], "version": dist.version,
             "source": dist.metadata.get_all("Project-URL") or [dist.metadata.get("Home-page")],
             "licenses": copied,
+            "license_sources": license_sources,
         })
     files = {p.relative_to(runtime).as_posix(): sha256(p)
              for name in ("python", "app-src", "notices")
@@ -107,6 +147,7 @@ def write_notices(runtime, version, commit, tag=None):
         "native_dependency_gate": "F1-04: Windows Sigil/NSZ acceptance remains open; no Linux .so is shipped.",
     }
     (notices / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
+    assert_packaged_path_limit(runtime)
 
 
 def verify_runtime(runtime, version):

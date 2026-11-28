@@ -16,6 +16,18 @@ exports.default = async (context) => {
     if (targets.length !== 1 || !["nsis", "zip"].includes(targets[0])) {
       throw new Error("Build NSIS and portable ZIP separately for distinct update distribution markers");
     }
+    // Match prepare-windows-runtime.py; 90-char install roots total at most 251.
+    const checkPaths = (directory) => {
+      for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+        const file = path.join(directory, entry.name);
+        const relative = path.relative(context.appOutDir, file);
+        if (relative.length > 160) {
+          throw new Error(`Packaged relative path ${relative.length} > 160 chars: ${relative}; shorten it for NSIS MAX_PATH headroom`);
+        }
+        if (entry.isDirectory()) checkPaths(file);
+      }
+    };
+    checkPaths(context.appOutDir);
     const resources = path.join(context.appOutDir, "resources");
     const name = "app-src/desktop/update-distribution.json";
     const marker = JSON.stringify({
