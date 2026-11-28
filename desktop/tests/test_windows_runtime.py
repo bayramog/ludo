@@ -20,6 +20,61 @@ checker_spec.loader.exec_module(checker)
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_read_only_acl_denies_only_writes_and_proves_both_operations(self):
+        package = Path("fixture-package")
+        with patch.object(checker.subprocess, "run") as execute, \
+                patch.object(Path, "write_text", side_effect=PermissionError) as write, \
+                patch.object(Path, "mkdir", side_effect=PermissionError) as mkdir:
+            with checker.read_only_install(package, "fixture-sid"):
+                write.assert_called_once_with("probe")
+                mkdir.assert_called_once_with()
+                self.assertEqual(execute.call_count, 1)
+            deny = execute.call_args_list[0].args[0]
+            self.assertEqual(deny[:3], ["icacls", str(package), "/deny"])
+            rights = deny[3].removeprefix("*fixture-sid:(OI)(CI)(").removesuffix(")")
+            self.assertEqual(set(rights.split(",")), {"WD", "AD", "WEA", "WA", "DC"})
+            self.assertTrue({"W", "S", "RC", "D"}.isdisjoint(rights.split(",")))
+            execute.assert_called_with(
+                ["icacls", str(package), "/remove:d", "*fixture-sid", "/T", "/C"], check=True)
+
+    def test_read_only_acl_rejects_writable_files_or_directories_and_cleans_up(self):
+        for writable in ("file writes", "directory creation"):
+            with self.subTest(writable=writable), \
+                    patch.object(checker.subprocess, "run") as execute, \
+                    patch.object(Path, "write_text",
+                                 side_effect=None if writable == "file writes" else PermissionError), \
+                    patch.object(Path, "mkdir"):
+                with self.assertRaisesRegex(AssertionError, writable):
+                    with checker.read_only_install(Path("fixture-package"), "fixture-sid"):
+                        self.fail("Unproven ACL must not run the smoke checks")
+                self.assertEqual(execute.call_count, 2)
+                self.assertIn("/remove:d", execute.call_args.args[0])
+
+    def test_read_only_acl_cleans_up_after_partial_setup_or_smoke_failure(self):
+        for setup_failure in (False, True):
+            with self.subTest(setup_failure=setup_failure):
+                failure = subprocess.CalledProcessError(1, ["fixture"])
+                with patch.object(checker.subprocess, "run",
+                                  side_effect=[failure if setup_failure else None, None]) as execute, \
+                        patch.object(Path, "write_text", side_effect=PermissionError), \
+                        patch.object(Path, "mkdir", side_effect=PermissionError):
+                    with self.assertRaises(subprocess.CalledProcessError) as error:
+                        with checker.read_only_install(Path("fixture-package"), "fixture-sid"):
+                            raise failure
+                    self.assertIs(error.exception, failure)
+                    self.assertEqual(execute.call_count, 2)
+                    self.assertIn("/remove:d", execute.call_args.args[0])
+
+    def test_read_only_acl_reports_cleanup_failure(self):
+        failure = subprocess.CalledProcessError(1, ["icacls", "/remove:d"])
+        with patch.object(checker.subprocess, "run", side_effect=[None, failure]), \
+                patch.object(Path, "write_text", side_effect=PermissionError), \
+                patch.object(Path, "mkdir", side_effect=PermissionError):
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                with checker.read_only_install(Path("fixture-package"), "fixture-sid"):
+                    pass
+            self.assertIs(error.exception, failure)
+
     def test_backend_smoke_checks_profiles_and_reports_rpc_failures_without_retry(self):
         cases = (
             (200, '{"result":{"current":"default"}}', None),

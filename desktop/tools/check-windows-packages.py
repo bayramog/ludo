@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Native CI evidence for actual NSIS/ZIP artifacts, not Windows 11 acceptance."""
 import csv
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -17,6 +18,30 @@ import uuid
 import zipfile
 
 DESKTOP = Path(__file__).resolve().parents[1]
+# Generic W also denies SYNCHRONIZE/READ_CONTROL, blocking CreateProcess.
+READ_ONLY_DENY_RIGHTS = "WD,AD,WEA,WA,DC"
+
+
+@contextmanager
+def read_only_install(package, sid):
+    try:
+        subprocess.run(["icacls", str(package), "/deny",
+                        f"*{sid}:(OI)(CI)({READ_ONLY_DENY_RIGHTS})"],
+                       check=True, stdout=subprocess.DEVNULL)
+        for probe, operation in (
+                ("file writes", lambda: (package / "must-not-write").write_text("probe")),
+                ("directory creation", lambda: (package / "must-not-create").mkdir())):
+            try:
+                operation()
+            except PermissionError:
+                pass
+            else:
+                raise AssertionError(f"Read-only ACL did not deny {probe}")
+        yield
+    finally:
+        # Continue through all descendants after an error, but still report failure.
+        subprocess.run(["icacls", str(package), "/remove:d", f"*{sid}", "/T", "/C"],
+                       check=True)
 
 
 def require_artifacts(version):
@@ -193,19 +218,10 @@ def main():
         # Deny writes with a real Windows ACL, and prove the denial took effect.
         identity = subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"], text=True)
         sid = next(csv.reader([identity.strip()]))[1]
-        subprocess.run(["icacls", str(moved), "/deny", f"*{sid}:(OI)(CI)(W)"], check=True, stdout=subprocess.DEVNULL)
-        try:
-            try:
-                (moved / "must-not-write").write_text("probe")
-            except PermissionError:
-                pass
-            else:
-                raise AssertionError("Read-only ACL did not deny writes")
+        with read_only_install(moved, sid):
             smoke_backend(moved, env)
             smoke_application(moved, env)
             verify_files(moved, version)
-        finally:
-            subprocess.run(["icacls", str(moved), "/remove:d", f"*{sid}", "/T"], check=True, stdout=subprocess.DEVNULL)
         shutil.copy2(state, backup)
         install = root / "installed İzmir"
         for attempt in range(2):
