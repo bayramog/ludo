@@ -17,7 +17,11 @@ CORE_SAVE_LAYOUTS = {
     'sameduck': (('megaduck',), ()),
     'snes9x': (('satellaview', 'snes', 'snes-msu1', 'sufami'), ('.srm',)),
     'snes9x2005': (('snes',), ('.srm',)),
+    'stella': (('atari2600',), None),
+    'stella2014': (('atari2600', 'atari5200'), ()),
     'tgbdual': (('gb', 'gb2players', 'gbc', 'gbc2players'), ('.srm', '.rtc')),
+    'uzem': (('uzebox',), ('.srm',)),
+    'vecx': (('vectrex',), ()),
 }
 
 _SAVE_REFUSALS = {
