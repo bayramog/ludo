@@ -4,6 +4,7 @@ import csv
 from contextlib import contextmanager
 import hashlib
 import json
+import ntpath
 import os
 from pathlib import Path
 import shutil
@@ -20,6 +21,232 @@ import zipfile
 DESKTOP = Path(__file__).resolve().parents[1]
 # Generic W also denies SYNCHRONIZE/READ_CONTROL, blocking CreateProcess.
 READ_ONLY_DENY_RIGHTS = "WD,AD,WEA,WA,DC"
+
+
+def process_cwd(pid):
+    """Read same-account process cwd (CIM does not expose it), without injection."""
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    ntdll = ctypes.WinDLL("ntdll")
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.ReadProcessMemory.argtypes = [
+        wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+        ctypes.POINTER(ctypes.c_size_t)]
+    kernel.IsWow64Process.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
+    ntdll.NtQueryInformationProcess.argtypes = [
+        wintypes.HANDLE, wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG,
+        ctypes.c_void_p]
+    handle = kernel.OpenProcess(0x410, False, pid)
+    if not handle:
+        error = ctypes.get_last_error()
+        if error in (5, 87):  # Other accounts/protected processes, or already exited.
+            return None
+        raise ctypes.WinError(error)
+    try:
+        wow64 = wintypes.BOOL()
+        if not kernel.IsWow64Process(handle, ctypes.byref(wow64)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        width = 4 if wow64.value else ctypes.sizeof(ctypes.c_void_p)
+        info = (ctypes.c_void_p * 6)()
+        if ntdll.NtQueryInformationProcess(handle, 0, info, ctypes.sizeof(info), None) < 0:
+            return None  # Process can exit between the CIM snapshot and this read.
+        peb = info[1]
+        if wow64.value:
+            address = ctypes.c_void_p()
+            if ntdll.NtQueryInformationProcess(
+                    handle, 26, ctypes.byref(address), ctypes.sizeof(address), None) < 0:
+                return None
+            peb = address.value
+        if not peb:
+            return None  # Kernel processes have no user-mode process parameters.
+
+        def read(address, size):
+            data = ctypes.create_string_buffer(size)
+            if not kernel.ReadProcessMemory(handle, address, data, size, None):
+                error = ctypes.get_last_error()
+                if error in (5, 299, 998):  # Inaccessible/vanishing process memory.
+                    return None
+                raise ctypes.WinError(error)
+            return data.raw
+
+        pointer = read(peb + (0x20 if width == 8 else 0x10), width)
+        if pointer is None:
+            return None
+        params = int.from_bytes(pointer, "little")
+        if not params:
+            return None
+        directory = read(params + (0x38 if width == 8 else 0x24), 16 if width == 8 else 8)
+        if directory is None:
+            return None
+        length = int.from_bytes(directory[:2], "little")
+        address = int.from_bytes(directory[8:] if width == 8 else directory[4:], "little")
+        data = read(address, length)
+        return data.decode("utf-16-le") if data is not None else None
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def list_windows_processes(timeout=15):
+    import struct
+    if struct.calcsize("P") != 8:
+        raise RuntimeError("Windows x64 package checks require 64-bit Python for process-cwd diagnostics")
+    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    script = (
+        "$ErrorActionPreference='Stop'; [Console]::OutputEncoding="
+        "[System.Text.UTF8Encoding]::new(); "
+        "@(Get-CimInstance Win32_Process | Select-Object "
+        "ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine) | ConvertTo-Json -Compress")
+    result = subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", script],
+                            check=True, capture_output=True, encoding="utf-8", timeout=timeout)
+    processes = json.loads(result.stdout)
+    for process in processes:
+        if process["ProcessId"] != os.getpid():
+            process["cwd"] = process_cwd(process["ProcessId"])
+    return processes
+
+
+def package_processes(processes, package):
+    root = ntpath.normcase(ntpath.normpath(str(package)))
+
+    def under(value):
+        value = ntpath.normcase(ntpath.normpath(value or ""))
+        return value == root or value.startswith(root + "\\")
+
+    def command_under(command):
+        command = ntpath.normcase(command or "")
+        start = 0
+        while (index := command.find(root, start)) != -1:
+            end = index + len(root)
+            if (index == 0 or command[index - 1] in ' \t"\'=') and (
+                    end == len(command) or command[end] in '\\/ \t"\''):
+                return True
+            start = end
+        return False
+
+    return [process for process in processes if process["ProcessId"] != os.getpid() and (
+        process.get("Name", "").casefold() == "ludo.exe" or
+        under(process.get("ExecutablePath")) or under(process.get("cwd")) or
+        command_under(process.get("CommandLine")))]
+
+
+def wait_for_package_exit(package, timeout=60, quiet_period=3, *,
+                          listing=list_windows_processes, clock=time.monotonic, sleep=time.sleep):
+    deadline = clock() + timeout
+    quiet_since = None
+    survivors = []
+    while True:
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise RuntimeError(f"Timed out waiting for package shutdown: {package}\n"
+                               f"Survivors: {json.dumps(survivors, ensure_ascii=False)}")
+        try:
+            survivors = package_processes(listing(timeout=min(15, remaining)), package)
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            raise RuntimeError(
+                f"Cannot verify package shutdown: {package}; process enumeration failed: {error}; "
+                f"stderr: {getattr(error, 'stderr', None)}; previous survivors: "
+                f"{json.dumps(survivors, ensure_ascii=False)}") from error
+        now = clock()
+        if survivors:
+            quiet_since = None
+        elif quiet_since is None:
+            quiet_since = now
+        if now < deadline and quiet_since is not None and now - quiet_since >= quiet_period:
+            return
+        sleep(min(.5, max(0, deadline - now)))
+
+
+def process_tree(processes, pid):
+    pids = {pid}
+    while True:
+        children = {p["ProcessId"] for p in processes if p["ParentProcessId"] in pids}
+        if children <= pids:
+            return pids
+        pids.update(children)
+
+
+def window_texts(pids):
+    import ctypes
+    from ctypes import wintypes
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    callback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user.EnumWindows.argtypes = [callback, wintypes.LPARAM]
+    user.EnumChildWindows.argtypes = [wintypes.HWND, callback, wintypes.LPARAM]
+    user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user.SendMessageTimeoutW.argtypes = [
+        wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+        wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t)]
+    texts = []
+
+    @callback
+    def collect(hwnd, _):
+        # WM_GETTEXT also retrieves child controls; bound sends to hung windows.
+        buffer = ctypes.create_unicode_buffer(4096)
+        result = ctypes.c_size_t()
+        if user.SendMessageTimeoutW(hwnd, 0xD, len(buffer), ctypes.addressof(buffer),
+                                    2, 200, ctypes.byref(result)) and buffer.value:
+            texts.append(buffer.value)
+        return True
+
+    @callback
+    def top(hwnd, _):
+        pid = wintypes.DWORD()
+        user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value in pids:
+            collect(hwnd, 0)
+            user.EnumChildWindows(hwnd, collect, 0)
+        return True
+
+    if not user.EnumWindows(top, 0):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return texts
+
+
+def diagnose_timeout(child, command, *, listing=list_windows_processes,
+                     windows=window_texts, execute=subprocess.run):
+    details = [f"Package command timed out (PID {child.pid}): {command}"]
+    pids = {child.pid}
+    try:
+        try:
+            processes = listing(timeout=15)
+            pids = process_tree(processes, child.pid)
+            details.append("Processes: " + json.dumps(processes, ensure_ascii=False))
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            details.append(f"Diagnostic collection failed (processes): {error}")
+        try:
+            details.append("Dialog text: " + json.dumps(windows(pids), ensure_ascii=False))
+        except OSError as error:
+            details.append(f"Diagnostic collection failed (windows): {error}")
+    finally:
+        try:
+            execute(["taskkill", "/PID", str(child.pid), "/T", "/F"],
+                    check=True, capture_output=True, timeout=15)
+        except (OSError, subprocess.SubprocessError) as error:
+            details.append(f"Process-tree termination failed: {error}")
+            try:
+                child.kill()
+            except OSError as error:
+                details.append(f"Direct process termination failed: {error}")
+        try:
+            child.wait(timeout=15)
+        except subprocess.TimeoutExpired as error:
+            details.append(f"Process did not exit after termination: {error}")
+    return "\n".join(details)
+
+
+def run_package_command(command, package, env, timeout=180):
+    wait_for_package_exit(package)
+    # Never inherit a cwd in the directory the uninstaller needs to remove.
+    child = subprocess.Popen(command, env=env, cwd=package.parent)
+    try:
+        code = child.wait(timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        raise RuntimeError(diagnose_timeout(child, command)) from error
+    if code:
+        raise subprocess.CalledProcessError(code, command)
 
 
 @contextmanager
@@ -169,6 +396,7 @@ def smoke_application(package, env, storage_mode="read"):
         raise RuntimeError("Install Node on the builder to run the packaged-executable test harness")
     subprocess.run([node, str(DESKTOP / "tests" / "windows-app.native.mjs"), str(package / "Ludo.exe"), storage_mode],
                    env=env, check=True, timeout=120)
+    wait_for_package_exit(package)
 
 
 def main():
@@ -226,7 +454,7 @@ def main():
         install = root / "installed İzmir"
         for attempt in range(2):
             # NSIS requires /D last and unquoted, even when the path contains spaces.
-            subprocess.run(f'"{installer}" /S /D={install}', env=env, check=True, timeout=180)
+            run_package_command(f'"{installer}" /S /D={install}', install, env)
             installed = verify_files(install, version, "nsis")
             marker = "app-src/desktop/update-distribution.json"
             assert installed == {**provenance, "files": {
@@ -236,7 +464,7 @@ def main():
                 smoke_application(install, env)
             print(f"NSIS {'install' if attempt == 0 else 'reinstall'}: OK")
         uninstaller = install / "Uninstall Ludo.exe"
-        subprocess.run(f'"{uninstaller}" /S _?={install}', env=env, check=True, timeout=180)
+        run_package_command(f'"{uninstaller}" /S _?={install}', install, env)
         assert not (install / "Ludo.exe").exists(), "Uninstall left the application executable"
         assert state.read_bytes() == backup.read_bytes(), "Uninstall altered settings"
         assert (roms / "keep.rom").read_bytes() == b"user selected data fixture"

@@ -20,6 +20,141 @@ checker_spec.loader.exec_module(checker)
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_package_process_filter_includes_names_paths_commands_and_cwd(self):
+        def process(pid, **fields):
+            return {"ProcessId": pid, "Name": "other.exe", **fields}
+
+        processes = [
+            process(1, Name="LUDO.EXE"),
+            process(2, ExecutablePath=r"C:\Installed İzmir\resources\python\python.exe"),
+            process(3, CommandLine=r'crashpad.exe --database="C:\Installed İzmir\crashes"'),
+            process(4, cwd=r"c:\INSTALLED İzmir"),
+            process(5, ExecutablePath=r"C:\Installed İzmir-other\python.exe"),
+            process(6, CommandLine=r'python.exe "C:\Installed İzmir-other\test.py"'),
+            process(7, CommandLine=r'python.exe "D:\copy\C:\Installed İzmir\test.py"'),
+            process(8, ExecutablePath=None, CommandLine=None, cwd=None),
+            process(checker.os.getpid(), Name="Ludo.exe"),
+        ]
+        self.assertEqual([p["ProcessId"] for p in checker.package_processes(
+            processes, r"c:\Installed İzmir")], [1, 2, 3, 4])
+
+    def test_shutdown_wait_requires_continuously_quiet_process_listing(self):
+        now = [0]
+        survivor = {"ProcessId": 123, "Name": "Ludo.exe"}
+        listing = MagicMock(side_effect=[[survivor], [], [survivor], [], [], [], []])
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        checker.wait_for_package_exit(r"C:\app", timeout=10, quiet_period=1,
+                                      listing=listing, clock=lambda: now[0], sleep=sleep)
+        self.assertEqual(listing.call_count, 6)
+        self.assertEqual(now[0], 2.5)
+
+    def test_shutdown_timeout_lists_survivors_and_bounds_queries(self):
+        now = [0]
+        listing = MagicMock(return_value=[
+            {"ProcessId": 123, "Name": "python.exe", "cwd": r"C:\app"}])
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        with self.assertRaisesRegex(RuntimeError, "Survivors:.*123.*python.exe"):
+            checker.wait_for_package_exit(r"C:\app", timeout=1, listing=listing,
+                                          clock=lambda: now[0], sleep=sleep)
+        self.assertEqual(listing.call_args_list[0].kwargs["timeout"], 1)
+        self.assertEqual(listing.call_args_list[1].kwargs["timeout"], .5)
+
+    def test_timeout_captures_descendant_dialogs_before_killing_tree(self):
+        child = MagicMock(pid=42)
+        processes = [
+            {"ProcessId": 44, "ParentProcessId": 43, "Name": "uninstaller.exe"},
+            {"ProcessId": 43, "ParentProcessId": 42, "Name": "helper.exe"},
+            {"ProcessId": 42, "ParentProcessId": 1, "Name": "setup.exe"},
+            {"ProcessId": 50, "ParentProcessId": 1, "Name": "unrelated.exe"},
+        ]
+        events = []
+        listing = MagicMock(return_value=processes)
+
+        def windows(pids):
+            self.assertEqual(pids, {42, 43, 44})
+            events.append("diagnose")
+            return ["Ludo Kurulumu", "Failed to uninstall old application files.: 2", "Tamam"]
+
+        def execute(command, **kwargs):
+            events.append("kill")
+            self.assertEqual(command, ["taskkill", "/PID", "42", "/T", "/F"])
+            self.assertEqual(kwargs["timeout"], 15)
+
+        message = checker.diagnose_timeout(child, "setup /S", listing=listing,
+                                          windows=windows, execute=execute)
+        self.assertIn("Ludo Kurulumu", message)
+        self.assertIn("application files.: 2", message)
+        self.assertIn("uninstaller.exe", message)
+        self.assertEqual(events, ["diagnose", "kill"])
+        child.wait.assert_called_once_with(timeout=15)
+
+    def test_timeout_still_kills_when_diagnostics_fail_and_reports_kill_failure(self):
+        child = MagicMock(pid=42)
+        listing = MagicMock(side_effect=subprocess.TimeoutExpired("powershell", 15))
+        execute = MagicMock(side_effect=subprocess.CalledProcessError(1, "taskkill"))
+        windows = MagicMock(return_value=["busy dialog"])
+        message = checker.diagnose_timeout(child, "setup /S", listing=listing,
+                                          windows=windows, execute=execute)
+        self.assertIn("Diagnostic collection failed", message)
+        self.assertIn("busy dialog", message)
+        windows.assert_called_once_with({42})
+        self.assertIn("Process-tree termination failed", message)
+        child.kill.assert_called_once()
+        child.wait.assert_called_once_with(timeout=15)
+
+    def test_shutdown_enumeration_failure_is_not_treated_as_an_empty_listing(self):
+        listing = MagicMock(side_effect=subprocess.TimeoutExpired("powershell", 15))
+        with self.assertRaisesRegex(RuntimeError, "Cannot verify package shutdown.*process enumeration"):
+            checker.wait_for_package_exit(r"C:\app", listing=listing)
+
+    def test_timeout_reports_a_process_that_will_not_exit_without_waiting_forever(self):
+        child = MagicMock(pid=42)
+        child.wait.side_effect = subprocess.TimeoutExpired("setup", 15)
+        message = checker.diagnose_timeout(
+            child, "setup /S", listing=lambda **kwargs: [], windows=lambda pids: [],
+            execute=MagicMock())
+        self.assertIn("Process did not exit after termination", message)
+
+    def test_package_command_waits_before_launch_and_preserves_nsis_directory_argument(self):
+        package = Path("fixture root") / "installed İzmir"
+        command = f'"setup.exe" /S /D={package}'
+        child = MagicMock(pid=42)
+        child.wait.return_value = 0
+        with patch.object(checker, "wait_for_package_exit") as wait, \
+                patch.object(checker.subprocess, "Popen", return_value=child) as launch:
+            checker.run_package_command(command, package, {"fixture": "env"})
+            wait.assert_called_once_with(package)
+            launch.assert_called_once_with(command, env={"fixture": "env"}, cwd=package.parent)
+            child.wait.assert_called_once_with(timeout=180)
+
+    def test_package_command_timeout_is_diagnosed_and_nonzero_exit_is_not_hidden(self):
+        child = MagicMock(pid=42)
+        with patch.object(checker, "wait_for_package_exit"), \
+                patch.object(checker.subprocess, "Popen", return_value=child), \
+                patch.object(checker, "diagnose_timeout", return_value="dialog: busy") as diagnose:
+            child.wait.side_effect = subprocess.TimeoutExpired("setup", 180)
+            with self.assertRaisesRegex(RuntimeError, "dialog: busy"):
+                checker.run_package_command("setup", Path("fixture/app"), {})
+            diagnose.assert_called_once_with(child, "setup")
+            child.wait.side_effect = None
+            child.wait.return_value = 2
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                checker.run_package_command("setup", Path("fixture/app"), {})
+            self.assertEqual(error.exception.returncode, 2)
+
+    def test_application_smoke_waits_for_remaining_app_tree(self):
+        with patch.object(checker.shutil, "which", return_value="node"), \
+                patch.object(checker.subprocess, "run"), \
+                patch.object(checker, "wait_for_package_exit") as wait:
+            checker.smoke_application(Path("fixture"), {})
+            wait.assert_called_once_with(Path("fixture"))
+
     def test_read_only_acl_denies_only_writes_and_proves_both_operations(self):
         package = Path("fixture-package")
         with patch.object(checker.subprocess, "run") as execute, \

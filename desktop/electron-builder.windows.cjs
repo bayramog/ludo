@@ -12,6 +12,7 @@ module.exports = {
     target: [{ target: "nsis", arch: ["x64"] }, { target: "zip", arch: ["x64"] }],
   },
   nsis: {
+    include: "build/installer.nsh",
     artifactName: "Ludo-v${version}-win-x64-setup.exe",
     oneClick: true,
     perMachine: false,
