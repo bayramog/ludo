@@ -1,63 +1,102 @@
 """Read-only setup inventory. A discovered path is not a support claim."""
 import hashlib
+import json
 import os
+from dataclasses import asdict
 from pathlib import Path
 
-WINDOWS_DEFAULT_ROOT = 'C:/RetroBat'
+from romm_sync_engine import retrobat
+from romm_sync_engine.installations import Capability, InstallationProfile, capabilities
 
 
-def preview_installation(root: str) -> dict:
+def read_selection(value: str) -> dict:
+    if not value:
+        return {'root': '', 'identity': ''}
+    try:
+        selection = json.loads(value)
+    except ValueError as exc:
+        raise ValueError('Invalid installation selection. Restore a settings backup.') from exc
+    if not isinstance(selection, dict) or any(
+            not isinstance(selection.get(key), str) for key in ('root', 'identity')):
+        raise ValueError('Invalid installation selection. Restore a settings backup.')
+    return selection
+
+
+def preview_installation(root: str, expected_identity: str = '', profile=None) -> dict:
     path = Path(root).expanduser()
     if not path.is_absolute():
         raise ValueError('Choose an absolute installation folder.')
     path = path.resolve()
-    layout = {
-        'launcher': path / 'emulatorLauncher.exe',
-        'frontend': path / 'emulationstation' / 'emulationstation.exe',
-        'roms': path / 'roms',
-        'saves': path / 'saves',
-        'bios': path / 'bios',
-    }
-    found = {key: (value.is_file() if key in ('launcher', 'frontend')
-                   else value.is_dir()) for key, value in layout.items()}
-    missing = [key for key, present in found.items() if not present]
     identity = os.path.normcase(str(path))
-    return {
+    result = {
         'id': hashlib.sha256(identity.encode('utf-8')).hexdigest()[:16],
         'name': f'RetroBat: {path.name}',
         'root': str(path),
-        'availability': 'missing' if not path.is_dir() else 'partial' if missing else 'available',
-        'paths': {key: {'path': str(value), 'exists': found[key]}
-                  for key, value in layout.items()},
-        'warnings': [f'Not found: {key}' for key in missing],
-        'capabilities': {'launch': 'unverified', 'saves': 'unverified',
-                         'states': 'unverified', 'metadata': 'unverified'},
+        'identity': '',
+        'frontend': 'retrobat', 'installer_owner': 'retrobat', 'runtime': 'unverified',
+        'availability': 'missing' if not path.is_dir() else 'partial',
+        'paths': {'root': {'path': str(path), 'exists': path.is_dir()}},
+        'warnings': [],
+        'capabilities': {key: asdict(Capability()) for key in ('launch', 'saves', 'states', 'metadata')},
         'scope': 'Hardware emulation inventory only. Native games, storefronts, '
                  'source ports and fantasy consoles are excluded.',
         'effect': 'Remember this diagnostic selection in Ludo only. Does not '
                   'activate a launch/sync adapter or change frontend files.',
     }
+    if profile:
+        result.update(id=profile.id, name=profile.name, frontend=profile.frontend,
+                      installer_owner=profile.installer_owner, runtime=profile.runtime)
+        result['capabilities'].update(capabilities(profile))
+        result['paths'].update({
+            f'registered_{key}': {'path': getattr(profile, key),
+                                 'exists': Path(getattr(profile, key)).is_dir()}
+            for key in ('roms', 'saves', 'states', 'metadata')
+        })
+        if profile.frontend != 'retrobat':
+            result['availability'] = 'available' if path.is_dir() else 'missing'
+            result['identity'] = profile.id
+            result['warnings'] = ['Frontend runtime integration is unverified.']
+            return result
+    try:
+        discovered = retrobat.inspect_installation(path, expected_identity or None)
+    except retrobat.RetroBatError as exc:
+        result['warnings'] = [str(exc)]
+        return result
+    result.update(identity=discovered.id, version=discovered.version, availability='available')
+    if not profile:
+        result['id'] = discovered.id
+    result['paths'].update({
+        key: {'path': value, 'exists': Path(value).is_file() if key == 'launcher' else Path(value).is_dir()}
+        for key, value in {**discovered.paths, 'launcher': discovered.launcher,
+                           'home': discovered.home}.items()
+    })
+    return result
 
 
-def installation_setup(roots: list[str], selected: str, windows: bool) -> dict:
+def installation_setup(roots: list[str], selected: dict, windows: bool,
+                       registered: list[InstallationProfile]) -> dict:
     if not isinstance(roots, list) or len(roots) > 32 \
             or any(not isinstance(root, str) or not root.strip() for root in roots):
         raise ValueError('Choose at most 32 non-empty installation folders.')
-    candidates = ([selected] if selected else []) + roots
-    # Bounded conventional location, not a registry/drive scan. F2-02 owns
-    # comprehensive discovery; users can inspect any portable root explicitly.
-    if windows and not candidates:
-        candidates.append(WINDOWS_DEFAULT_ROOT)
+    candidates = ([selected['root']] if selected['root'] else []) + roots
+    candidates += [entry.root for entry in registered]
+    discovery = retrobat.discover_installations(roots, drives=None if windows else [])
+    candidates += [entry['root'] for entry in discovery['installations']]
+    candidates += [entry['root'] for entry in discovery['errors']]
     profiles = {}
     for root in candidates:
-        profile = preview_installation(root)
-        profiles[profile['id']] = profile
+        path = str(Path(root).expanduser().resolve())
+        entry = next((entry for entry in registered
+                      if os.path.normcase(str(Path(entry.root).resolve())) == os.path.normcase(path)), None)
+        expected = selected['identity'] if path == selected['root'] and root not in roots else ''
+        preview = preview_installation(root, expected, entry)
+        profiles[os.path.normcase(preview['root'])] = preview
     return {
         'success': True,
         'enabled': windows,
         'profiles': list(profiles.values()),
-        'selected_root': selected,
+        'selected_root': selected['root'],
         'notice': 'Read-only previews; save/state support remains unverified. '
-                  'Automatic installation resolution and active adapter selection '
-                  'require F2-01/F2-02. Existing emulator settings stay unchanged.',
+                  'Profiles and paths use the shared installation inventory and resolver. '
+                  'Remembering a diagnostic profile leaves active emulator settings unchanged.',
     }

@@ -47,7 +47,9 @@ _MACHINE_KEYS = {'Download': ('rom_directory',)}
 
 
 def _file():
-    return paths.machine_dir() / 'profiles.json'
+    directory = paths.installation_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory / 'profiles.json'
 
 
 def load():
@@ -92,6 +94,12 @@ def save_dirs(profile_id):
     other profile gets its own pair, which Ludo hands to the emulator at
     launch so two people's saves never meet.
     """
+    installation = paths.installation()
+    if installation is not None and installation.id != 'legacy':
+        # Each account within an installation also has independent destinations.
+        paths._validate_profile(profile_id)
+        return {'saves': Path(installation.saves) / profile_id,
+                'states': Path(installation.states) / profile_id}
     if profile_id == DEFAULT:
         return None
     root = paths.library_dir() / 'profiles' / profile_id
@@ -581,4 +589,10 @@ def remove(profile_id, delete_saves=False):
     save(data)
     shutil.rmtree(paths.profile_dir(profile_id), ignore_errors=True)
     if delete_saves:
-        shutil.rmtree(save_dirs(profile_id)['saves'].parent, ignore_errors=True)
+        dirs = save_dirs(profile_id)
+        installation = paths.installation()
+        if installation is not None and installation.id != 'legacy':
+            for directory in dirs.values():
+                shutil.rmtree(directory, ignore_errors=True)
+        else:
+            shutil.rmtree(dirs['saves'].parent, ignore_errors=True)

@@ -35,6 +35,8 @@ from urllib.parse import quote, urljoin
 from romm_sync_engine.process_lock import ProcessLock
 from romm_sync_engine.settings_file import read_settings, write_settings
 from romm_sync_engine.owned_tasks import OwnedTasks
+from romm_sync_engine.installations import InstallationStore, InstallationProfile, capabilities
+from romm_sync_engine import retrobat
 
 from .host import HostProfile
 from .install_socket import InstallSocket, ScanSocket
@@ -1240,12 +1242,49 @@ class LudoBackend:
             self._settings = SettingsManager()
         return self._settings
 
+    async def get_installations(self):
+        store = InstallationStore(_paths.machine_dir())
+        return {
+            'active': _paths.installation().id if _paths.installation() else 'legacy',
+            'profiles': [
+                {**vars(profile), 'connected': Path(profile.root).is_dir(),
+                 'capabilities': capabilities(profile)}
+                for profile in store.load()
+            ],
+        }
+
+    async def register_installation(self, profile: dict):
+        """Inventory only; selecting a new installation requires a restart."""
+        entry = InstallationProfile(**profile)
+        store = InstallationStore(_paths.machine_dir())
+        store.register(entry)
+        return {'success': True}
+
+    async def migrate_installation_settings(self):
+        if _paths.installation() is not None and _paths.installation().id != 'legacy':
+            raise RuntimeError('Legacy migration must run from the legacy installation')
+        store = InstallationStore(_paths.machine_dir())
+        store.migrate_legacy(self._require_settings(), Path.home())
+        return await self.get_installations()
+
+    async def rollback_installation_settings(self):
+        if _paths.installation() is not None:
+            raise RuntimeError('Restart without LUDO_INSTALLATION before rollback')
+        InstallationStore(_paths.machine_dir()).rollback()
+        return {'success': True}
+
     def _start_sync(self):
         if self._rpc_closed:
             return
         if not SYNC_CORE_AVAILABLE:
             logging.error("sync_core not available, cannot start sync")
             return
+        installation = _paths.installation()
+        if installation is not None and installation.id != 'legacy':
+            installation.require_connected()
+            raise NotImplementedError(
+                f'{installation.id}: sync adapter has not been implemented; '
+                'no legacy emulator fallback is permitted')
         if self._retry_thread and self._retry_thread.is_alive():
             return
 
@@ -4337,17 +4376,18 @@ class LudoBackend:
     async def get_installation_setup(self, roots=None):
         """Inspect installation candidates without touching settings/frontends."""
         import configparser
-        from .installation_setup import installation_setup
+        from .installation_setup import installation_setup, read_selection
         try:
             if self._settings is None:
                 config = configparser.ConfigParser(interpolation=None)
-                read_settings(config, _paths.config_dir() / 'settings.ini')
-                selected = config.get('InstallationSetup', 'selected_root', fallback='')
+                read_settings(config, _paths.profile_dir(_paths.profile_id()) / 'settings.ini')
+                selection = config.get('InstallationSetup', 'selection', fallback='')
             else:
-                selected = self._settings.get('InstallationSetup', 'selected_root', '')
+                selection = self._settings.get('InstallationSetup', 'selection', '')
             return await asyncio.to_thread(
                 installation_setup, [] if roots is None else roots,
-                selected, sys.platform == 'win32')
+                read_selection(selection), sys.platform == 'win32',
+                InstallationStore(_paths.machine_dir()).load())
         except configparser.Error:
             logging.warning("Installation preview failed: invalid Ludo settings format")
             return {'success': False, 'enabled': sys.platform == 'win32',
@@ -4356,13 +4396,17 @@ class LudoBackend:
             logging.warning("Installation preview failed: %s", e)
             return {'success': False, 'enabled': sys.platform == 'win32', 'message': str(e)}
 
-    async def select_installation_setup(self, root: str):
+    async def select_installation_setup(self, root: str, identity: str = ''):
         """Remember a reviewed diagnostic root, not an active emulator adapter."""
         from .installation_setup import preview_installation
         try:
             if not isinstance(root, str):
                 raise ValueError('Choose an installation folder.')
-            preview = await asyncio.to_thread(preview_installation, root)
+            registered = InstallationStore(_paths.machine_dir()).load()
+            canonical = os.path.normcase(str(Path(root).expanduser().resolve()))
+            profile = next((entry for entry in registered
+                            if os.path.normcase(str(Path(entry.root).resolve())) == canonical), None)
+            preview = await asyncio.to_thread(preview_installation, root, identity, profile)
             if preview['availability'] != 'available':
                 raise ValueError('Installation is incomplete or missing. '
                                  'Review the paths and retry; existing settings are unchanged.')
@@ -4371,16 +4415,17 @@ class LudoBackend:
             with SettingsManager._lock:
                 config = settings.config
                 had_section = config.has_section('InstallationSetup')
-                previous = config.get('InstallationSetup', 'selected_root', fallback=None)
+                previous = config.get('InstallationSetup', 'selection', fallback=None)
                 try:
-                    settings.set('InstallationSetup', 'selected_root', preview['root'])
+                    settings.set('InstallationSetup', 'selection', json.dumps(
+                        {'root': preview['root'], 'identity': preview['identity']}, ensure_ascii=False))
                 except OSError:
                     if not had_section:
                         config.remove_section('InstallationSetup')
                     elif previous is None:
-                        config.remove_option('InstallationSetup', 'selected_root')
+                        config.remove_option('InstallationSetup', 'selection')
                     else:
-                        config.set('InstallationSetup', 'selected_root', previous)
+                        config.set('InstallationSetup', 'selection', previous)
                     raise
             return {'success': True, 'selected_root': preview['root']}
         except (OSError, ValueError, RuntimeError) as e:
@@ -4850,6 +4895,30 @@ class LudoBackend:
             # Files in its own save/state folders, for Remove's confirm.
             'local_saves': _profiles.local_save_count(pid),
         }
+
+    async def discover_retrobat_installations(self, roots: list[str]):
+        """Inventory candidates without selecting or changing the active profile."""
+        try:
+            return await asyncio.to_thread(retrobat.discover_installations, roots)
+        except retrobat.RetroBatError as exc:
+            return {'status': 'error', 'message': str(exc)}
+
+    async def resolve_retrobat_game(self, root: str, installation_id: str,
+                                   system: str, rom: str, emulator=None, core=None):
+        try:
+            result = await asyncio.to_thread(
+                retrobat.resolve_game, root, installation_id, system, rom, emulator, core)
+            return {'status': 'ok', **result}
+        except retrobat.RetroBatError as exc:
+            return {'status': 'error', 'message': str(exc)}
+
+    async def validate_retrobat_executable(self, root: str, installation_id: str, executable: str):
+        try:
+            path = await asyncio.to_thread(
+                retrobat.validate_executable, root, installation_id, executable)
+            return {'status': 'ok', 'executable': path}
+        except retrobat.RetroBatError as exc:
+            return {'status': 'error', 'message': str(exc)}
 
     async def get_profiles(self):
         """The profile list for the switcher, or {'supported': False} where the

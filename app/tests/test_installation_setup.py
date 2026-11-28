@@ -1,5 +1,7 @@
 """Setup inventories paths without configuring or launching a frontend."""
 import os
+import shutil
+from pathlib import Path
 
 import pytest
 
@@ -8,15 +10,22 @@ from ludo_app.backend import LudoBackend
 from ludo_app.host import HostProfile
 from romm_sync_engine import paths
 from romm_sync_engine.sync_core import SettingsManager
+from romm_sync_engine import retrobat
+from romm_sync_engine.installations import InstallationProfile
 
 
 def make_installation(root):
-    (root / 'emulationstation').mkdir(parents=True)
-    (root / 'emulationstation' / 'emulationstation.exe').write_bytes(b'fixture')
-    (root / 'emulatorLauncher.exe').write_bytes(b'fixture')
-    for name in ('roms', 'saves', 'bios'):
+    local = root / 'emulationstation'
+    home = local / '.emulationstation'
+    home.mkdir(parents=True)
+    fixtures = Path(__file__).parent / 'fixtures' / 'retrobat' / '8.3.1'
+    shutil.copyfile(fixtures / 'emulatorLauncher.cfg', local / 'emulatorLauncher.cfg')
+    for name in ('es_settings.cfg', 'es_systems.cfg'):
+        shutil.copyfile(fixtures / name, home / name)
+    (local / 'emulatorLauncher.exe').write_bytes(b'fixture')
+    for name in ('roms', 'saves', 'bios', 'screenshots', 'emulators', 'system'):
         (root / name).mkdir()
-    (root / 'emulationstation' / 'es_settings.cfg').write_bytes(b'user edits')
+    (root / 'system' / 'version.info').write_text('8.3.1', encoding='utf-8')
     return root
 
 
@@ -25,6 +34,8 @@ def backend(monkeypatch, tmp_path):
     for key in ('HOME', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA'):
         monkeypatch.setenv(key, str(tmp_path / 'home'))
     monkeypatch.setattr(paths, '_profile', 'default')
+    monkeypatch.setattr(paths, '_installation', None)
+    monkeypatch.setattr(retrobat, 'windows_drives', lambda: [])
     b = LudoBackend(host=HostProfile('test', '-test', tmp_path / 'runtime'))
     b._settings = SettingsManager()
     return b
@@ -45,7 +56,8 @@ async def test_multiple_portable_roots_read_only_and_unverified(backend, tmp_pat
     assert snapshot(tmp_path) == before
     for profile in reply['profiles']:
         assert profile['availability'] == 'available'
-        assert set(profile['capabilities'].values()) == {'unverified'}
+        assert all(capability['state'] == 'unknown' and capability['evidence'] == 'none'
+                   for capability in profile['capabilities'].values())
         assert 'Native games' in profile['scope']
         assert 'Does not activate' in profile['effect']
         assert all(entry['exists'] for entry in profile['paths'].values())
@@ -117,15 +129,15 @@ async def test_invalid_discovery_is_reported_without_writes(backend, roots):
 
 def test_windows_conventional_location_is_bounded_and_missing_is_visible(tmp_path, monkeypatch):
     default = tmp_path / 'C drive' / 'RetroBat'
-    monkeypatch.setattr(installation_setup, 'WINDOWS_DEFAULT_ROOT', str(default))
-    reply = installation_setup.installation_setup([], '', windows=True)
-    assert reply['enabled'] and len(reply['profiles']) == 1
-    assert reply['profiles'][0]['availability'] == 'missing'
+    monkeypatch.setattr(retrobat, 'windows_drives', lambda: [default.parent])
+    selected = {'root': '', 'identity': ''}
+    reply = installation_setup.installation_setup([], selected, windows=True, registered=[])
+    assert reply['enabled'] and reply['profiles'] == []
     assert not default.exists()
     make_installation(default)
-    reply = installation_setup.installation_setup([str(default)], '', windows=True)
+    reply = installation_setup.installation_setup([str(default)], selected, windows=True, registered=[])
     assert len(reply['profiles']) == 1 and reply['profiles'][0]['availability'] == 'available'
-    assert not installation_setup.installation_setup([], '', windows=False)['enabled']
+    assert not installation_setup.installation_setup([], selected, windows=False, registered=[])['enabled']
 
 
 async def test_preview_before_sync_initialization_reads_preference_without_writes(backend, tmp_path):
@@ -150,4 +162,45 @@ async def test_selection_before_sync_initialization_uses_shared_settings_contrac
     root = make_installation(tmp_path / 'Cold start')
     backend._settings = None
     assert (await backend.select_installation_setup(str(root)))['success']
-    assert backend._settings.get('InstallationSetup', 'selected_root') == str(root)
+    assert (await backend.get_installation_setup())['selected_root'] == str(root)
+
+
+async def test_shared_inventory_exposes_frontend_runtime_owner_and_evidence(backend, tmp_path):
+    root = tmp_path / 'Managed ES-DE'
+    root.mkdir()
+    entry = InstallationProfile(
+        'managed', 'EmuDeck ES-DE', 'es-de', 'emudeck', 'unverified',
+        str(root), str(root / 'roms'), str(root / 'saves'),
+        str(root / 'states'), str(root / 'metadata'))
+    await backend.register_installation(vars(entry))
+    before = snapshot(tmp_path)
+    preview, = (await backend.get_installation_setup())['profiles']
+    assert preview['id'] == entry.id and preview['name'] == entry.name
+    assert (preview['frontend'], preview['installer_owner'], preview['runtime']) == (
+        'es-de', 'emudeck', 'unverified')
+    assert preview['paths']['registered_states']['path'] == entry.states
+    assert all(value['state'] == 'unknown' and value['evidence'] == 'none'
+               for value in preview['capabilities'].values())
+    assert snapshot(tmp_path) == before
+    assert (await backend.select_installation_setup(preview['root'], preview['identity']))['success']
+    assert paths.installation() is None
+
+
+async def test_confirmation_rechecks_volume_identity_and_explicit_reselection_recovers(backend, tmp_path):
+    root = make_installation(tmp_path / 'Portable')
+    preview, = (await backend.get_installation_setup([str(root)]))['profiles']
+    assert (await backend.select_installation_setup(str(root), preview['identity']))['success']
+    root.rename(tmp_path / 'Previous volume')
+    make_installation(root)
+    before = snapshot(tmp_path)
+    failed = await backend.select_installation_setup(str(root), preview['identity'])
+    assert not failed['success']
+    assert snapshot(tmp_path) == before
+    stale, = (await backend.get_installation_setup())['profiles']
+    assert stale['availability'] == 'partial'
+    assert 'replaced' in stale['warnings'][0]
+    refreshed, = (await backend.get_installation_setup([str(root)]))['profiles']
+    assert refreshed['availability'] == 'available'
+    assert refreshed['identity'] != preview['identity']
+    assert (await backend.select_installation_setup(str(root), refreshed['identity']))['success']
+    assert paths.installation() is None
