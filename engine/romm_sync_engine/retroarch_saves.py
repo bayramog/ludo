@@ -33,6 +33,22 @@ CORE_EVIDENCE = {
         'systems': ('atari5200', 'atari800'), 'savestate': 'true', 'libretro_saves': 'false',
     },
     'azahar': {'systems': ('3ds',), 'savestate': 'true', 'libretro_saves': 'true'},
+    'b2': {'systems': ('bbcmicro',), 'savestate': 'false', 'libretro_saves': 'false'},
+    'bk': {'systems': ('bk',), 'savestate': 'serialized', 'libretro_saves': 'false'},
+    'bluemsx': {
+        'systems': ('colecovision', 'msx1', 'msx2', 'msx2+', 'msxturbor', 'spectravideo'),
+        'savestate': 'true', 'libretro_saves': 'false',
+    },
+    'bsnes': {
+        'systems': ('gb', 'sgb-msu1', 'snes', 'snes-msu1', 'sufami'),
+        'savestate': 'true', 'libretro_saves': 'true',
+        'save_formats': {
+            'gb': {'battery': 'srm', 'rtc': 'rtc'},
+            'snes': {'battery': 'srm', 'rtc': 'rtc'},
+            'snes-msu1': {'battery': 'srm', 'rtc': 'rtc'},
+        },
+    },
+    'bsnes-jg': {'systems': ('snes',), 'savestate': 'true', 'libretro_saves': 'true'},
 }
 
 
