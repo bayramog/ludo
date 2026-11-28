@@ -37,7 +37,7 @@ function bridge() {
   return {
     state, calls,
     frame: () => nextFrame(),
-    event: (name) => (events.get(name) ?? domEvents.get(name))(),
+    event: (name, payload = {}) => (events.get(name) ?? domEvents.get(name))(payload),
     native: (kind, payload) => ipc.get("romm:native-pad")({}, kind, payload),
   };
 }
@@ -122,4 +122,71 @@ test("Linux native duplicates merge, and removing a held node cancels rather tha
   b.native("gone", { node: payload.node });
   b.native("button", { ...payload, down: false, node: "/dev/input/event2" });
   assert.deepEqual(b.calls, [["button", 1, true], ["cancel"]]);
+});
+
+test("replacing the selected Chromium controller cannot complete its pending tap", () => {
+  const b = bridge();
+  b.state.pads = [pad([0], [0, 0], { index: 0 })];
+  b.frame();
+  b.state.pads = [null, pad([], [0, 0], { index: 1 })];
+  b.frame();
+  assert.deepEqual(b.calls, [["button", 1, true], ["cancel"]]);
+  b.state.pads[1] = pad([0], [0, 0], { index: 1 });
+  b.frame();
+  b.state.pads[1] = pad([], [0, 0], { index: 1 });
+  b.frame();
+  assert.deepEqual(b.calls.slice(-2), [["button", 1, true], ["button", 1, false]]);
+});
+
+test("disconnecting an unused controller does not cancel the selected pad's tap", () => {
+  const b = bridge();
+  b.state.pads = [pad([0], [0, 0], { index: 0 })];
+  b.frame();
+  b.event("gamepaddisconnected", { gamepad: pad([], [0, 0], { index: 1 }) });
+  b.state.pads = [pad([], [0, 0], { index: 0 })];
+  b.frame();
+  assert.deepEqual(b.calls, [["button", 1, true], ["button", 1, false]]);
+});
+
+test("native input held in the background stays blocked through direction changes until neutral", () => {
+  const b = bridge();
+  const node = "/dev/input/event1";
+  b.state.focused = false;
+  b.event("blur");
+  b.native("button", { node, id: 1, down: true });
+  b.native("direction", { node, dir: "down" });
+  b.state.focused = true;
+  b.frame();
+  b.native("direction", { node, dir: "right" });
+  b.native("button", { node, id: 1, down: false });
+  b.native("direction", { node, dir: null });
+  assert.deepEqual(b.calls, [["cancel"]]);
+  b.native("button", { node, id: 1, down: true });
+  b.native("button", { node, id: 1, down: false });
+  assert.deepEqual(b.calls.slice(-2), [["button", 1, true], ["button", 1, false]]);
+});
+
+test("native neutral transitions while inactive allow the first fresh tap after return", () => {
+  const b = bridge();
+  const node = "/dev/input/event1";
+  b.native("button", { node, id: 1, down: true });
+  b.state.focused = false;
+  b.event("blur");
+  b.native("button", { node, id: 1, down: false });
+  b.state.focused = true;
+  b.frame();
+  b.native("button", { node, id: 1, down: true });
+  b.native("button", { node, id: 1, down: false });
+  assert.deepEqual(b.calls, [["button", 1, true], ["cancel"], ["button", 1, true], ["button", 1, false]]);
+});
+
+test("removing a shadowed native node does not interrupt Chromium input", () => {
+  const b = bridge();
+  b.state.pads = [pad([0], [0, 0], { id: "Vendor: 045e Product: 028e" })];
+  b.frame();
+  b.native("button", { node: "/dev/input/event1", pad: "045e:028e", id: 1, down: true });
+  b.native("gone", { node: "/dev/input/event1" });
+  b.state.pads = [pad([], [0, 0], { id: "Vendor: 045e Product: 028e" })];
+  b.frame();
+  assert.deepEqual(b.calls, [["button", 1, true], ["button", 1, false]]);
 });

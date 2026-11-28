@@ -6,6 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
+import { openSync } from "node:fs";
 
 const require = createRequire(import.meta.url);
 const { keyMapFor, PadReader } = require("../electron/native-input.cjs");
@@ -57,4 +58,20 @@ test("the M30 override leaves its other buttons alone", () => {
     if ([BTN_TL, BTN_TR, BTN_TL2, BTN_TR2].includes(Number(code))) continue;
     assert.equal(m30[code], generic[code], `code 0x${Number(code).toString(16)}`);
   }
+});
+
+test("closing a held native pad cancels without emitting an activating release", () => {
+  const r = reader("045e:028e");
+  const events = [];
+  r.fd = openSync(new URL(import.meta.url), "r");
+  r.held.add(1);
+  r.dir = "down";
+  r.emit = {
+    button: (id, down) => events.push(["button", id, down]),
+    direction: (dir) => events.push(["direction", dir]),
+    gone: (node) => events.push(["gone", node]),
+  };
+  r.close();
+  r.close();
+  assert.deepEqual(events, [["gone", r.node]]);
 });

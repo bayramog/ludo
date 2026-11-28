@@ -135,6 +135,7 @@ function startPolling() {
   // the bumpers skipping a tab, worst when the switch stalled the frame (Home,
   // Collections). One source per physical pad: a pad Chromium reports is Chromium's.
   let chromiumPad = null;
+  let chromiumController = null;
   const nodePad = new Map();  // evdev node → "vendor:product"
   // Nodes caught mirroring the Chromium pad, for when the IDs don't line up
   // (a driver or Bluetooth stack can report different ones to the kernel and to
@@ -170,16 +171,12 @@ function startPolling() {
 
   // Union of every source, and the only thing the UI is told about.
   function flush() {
+    if (!document.hasFocus() || document.hidden || adoptNext) return;
     const buttons = new Set();
     let dir = null;
     for (const s of sources.values()) {
       for (const id of s.buttons) buttons.add(id);
       if (dir === null) dir = s.dir;
-    }
-    if (adoptNext) {
-      adoptNext = false;
-      blockedButtons = new Set(buttons);
-      blockedDirection = dir !== null;
     }
     // A held input on return belongs to the game/OS, including its release.
     // Wait for neutral before accepting a new press or stick movement.
@@ -205,9 +202,21 @@ function startPolling() {
   function releaseAll() {
     // Disconnect/blur is cancellation, not a tap on the focused control.
     window.__rommGamepad?.cancel();
-    sources.clear();
+    sources.delete("chromium");
+    chromiumController = null;
     sent = { buttons: new Set(), dir: null };
     adoptNext = true;
+  }
+
+  function adoptHeld() {
+    if (!adoptNext) return;
+    adoptNext = false;
+    blockedButtons = new Set();
+    blockedDirection = false;
+    for (const s of sources.values()) {
+      for (const id of s.buttons) blockedButtons.add(id);
+      blockedDirection ||= s.dir !== null;
+    }
   }
 
   function poll() {
@@ -239,18 +248,23 @@ function startPolling() {
       // may be driving a hot-plugged pad Chromium never surfaces (see
       // native-input.cjs), and its presses must survive.
       chromiumPad = null;
+      chromiumController = null;
       shadowed.clear();
       chromiumPressAt.clear();
       if (sources.delete("chromium")) {
         window.__rommGamepad?.cancel();
         sent = { buttons: new Set(), dir: null };
         adoptNext = true;
-        flush();
       }
+      adoptHeld();
+      flush();
       requestAnimationFrame(poll);
       return;
     }
 
+    const controller = `${gp.index}:${gp.id}`;
+    if (chromiumController !== null && chromiumController !== controller) releaseAll();
+    chromiumController = controller;
     const key = padKeyOf(gp);
     if (key !== chromiumPad) { chromiumPad = key; shadowed.clear(); dropShadowed(); }
 
@@ -286,6 +300,7 @@ function startPolling() {
     const left = pressed(gp.buttons[DPAD.left]) || axX < -STICK_DEADZONE;
     const right = pressed(gp.buttons[DPAD.right]) || axX > STICK_DEADZONE;
     s.dir = up ? "up" : down ? "down" : left ? "left" : right ? "right" : null;
+    adoptHeld();
     flush();
 
     requestAnimationFrame(poll);
@@ -296,18 +311,21 @@ function startPolling() {
   // browser poll, so held-button release, focus gating and de-duplication all
   // behave identically no matter which source produced the press.
   ipcRenderer.on("romm:native-pad", (_e, kind, payload) => {
-    // A pad must not move the UI while a launched game holds focus.
-    if (!document.hasFocus() || document.hidden) return;
+    // Keep native transitions while inactive: the reader emits changes, not
+    // snapshots, so discarding them loses the held state needed on return.
     // One source PER DEVICE NODE, keyed by the evdev path. This is what makes a
     // multi-interface pad behave: the 8BitDo Ultimate reports each press on both
     // of its nodes, and merging them by union turns the duplicate into one press
     // instead of two events that can interleave into a self-cancelling mess.
     if (payload.node && payload.pad) nodePad.set(payload.node, payload.pad);
     if (kind === "gone") {
-      window.__rommGamepad?.cancel();
-      sent = { buttons: new Set(), dir: null };
-      adoptNext = true;
+      const removed = sources.get(payload.node);
       sources.delete(payload.node);
+      if (removed && (removed.buttons.size || removed.dir !== null)) {
+        window.__rommGamepad?.cancel();
+        sent = { buttons: new Set(), dir: null };
+        adoptNext = true;
+      }
       nodePad.delete(payload.node);
       shadowed.delete(payload.node);
       nativePressAt.delete(payload.node);
@@ -344,7 +362,9 @@ function startPolling() {
   // device monitoring; the handlers just reset our cached state so a reconnect
   // starts clean (the poll loop below does the actual reading every frame).
   window.addEventListener("gamepadconnected", () => { /* poll picks it up */ });
-  window.addEventListener("gamepaddisconnected", releaseAll);
+  window.addEventListener("gamepaddisconnected", (e) => {
+    if (!e.gamepad || chromiumController === `${e.gamepad.index}:${e.gamepad.id}`) releaseAll();
+  });
   window.addEventListener("blur", releaseAll);
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) releaseAll();
