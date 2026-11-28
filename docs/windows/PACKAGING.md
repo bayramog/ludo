@@ -34,6 +34,9 @@ Artifact checks require a disposable Windows account with no existing Ludo
 installation. They modify that account's NSIS registry and shortcuts; redirecting
 HOME/APPDATA does not create a new Windows account. The checker refuses to run
 over an existing per-user or all-users Ludo installation.
+Missing or incomplete artifacts fail with their paths and a reminder to resolve
+the `dist:windows` build errors first; artifact checks cannot repair a failed
+runtime dependency install.
 
 `windows-packages.yml` builds/tests candidates without publishing.
 `release.yml` builds both from the release tag and refuses publication if either
@@ -130,16 +133,27 @@ Windows Sigil/NSZ and transitive-DLL acceptance remain F1-04 gates; native games
 storefronts, source ports and fantasy consoles are not implied by these builds.
 The RetroBat manifest remains an inventory, not support evidence.
 
-To refresh the generated requirements lock, download only native target wheels
-into a **fresh** wheel directory, review versions/licenses, then regenerate each
-`name==version --hash=sha256:<wheel hash>` line from the wheel filename/hash:
+To refresh the generated requirements lock, use uv's target-aware resolver from
+the repository root (generated here with uv 0.13.1; install with
+`python -m pip install uv==0.13.1`). It resolves both wheel compatibility and
+dependency markers for Windows x64 CPython 3.13, even on macOS/Linux.
+`pip download --platform` alone still evaluates dependency markers for the host
+OS and can omit Windows-only dependencies such as qrcode's colorama.
+Include the engine project metadata so its Windows-specific cryptography,
+py7zr and zstandard pins are respected, along with the desktop transport
+requirements. Review the generated versions, hashes and licenses:
 
 ```bash
-python -m pip download --only-binary=:all: --platform win_amd64 \
-  --python-version 3.13 --implementation cp --abi cp313 \
-  --dest <fresh-wheel-directory> -r desktop/backend/requirements.txt py7zr
+uv pip compile engine/pyproject.toml desktop/backend/requirements.txt \
+  --python-version 3.13 --python-platform x86_64-pc-windows-msvc \
+  --only-binary :all: --generate-hashes --no-annotate \
+  --output-file desktop/tools/windows-requirements.txt
 ```
 
+The generated header records the exact regeneration command. The resolver may
+include hashes for multiple release wheels; the native build still accepts
+only compatible binary wheels and requires their hashes. uv is only a lock
+maintenance tool, not a builder or runtime dependency.
 Re-run the native embedded-runtime and artifact checks after every pin change.
 
 The native artifact checker also launches each shipped `Ludo.exe` through

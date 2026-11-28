@@ -18,6 +18,46 @@ checker_spec.loader.exec_module(checker)
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_missing_artifacts_report_each_missing_package_and_failed_build_cause(self):
+        for present in ((), ("setup.exe",), ("portable.zip",)):
+            with self.subTest(present=present), tempfile.TemporaryDirectory() as tmp:
+                desktop = Path(tmp)
+                release = desktop / "release"
+                if present:
+                    release.mkdir()
+                for suffix in present:
+                    with (release / f"Ludo-v1.2.3-win-x64-{suffix}").open("wb") as artifact:
+                        artifact.truncate(1_000_001)
+                with patch.object(checker, "DESKTOP", desktop):
+                    with self.assertRaises(RuntimeError) as error:
+                        checker.require_artifacts("1.2.3")
+                message = str(error.exception)
+                for suffix in ("setup.exe", "portable.zip"):
+                    self.assertEqual(f"Ludo-v1.2.3-win-x64-{suffix}" in message, suffix not in present)
+                self.assertIn("npm run dist:windows", message)
+                self.assertIn("hash-locked Python runtime install", message)
+
+    def test_artifact_preflight_requires_both_complete_packages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            desktop = Path(tmp)
+            release = desktop / "release"
+            release.mkdir()
+            installer = release / "Ludo-v1.2.3-win-x64-setup.exe"
+            archive = release / "Ludo-v1.2.3-win-x64-portable.zip"
+            for artifact in (installer, archive):
+                with artifact.open("wb") as output:
+                    output.truncate(1_000_001)
+            with patch.object(checker, "DESKTOP", desktop):
+                self.assertEqual(checker.require_artifacts("1.2.3"), (installer, archive))
+                for artifact in (installer, archive):
+                    with self.subTest(artifact=artifact.name):
+                        with artifact.open("wb") as output:
+                            output.truncate(1_000_000)
+                        with self.assertRaisesRegex(RuntimeError, "Incomplete Windows package artifact"):
+                            checker.require_artifacts("1.2.3")
+                        with artifact.open("wb") as output:
+                            output.truncate(1_000_001)
+
     def test_artifact_checks_refuse_existing_user_or_machine_installs_before_modification(self):
         for hive, view in ((1, 32), (2, 64)):
             with self.subTest(hive=hive, view=view):
