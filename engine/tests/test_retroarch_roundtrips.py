@@ -450,13 +450,17 @@ class RoundtripTests(unittest.TestCase):
         self.assertEqual(dest.read_bytes(), b'old state')
         self.assertEqual(png.read_bytes(), b'old screenshot')
 
-    @unittest.skipIf(os.name == 'nt', 'POSIX permissions are not a Windows contract')
-    def test_replacement_preserves_private_save_permissions(self):
+    def test_replacement_preserves_save_permissions(self):
         dest = self.saves / 'Game.srm'
         dest.write_bytes(b'old')
         dest.chmod(0o600)
+        # Windows chmod controls read-only, not POSIX owner/group permissions.
+        mode = dest.stat().st_mode & 0o777
+        if os.name != 'nt':
+            self.assertEqual(mode, 0o600)
         retroarch_saves.replace_artifacts({dest: b'new'})
-        self.assertEqual(dest.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(dest.read_bytes(), b'new')
+        self.assertEqual(dest.stat().st_mode & 0o777, mode)
 
     def test_unicode_crlf_config_and_long_path_backup_roundtrip(self):
         folder = self.root

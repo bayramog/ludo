@@ -375,12 +375,31 @@ class RetroBatExportTests(unittest.TestCase):
 
     def test_process_names_and_permission_errors_are_not_silently_ignored(self):
         process = Mock()
+        process.is_running.return_value = True
         process.name.return_value = "EmulationStation.EXE"
         with patch.object(export.psutil, "process_iter", return_value=[process]):
             self.assertTrue(self.frontend_guard())
             process.name.side_effect = export.psutil.AccessDenied(123)
             with self.assertRaises(export.psutil.AccessDenied):
                 self.frontend_guard()
+            process.name.side_effect = None
+            process.is_running.side_effect = export.psutil.AccessDenied(123)
+            with self.assertRaises(export.psutil.AccessDenied):
+                self.frontend_guard()
+
+    def test_exited_frontend_with_cached_name_does_not_block_export(self):
+        process = Mock()
+        process.is_running.return_value = False
+        process.name.return_value = "EmulationStation.EXE"
+        with patch.object(export.psutil, "process_iter", return_value=[process]):
+            self.assertFalse(self.frontend_guard())
+
+    def test_frontend_exiting_during_observation_does_not_block_export(self):
+        process = Mock()
+        process.is_running.return_value = True
+        process.name.side_effect = export.psutil.NoSuchProcess(123)
+        with patch.object(export.psutil, "process_iter", return_value=[process]):
+            self.assertFalse(self.frontend_guard())
 
     def test_native_frontend_process_blocks_export_until_exit(self):
         if os.name == "nt":

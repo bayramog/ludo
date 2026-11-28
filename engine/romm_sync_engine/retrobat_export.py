@@ -111,8 +111,9 @@ def relative_rom_path(root, path):
 def frontend_running():
     for process in psutil.process_iter():
         try:
+            # psutil caches Windows process names even after exit.
             if process.name().casefold() in (
-                    "emulationstation.exe", "emulationstation"):
+                    "emulationstation.exe", "emulationstation") and process.is_running():
                 return True
         except psutil.NoSuchProcess:
             continue
