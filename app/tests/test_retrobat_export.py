@@ -60,12 +60,52 @@ async def test_shared_rpc_fetches_romm_metadata_and_exports_one_playlist(backend
 @pytest.mark.parametrize("selection", [
     {"rom_id": 18}, {"rom_id": 18, "entrypoint": "../escape.cue"},
     {"rom_id": 18, "entrypoint": "/absolute.cue"}, {"rom_id": 999},
+    None, 18, "not a selection",
 ])
 async def test_invalid_or_uninstalled_entrypoints_are_reported(backend, selection):
     backend, root, _ = backend
     result = await backend.preview_retrobat_export(str(root), [selection])
     assert not result["success"] and result["message"]
     assert not (root / "gamelist.xml").exists()
+
+
+@pytest.mark.parametrize("selections", [None, 18, "not a list", {"rom_id": 18}])
+async def test_malformed_selection_lists_are_reported(backend, selections):
+    backend, root, _ = backend
+    result = await backend.preview_retrobat_export(str(root), selections)
+    assert not result["success"] and result["message"]
+    assert not (root / ".ludo-retrobat").exists()
+
+
+async def test_out_of_range_release_date_is_reported(backend):
+    backend, root, selections = backend
+    metadata = backend._romm_client.session.get.return_value.json.return_value
+    metadata["first_release_date"] = 10 ** 100
+    result = await backend.preview_retrobat_export(str(root), selections)
+    assert not result["success"] and result["message"]
+    assert not (root / ".ludo-retrobat").exists()
+
+
+async def test_connection_change_during_metadata_fetch_cannot_mix_sources(backend):
+    backend, root, selections = backend
+    client = backend._romm_client
+    response = client.session.get.return_value
+    def switch(*args, **kwargs):
+        backend._romm_client = SimpleNamespace(
+            authenticated=True, base_url="https://other-romm.test", session=client.session)
+        return response
+    client.session.get.side_effect = switch
+    result = await backend.preview_retrobat_export(str(root), selections)
+    assert not result["success"] and "connection changed" in result["message"]
+    assert not (root / ".ludo-retrobat").exists()
+
+
+async def test_oversized_cover_is_reported_without_writing(backend, monkeypatch):
+    backend, root, selections = backend
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 1)
+    result = await backend.preview_retrobat_export(str(root), selections)
+    assert not result["success"] and "safe image size" in result["message"]
+    assert not (root / ".ludo-retrobat").exists()
 
 
 async def test_partial_cover_download_never_writes(backend, monkeypatch):

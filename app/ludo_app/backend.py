@@ -9661,16 +9661,19 @@ class LudoBackend:
             logging.error(f"refresh_game_metadata error: {e}", exc_info=True)
             return {'success': False, 'message': str(e)}
 
-    def _retrobat_export_games(self, selections):
+    def _retrobat_export_games(self, selections, client):
         from romm_sync_engine.retrobat_export import RetroBatGame
 
-        if not (self._romm_client and self._romm_client.authenticated):
+        if not client.authenticated:
             raise ValueError('Connect to RomM before exporting')
-        if not selections:
+        source = client.base_url
+        if not isinstance(selections, list) or not selections:
             raise ValueError('Select installed ROMs to export')
         games = []
         index = self._games_index()
         for selection in selections:
+            if not isinstance(selection, dict):
+                raise ValueError('Each export selection must identify an installed ROM')
             rom_id = selection['rom_id']
             if type(rom_id) is not int or rom_id <= 0:
                 raise ValueError('Select a positive stable RomM ROM ID')
@@ -9688,12 +9691,13 @@ class LudoBackend:
                 if entrypoint:
                     raise ValueError('Single-file ROMs do not accept an entrypoint override')
                 launch_path = installed
-            response = self._romm_client.session.get(
-                urljoin(self._romm_client.base_url, f'/api/roms/{rom_id}'), timeout=15)
+            response = client.session.get(urljoin(source, f'/api/roms/{rom_id}'), timeout=15)
             response.raise_for_status()
             metadata = response.json()
             if not isinstance(metadata, dict) or metadata.get('id') != rom_id:
                 raise ValueError(f'RomM returned a different ROM identity for {rom_id}')
+            if self._romm_client is not client or client.base_url != source:
+                raise ValueError('RomM connection changed during export; preview again')
             cover = self._get_game_cover_blocking(rom_id, large=True)
             if not cover.get('success'):
                 raise ValueError(f'Cover download failed for ROM {rom_id}; export not written')
@@ -9716,16 +9720,21 @@ class LudoBackend:
         def run():
             if recovery:
                 return RetroBatExporter(system_path, 'recovery').recover(backup)
-            if not (self._romm_client and self._romm_client.authenticated):
+            client = self._romm_client
+            if not (client and client.authenticated):
                 raise ValueError('Connect to RomM before exporting')
-            exporter = RetroBatExporter(system_path, self._romm_client.base_url.rstrip('/'))
-            games = self._retrobat_export_games(selections)
+            source = client.base_url
+            exporter = RetroBatExporter(system_path, source.rstrip('/'))
+            games = self._retrobat_export_games(selections, client)
+            if (self._romm_client is not client or client.base_url != source or
+                    not client.authenticated):
+                raise ValueError('RomM connection changed during export; preview again')
             return exporter.preview(games) if token is None else exporter.apply(games, token)
 
         try:
             result = await asyncio.to_thread(run)
             return {'success': True, **result}
-        except (OSError, ValueError, KeyError, TypeError, ExportConflict,
+        except (OSError, ValueError, KeyError, TypeError, OverflowError, ExportConflict,
                 ET.ParseError, requests.RequestException, psutil.Error) as error:
             logging.error('RetroBat export failed: %s', error, exc_info=True)
             return {'success': False, 'message': str(error)}

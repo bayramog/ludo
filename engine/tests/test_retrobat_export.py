@@ -3,6 +3,8 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path, PureWindowsPath
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -90,7 +92,8 @@ class RetroBatExportTests(unittest.TestCase):
 
     def test_existing_user_fields_and_unknown_xml_survive(self):
         fixture = Path(__file__).parent / "fixtures/retrobat/gamelist-user-edits.xml"
-        self.exporter.gamelist.write_bytes(fixture.read_bytes())
+        self.exporter.gamelist.write_bytes(fixture.read_bytes().replace(
+            b"<!-- Synthetic", b"<?frontend keep?>\n<!-- Synthetic"))
         preview = self.exporter.preview([self.game])
         self.assertEqual({p["field"] for p in preview["preserved"]}, {"name", "image"})
         self.exporter.apply([self.game], preview["token"])
@@ -101,6 +104,7 @@ class RetroBatExportTests(unittest.TestCase):
             self.assertEqual(node.findtext(tag), value)
         self.assertEqual(node.get("id"), "frontend-id")
         self.assertIn(b"<!-- Synthetic", self.exporter.gamelist.read_bytes())
+        self.assertIn(b"<?frontend keep?>", self.exporter.gamelist.read_bytes())
 
     def test_zero_rating_top_level_metadata_and_invalid_xml_character(self):
         self.game.metadata["metadatum"]["total_rating"] = 0
@@ -123,6 +127,46 @@ class RetroBatExportTests(unittest.TestCase):
         self.apply()
         self.assertEqual(self.node().findtext("name"), "User title")
         self.assertIsNone(self.node().find("desc"))
+
+    def test_crlf_metadata_remains_owned_after_xml_reload(self):
+        self.game.metadata["summary"] = "First\r\nSecond\rThird"
+        self.apply()
+        self.assertEqual(self.node().findtext("desc"), "First\nSecond\nThird")
+        self.assertFalse(self.apply()["changed"])
+        self.game.metadata["summary"] = "Updated\r\ndescription"
+        self.apply()
+        self.assertEqual(self.node().findtext("desc"), "Updated\ndescription")
+
+    def test_replaced_or_deleted_cover_is_preserved_while_metadata_updates(self):
+        self.apply()
+        path = self.root / self.node().findtext("image")
+        path.write_bytes(b"user artwork")
+        self.game.metadata["name"] = "Updated title"
+        preview = self.exporter.preview([self.game])
+        self.assertIn({"rom_id": 18, "field": "image"}, preview["preserved"])
+        self.exporter.apply([self.game], preview["token"])
+        self.assertEqual(self.node().findtext("name"), "Updated title")
+        self.assertEqual(path.read_bytes(), b"user artwork")
+        path.unlink()
+        self.game.metadata["name"] = "Another title"
+        self.apply()
+        self.assertFalse(path.exists())
+        self.assertEqual(self.node().findtext("name"), "Another title")
+
+    def test_cover_edit_after_preview_requires_new_review(self):
+        self.apply()
+        preview = self.exporter.preview([self.game])
+        path = self.root / self.node().findtext("image")
+        path.write_bytes(b"user artwork")
+        with self.assertRaises(export.ExportConflict):
+            self.exporter.apply([self.game], preview["token"])
+        self.assertEqual(path.read_bytes(), b"user artwork")
+
+    def test_preserved_cover_does_not_install_unused_media(self):
+        fixture = Path(__file__).parent / "fixtures/retrobat/gamelist-user-edits.xml"
+        self.exporter.gamelist.write_bytes(fixture.read_bytes())
+        self.apply()
+        self.assertEqual(list((self.exporter.state / "media").iterdir()), [])
 
     def test_owned_fields_update_and_stable_id_rename_keeps_history(self):
         self.apply()
@@ -152,6 +196,30 @@ class RetroBatExportTests(unittest.TestCase):
         self.apply()
         with self.assertRaises(export.ExportConflict):
             self.exporter.preview([another])
+
+    def test_case_insensitive_frontend_duplicate_is_rejected_without_writing(self):
+        tree = ET.Element("gameList")
+        for name in (self.rom.name, self.rom.name.upper()):
+            node = ET.SubElement(tree, "game")
+            ET.SubElement(node, "path").text = "./" + name
+        original = ET.tostring(tree)
+        self.exporter.gamelist.write_bytes(original)
+        with self.assertRaises(export.ExportConflict):
+            self.exporter.preview([self.game])
+        self.assertEqual(self.exporter.gamelist.read_bytes(), original)
+        self.assertFalse(self.exporter.state.exists())
+
+    def test_native_long_launch_path_and_extended_windows_alias(self):
+        directory = self.root.joinpath(*(["Long directory for ROM content"] * 12))
+        if os.name == "nt":
+            directory = Path("\\\\?\\" + str(directory))
+        directory.mkdir(parents=True)
+        self.game.launch_path = directory / "Game.cue"
+        self.game.launch_path.write_text("disc", encoding="utf-8")
+        self.apply()
+        expected = "./" + "/".join(["Long directory for ROM content"] * 12) + "/Game.cue"
+        self.assertEqual(self.node().findtext("path"), expected)
+        self.assertFalse(self.apply()["changed"])
 
     def test_same_id_on_another_server_cannot_take_over(self):
         self.apply()
@@ -192,6 +260,32 @@ class RetroBatExportTests(unittest.TestCase):
         finally:
             lock.release()
         self.assertFalse(self.exporter.gamelist.exists())
+
+    def test_another_process_owns_lock_until_it_exits(self):
+        preview = self.exporter.preview([self.game])
+        self.exporter.state.mkdir()
+        child = subprocess.Popen([
+            sys.executable, "-c",
+            "import sys; from romm_sync_engine.process_lock import ProcessLock; "
+            "lock = ProcessLock(sys.argv[1]); assert lock.acquire(); "
+            "print('locked', flush=True); sys.stdin.read(1); lock.release()",
+            str(self.exporter.state / "export.lock"),
+        ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(child.stdout.readline().strip(), "locked")
+            with self.assertRaises(export.ExportConflict):
+                self.exporter.apply([self.game], preview["token"])
+            self.assertFalse(self.exporter.gamelist.exists())
+            child.stdin.write("x")
+            child.stdin.flush()
+            self.assertEqual(child.wait(timeout=10), 0)
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                child.wait(timeout=10)
+            child.stdin.close()
+            child.stdout.close()
+        self.assertTrue(self.exporter.apply([self.game], preview["token"])["changed"])
 
     def test_complete_backup_and_rollback(self):
         original = b'<?xml version="1.0"?><gameList><!--original--></gameList>'
@@ -275,6 +369,76 @@ class RetroBatExportTests(unittest.TestCase):
             with self.assertRaises(export.psutil.AccessDenied):
                 self.frontend_guard()
 
+    def test_native_frontend_process_blocks_export_until_exit(self):
+        if os.name == "nt":
+            original = Path(os.environ["SystemRoot"]) / "System32" / "ping.exe"
+            executable = Path(self.temp.name) / "emulationstation.exe"
+            arguments = ["-n", "30", "127.0.0.1"]
+        else:
+            original = Path("/bin/sleep")
+            executable = Path(self.temp.name) / "emulationstation"
+            arguments = ["30"]
+        shutil.copyfile(original, executable)
+        executable.chmod(0o700)
+        child = subprocess.Popen([str(executable), *arguments],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            observed = export.psutil.Process(child.pid)
+            with patch.object(export, "frontend_running", self.frontend_guard), \
+                    patch.object(export.psutil, "process_iter", return_value=[observed]):
+                preview = self.exporter.preview([self.game])
+                with self.assertRaises(export.ExportConflict):
+                    self.exporter.apply([self.game], preview["token"])
+                self.assertFalse(self.exporter.gamelist.exists())
+                child.terminate()
+                child.wait(timeout=10)
+                self.assertTrue(self.exporter.apply([self.game], preview["token"])["changed"])
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                child.wait(timeout=10)
+
+    def test_frontend_edit_during_final_recovery_check_is_not_overwritten(self):
+        result = self.apply()
+        edited = b"<gameList><!--new frontend state--></gameList>"
+        def check():
+            self.exporter.gamelist.write_bytes(edited)
+            return False
+        calls = 0
+        def frontend():
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                check()
+            return False
+        with patch.object(export, "frontend_running", side_effect=frontend):
+            with self.assertRaises(export.ExportConflict):
+                self.exporter.recover(result["backup"])
+        self.assertEqual(self.exporter.gamelist.read_bytes(), edited)
+        self.assertTrue(self.exporter.pending.exists())
+
+    def test_edit_during_journal_creation_is_not_overwritten(self):
+        atomic = export._atomic
+        edited = b"<gameList><!--frontend save--></gameList>"
+        def save(path, data):
+            atomic(path, data)
+            if path == self.exporter.pending:
+                self.exporter.gamelist.write_bytes(edited)
+        with patch.object(export, "_atomic", side_effect=save):
+            with self.assertRaises(export.ExportConflict):
+                self.apply()
+        self.assertEqual(self.exporter.gamelist.read_bytes(), edited)
+        self.assertTrue(self.exporter.pending.exists())
+
+    def test_malformed_recovery_record_reports_invalid_transaction(self):
+        self.exporter.state.mkdir()
+        for value in (None, {}, [None], [123, None]):
+            self.exporter.pending.write_text(json.dumps({
+                "version": 1, "before": value, "after": [None, None]}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Invalid transaction"):
+                self.exporter.recover()
+            self.assertTrue(self.exporter.pending.exists())
+
     def test_recovery_and_rollback_do_not_overwrite_later_frontend_edits(self):
         result = self.apply()
         self.edit(lambda node: ET.SubElement(node, "favorite").__setattr__("text", "true"))
@@ -301,6 +465,14 @@ class RetroBatExportTests(unittest.TestCase):
         self.game.launch_path = self.root
         with self.assertRaises(ValueError):
             self.exporter.preview([self.game])
+
+    def test_truncated_jpeg_body_fails_before_writing(self):
+        output = BytesIO()
+        Image.new("RGB", (8, 8), "blue").save(output, "JPEG")
+        self.game.media["image"] = output.getvalue()[:-10]
+        with self.assertRaises(OSError):
+            self.exporter.preview([self.game])
+        self.assertFalse(self.exporter.state.exists())
 
     def test_stale_media_and_missing_rows_are_not_deleted(self):
         self.apply()
@@ -330,11 +502,32 @@ class RetroBatExportTests(unittest.TestCase):
         self.assertEqual(export.relative_rom_path(
             PureWindowsPath("//server/roms/psx"), PureWindowsPath("//server/roms/psx/Game.cue")),
             "./Game.cue")
+        self.assertEqual(export.relative_rom_path(
+            PureWindowsPath("D:/Custom ROMs/psx"),
+            PureWindowsPath("//?/D:/Custom ROMs/psx/Game.cue")), "./Game.cue")
+        self.assertEqual(export.relative_rom_path(
+            PureWindowsPath("//?/UNC/server/roms/psx"),
+            PureWindowsPath("//server/roms/psx/Game.cue")), "./Game.cue")
+        long_name = "/".join(["Long Directory"] * 30) + "/Game.cue"
+        self.assertEqual(export.relative_rom_path(
+            PureWindowsPath("D:/ROMs"), PureWindowsPath("D:/ROMs/" + long_name)),
+            "./" + long_name)
         for outside in ("E:/Custom ROMs/日本/psx/Game.cue",
                         "D:/Custom ROMs/日本/psx/../Other.cue"):
             with self.assertRaises(ValueError):
                 export.relative_rom_path(PureWindowsPath("D:/Custom ROMs/日本/psx"),
                                          PureWindowsPath(outside))
+
+    def test_windows_reserved_names_and_ambiguous_drive_relative_paths_fail(self):
+        for name in ("CON.cue", "COM1.zip", "LPT1.cue", "Game. ", "Game:stream.cue"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                export.relative_rom_path(PureWindowsPath("D:/ROMs"),
+                                         PureWindowsPath("D:/ROMs") / name)
+        for path in ("D:Game.cue", "/Game.cue"):
+            self.exporter.gamelist.write_text(
+                f"<gameList><game><path>{path}</path></game></gameList>", encoding="utf-8")
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self.exporter.preview([self.game])
 
 
 if __name__ == "__main__":

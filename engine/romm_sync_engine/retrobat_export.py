@@ -40,7 +40,7 @@ def _xml_text(value):
                 0xE000 <= ord(c) <= 0xFFFD or 0x10000 <= ord(c) <= 0x10FFFF)
            for c in value):
         raise ValueError("Text contains a character forbidden in XML 1.0")
-    return value
+    return value.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def metadata_fields(rom):
@@ -75,20 +75,36 @@ def metadata_fields(rom):
     if players is not None:
         result["players"] = str(players).strip()
     result = {key: str(value) for key, value in result.items() if value is not None}
-    for value in result.values():
-        _xml_text(value)
-    return result
+    return {key: _xml_text(value) for key, value in result.items()}
+
+
+def _windows_path(path):
+    value = str(path).replace("\\", "/")
+    if value.casefold().startswith("//?/unc/"):
+        value = "//" + value[8:]
+    elif value.startswith("//?/"):
+        value = value[4:]
+    return PureWindowsPath(value)
 
 
 def relative_rom_path(root, path):
     """Windows lexical contract is also testable on a non-Windows host."""
     if isinstance(root, PureWindowsPath) and not isinstance(root, Path):
-        root, path = PureWindowsPath(root), PureWindowsPath(path)
+        root, path = _windows_path(root), _windows_path(path)
     else:
         root, path = Path(root).resolve(), Path(path).resolve()
+        if os.name == "nt":
+            root, path = _windows_path(root), _windows_path(path)
     relative = path.relative_to(root)
     if not relative.parts or any(p in (".", "..") for p in relative.parts):
         raise ValueError("ROM entry point must be inside the effective system path")
+    for part in relative.parts:
+        stem = part.split(".", 1)[0].rstrip(" ").casefold()
+        if (part.endswith((" ", ".")) or any(c in '<>:"|?*' or ord(c) < 32 for c in part)
+                or stem in ("con", "prn", "aux", "nul")
+                or (stem[:3] in ("com", "lpt") and stem[3:] in "123456789\u00b9\u00b2\u00b3"
+                    and len(stem) == 4)):
+            raise ValueError("ROM entry point contains a Windows-reserved filename")
     return _xml_text("./" + relative.as_posix())
 
 
@@ -161,7 +177,7 @@ class RetroBatExporter:
         if old_xml is None:
             tree = ET.Element("gameList")
         else:
-            parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
+            parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True, insert_pis=True))
             tree = ET.fromstring(old_xml, parser=parser)
             if tree.tag != "gameList":
                 raise ValueError("Not a RetroBat gameList")
@@ -185,7 +201,7 @@ class RetroBatExporter:
                 if key in by_path:
                     raise ExportConflict(f"Duplicate frontend path: {path}")
                 by_path[key] = node
-        changes, preserved, media_files = [], [], {}
+        changes, preserved, media_files, media_state = [], [], {}, {}
         seen_ids, seen_paths = set(), set()
         for game in games:
             if type(game.rom_id) is not int or game.rom_id <= 0:
@@ -223,27 +239,46 @@ class RetroBatExporter:
                 by_path[key] = node
                 changes.append({"rom_id": game.rom_id, "field": "path", "value": relative})
             desired = metadata_fields(game.metadata)
-            # Immutable media names avoid overwriting art the user replaced.
+            desired_media = {}
             for media_field, data in game.media.items():
                 if media_field not in ("image", "thumbnail", "marquee"):
                     raise ValueError(f"Unsupported RetroBat media field: {media_field}")
-                with Image.open(BytesIO(data)) as image:
-                    image.verify()
-                    extension = {"PNG": "png", "JPEG": "jpg"}.get(image.format)
+                try:
+                    with Image.open(BytesIO(data)) as image:
+                        image.verify()
+                        extension = {"PNG": "png", "JPEG": "jpg"}.get(image.format)
+                    with Image.open(BytesIO(data)) as image:
+                        image.load()
+                except Image.DecompressionBombError as error:
+                    raise ValueError("RetroBat media exceeds the safe image size") from error
                 if extension is None:
                     raise ValueError("RetroBat media must be a complete PNG or JPEG")
                 digest = hashlib.sha256(data).hexdigest()
                 name = f"{self.source}-{game.rom_id}-{media_field}-{digest}.{extension}"
                 desired[media_field] = f"./.ludo-retrobat/media/{name}"
-                media_files[name] = data
+                desired_media[media_field] = (name, data)
             managed = dict(previous.get("fields", {}))
             protected = set(previous.get("protected", []))
             for tag, value in desired.items():
                 elements = node.findall(tag)
                 current = elements[0].text or "" if len(elements) == 1 else None
                 owned = tag in managed and current == managed[tag]
+                modified_media = False
+                if owned and tag in ("image", "thumbnail", "marquee"):
+                    managed_path = managed[tag]
+                    name = managed_path.removeprefix("./.ludo-retrobat/media/")
+                    prefix = f"{self.source}-{game.rom_id}-{tag}-"
+                    digest, separator, extension = name.removeprefix(prefix).rpartition(".")
+                    if (managed_path != f"./.ludo-retrobat/media/{name}" or
+                            not name.startswith(prefix) or not separator or
+                            extension not in ("png", "jpg") or len(digest) != 64 or
+                            any(c not in "0123456789abcdef" for c in digest)):
+                        raise ValueError("Invalid managed media path")
+                    existing = _read(self.state / "media" / name)
+                    media_state[name] = None if existing is None else hashlib.sha256(existing).hexdigest()
+                    modified_media = media_state[name] != digest
                 if (tag in protected or len(elements) > 1 or (elements and not owned)
-                        or (tag in managed and not elements)):
+                        or (tag in managed and not elements) or modified_media):
                     preserved.append({"rom_id": game.rom_id, "field": tag})
                     managed.pop(tag, None)
                     protected.add(tag)
@@ -253,6 +288,13 @@ class RetroBatExporter:
                     element.text = value
                     changes.append({"rom_id": game.rom_id, "field": tag, "value": value})
                 managed[tag] = value
+                if tag in desired_media:
+                    name, data = desired_media[tag]
+                    existing = _read(self.state / "media" / name)
+                    if existing is not None and existing != data:
+                        raise ExportConflict(f"User-modified managed media: {name}")
+                    media_state[name] = None if existing is None else hashlib.sha256(existing).hexdigest()
+                    media_files[name] = data
             entries[identity] = {"path": relative, "fields": managed,
                                  "protected": sorted(protected)}
         new_xml = (ET.tostring(tree, encoding="utf-8", xml_declaration=True)
@@ -264,7 +306,7 @@ class RetroBatExporter:
         token = hashlib.sha256(_json([_encode(old_xml), _encode(old_ledger),
                                      _encode(new_xml), _encode(new_ledger),
                                      {k: hashlib.sha256(v).hexdigest()
-                                      for k, v in media_files.items()}])).hexdigest()
+                                      for k, v in media_files.items()}, media_state])).hexdigest()
         return {"token": token, "changes": changes, "preserved": preserved,
                 "old": [old_xml, old_ledger], "new": [new_xml, new_ledger],
                 "media": media_files}
@@ -276,7 +318,9 @@ class RetroBatExporter:
         if normalized.startswith("/") and os.name != "nt":
             return relative_rom_path(self.root, Path(normalized)).casefold()
         if PureWindowsPath(normalized).is_absolute():
-            return relative_rom_path(PureWindowsPath(str(self.root)), normalized).casefold()
+            return relative_rom_path(_windows_path(self.root), normalized).casefold()
+        if PureWindowsPath(normalized).drive or PureWindowsPath(normalized).root:
+            raise ValueError(f"Ambiguous frontend path: {path}")
         parts = normalized.removeprefix("./").split("/")
         if any(part in ("", ".", "..") for part in parts):
             raise ValueError(f"Unsafe frontend path: {path}")
@@ -325,9 +369,10 @@ class RetroBatExporter:
             backup = uuid.uuid4().hex
             _atomic(backups / f"{backup}.json", _json(record))
             _atomic(self.pending, _json(record))
-            # Keep the journal on any failure, including a process interruption.
-            # Recovery never overwrites bytes outside the recorded transaction.
-            for path, data in zip((self.gamelist, self.ledger), plan["new"]):
+            self._require_closed()
+            for path, old, data in zip((self.gamelist, self.ledger), plan["old"], plan["new"]):
+                if _read(path) != old:
+                    raise ExportConflict("Frontend wrote during export; journal retained")
                 if data is not None:
                     _atomic(path, data)
             self.pending.unlink()
@@ -349,10 +394,13 @@ class RetroBatExporter:
             record = json.loads(journal.read_bytes())
             if not isinstance(record, dict) or record.get("version") != 1:
                 raise ValueError("Unsupported transaction version")
+            for key in ("before", "after"):
+                values = record.get(key)
+                if (not isinstance(values, list) or len(values) != 2 or
+                        any(value is not None and not isinstance(value, str) for value in values)):
+                    raise ValueError("Invalid transaction")
             before, after = [list(map(_decode, record[key])) for key in ("before", "after")]
             paths = (self.gamelist, self.ledger)
-            if len(before) != 2 or len(after) != 2:
-                raise ValueError("Invalid transaction")
             current = list(map(_read, paths))
             if backup and current != after:
                 raise ExportConflict("Rollback would overwrite later frontend/export changes")
@@ -361,7 +409,9 @@ class RetroBatExporter:
             self._require_closed()
             if backup is not None:
                 _atomic(self.pending, _json(record))
-            for path, data in zip(paths, before):
+            for path, expected, data in zip(paths, current, before):
+                if _read(path) != expected:
+                    raise ExportConflict("Frontend wrote during recovery; journal retained")
                 if data is None:
                     path.unlink(missing_ok=True)
                 else:
