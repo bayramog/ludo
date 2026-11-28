@@ -30,7 +30,7 @@ AtariVox/SaveKey instead share `atarivox_eeprom.dat` / `savekey_eeprom.dat`
 Those formats, whole NVRAM and even a CTY name colliding with either shared
 filename are explicitly refused, regardless of an exclusive flag.
 
-The existing `file_adapter` requires exact `7.0` versions, the caller-evidenced
+The existing `native_file_adapter` requires exact `7.0` versions, the caller-evidenced
 effective `native_name` (including multicart suffix), and exclusive ownership.
 It never infers a cartridge property/type from a ROM basename. Property/type
 collection, actual binary/hash and RomM binding remain unwired; this is a fixture

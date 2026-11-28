@@ -42,7 +42,7 @@ instead of silently accepting an effective section the emulator did not read.
 
 | Acceptance item | Status | Evidence / remaining work |
 | --- | --- | --- |
-| Executable/version, effective config, game identity and RomM mapping, every variant | automated-only | Both systems resolve actual config through `retrobat_saves.file_adapter`; exact installation/member/native versions are required. Installed binary hash/version and actual RomM platform/file mapping remain open. |
+| Executable/version, effective config, game identity and RomM mapping, every variant | automated-only | Both systems resolve actual config through `retrobat_saves.native_file_adapter`; exact installation/member/native versions are required. Installed binary hash/version and actual RomM platform/file mapping remain open. |
 | Discover/upload/restore owned saves without unrelated data | automated-only | Existing `FileSaveAdapter` discovers, packs and restores one `.srm`; explicit exclusive basename ownership is mandatory. Colliding library names/shared storage have no default fallback. Network upload and backend runtime wiring remain open. |
 | State slots, compression and version compatibility | automated-only | Every slot 0-99 is exercised for both systems; invalid/auto slots refused. Opaque bytes survive envelope packing unchanged; different native/core versions and OS are refused. Native codec/load compatibility remains open; no N/A claim. |
 | Windows round trips, active-process rejection, offline recovery, Linux transfer | open | Callback-active rejection and failed replacement retaining original/backup are fixture evidence only. Windows ownership detection, offline/backend behavior, actual loading and Linux transfer remain untested. |
