@@ -17,6 +17,26 @@ BACKEND = Path(__file__).resolve().parents[1] / 'backend'
 
 
 class WindowsProcesses(unittest.TestCase):
+    def test_explicit_installer_breakaway_survives_owner_exit(self):
+        with subprocess.Popen([sys.executable, __file__, 'owner', 'installer'],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+            installer = None
+            try:
+                lines = queue.Queue()
+                threading.Thread(target=lambda: lines.put(proc.stdout.readline()),
+                                 daemon=True).start()
+                installer = psutil.Process(int(lines.get(timeout=8)))
+                proc.stdin.write('Q')
+                proc.stdin.flush()
+                self.assertEqual(proc.wait(14), 0)
+                self.assertTrue(installer.is_running())
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                if installer is not None and installer.is_running():
+                    installer.terminate()
+                    installer.wait(5)
+
     def test_owner_exit(self):
         # A sibling with a real emulator basename must remain observable and
         # alive through both a graceful owner stop and a hard termination.
@@ -81,6 +101,12 @@ def fixture_process(role):
         sys.path.insert(0, str(BACKEND))
         from windows_lifetime import watch_owner
         stopping = watch_owner()
+        if sys.argv[2] == 'installer':
+            installer = subprocess.Popen([sys.executable, __file__, 'leaf'],
+                                         creationflags=subprocess.CREATE_BREAKAWAY_FROM_JOB)
+            print(installer.pid, flush=True)
+            stopping.wait()
+            return
         middle = subprocess.Popen([sys.executable, __file__, 'middle'], stdout=subprocess.PIPE)
         print(middle.pid, middle.stdout.readline().decode().strip(), flush=True)
         stopping.wait()

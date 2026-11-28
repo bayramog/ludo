@@ -232,32 +232,32 @@ def test_linux_launcher_is_not_redirected(installation, monkeypatch):
         retrobat.RetroBatLauncher(root).launch(context)
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Native Windows executable/CRT argv evidence")
-@pytest.mark.parametrize("kind", ["file", "playlist", "directory"])
-def test_native_windows_executable_argv(installation, monkeypatch, tmp_path, kind):
-    root, context = installation
-    if kind != "file":
-        target = Path(context.rom).parent / "Directory öğ & %PATH%"
-        target.mkdir()
-        if kind == "playlist":
-            target = target / "Game discs öğ.m3u"
-            target.write_text("Disc 1.cue\nDisc 2.cue\n", encoding="utf-8")
-        context = replace(context, rom=str(target),
-                          system="psx" if kind == "playlist" else "ps3",
-                          emulator="duckstation" if kind == "playlist" else "rpcs3", core="")
-    compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
-    executable = root / "emulationstation" / "emulatorLauncher.exe"
-    subprocess.run([str(compiler), "/nologo", f"/out:{executable}",
-                    str(FIXTURES / "LauncherProbe.cs")], check=True, capture_output=True)
-    probe = tmp_path / "native-argv.txt"
-    monkeypatch.setenv("LUDO_RETROBAT_PROBE", str(probe))
-    launcher = retrobat.RetroBatLauncher(root)
-    status = wait_for_exit(launcher, launcher.launch(context)["launch_id"])
-    lines = [base64.b64decode(line).decode("utf-8")
-             for line in probe.read_text(encoding="utf-8").splitlines()]
-    assert lines == [str(root / "emulationstation"),
-                     *retrobat.build_launch_command(root, context).argv[1:]]
-    assert status["success"] and status["exit_code"] == 0
+if sys.platform == "win32":
+    @pytest.mark.parametrize("kind", ["file", "playlist", "directory"])
+    def test_native_windows_executable_argv(installation, monkeypatch, tmp_path, kind):
+        root, context = installation
+        if kind != "file":
+            target = Path(context.rom).parent / "Directory öğ & %PATH%"
+            target.mkdir()
+            if kind == "playlist":
+                target = target / "Game discs öğ.m3u"
+                target.write_text("Disc 1.cue\nDisc 2.cue\n", encoding="utf-8")
+            context = replace(context, rom=str(target),
+                              system="psx" if kind == "playlist" else "ps3",
+                              emulator="duckstation" if kind == "playlist" else "rpcs3", core="")
+        compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+        executable = root / "emulationstation" / "emulatorLauncher.exe"
+        subprocess.run([str(compiler), "/nologo", f"/out:{executable}",
+                        str(FIXTURES / "LauncherProbe.cs")], check=True, capture_output=True)
+        probe = tmp_path / "native-argv.txt"
+        monkeypatch.setenv("LUDO_RETROBAT_PROBE", str(probe))
+        launcher = retrobat.RetroBatLauncher(root)
+        status = wait_for_exit(launcher, launcher.launch(context)["launch_id"])
+        lines = [base64.b64decode(line).decode("utf-8")
+                 for line in probe.read_text(encoding="utf-8").splitlines()]
+        assert lines == [str(root / "emulationstation"),
+                         *retrobat.build_launch_command(root, context).argv[1:]]
+        assert status["success"] and status["exit_code"] == 0
 
 
 @pytest.fixture

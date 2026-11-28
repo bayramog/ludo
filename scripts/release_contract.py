@@ -13,8 +13,8 @@ SUFFIXES = (
     "-decky.zip",
     "-x86_64.AppImage",
     "-aarch64.AppImage",
-    "-windows-x64-setup.exe",
-    "-windows-x64.zip",
+    "-win-x64-setup.exe",
+    "-win-x64-portable.zip",
 )
 
 VERSION_PATTERN = (

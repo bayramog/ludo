@@ -330,33 +330,33 @@ class RetroBatExportTests(unittest.TestCase):
         self.assertFalse(self.exporter.pending.exists())
         self.apply()
 
-    @unittest.skipUnless(os.name == "nt", "native Windows sharing violation")
-    def test_native_windows_open_gamelist_refuses_replace_and_recovers(self):
-        import ctypes
-        from ctypes import wintypes
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        create = kernel.CreateFileW
-        create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
-                           ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
-        create.restype = wintypes.HANDLE
-        close = kernel.CloseHandle
-        close.argtypes = [wintypes.HANDLE]
-        close.restype = wintypes.BOOL
-        original = b"<gameList><!--Windows open file--></gameList>"
-        self.exporter.gamelist.write_bytes(original)
-        handle = create(str(self.exporter.gamelist), 0x80000000, 3, None, 3, 0x80, None)
-        if handle == ctypes.c_void_p(-1).value:
-            raise ctypes.WinError(ctypes.get_last_error())
-        try:
-            with self.assertRaises(PermissionError):
-                self.apply()
+    if os.name == "nt":
+        def test_native_windows_open_gamelist_refuses_replace_and_recovers(self):
+            import ctypes
+            from ctypes import wintypes
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            create = kernel.CreateFileW
+            create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                               ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+            create.restype = wintypes.HANDLE
+            close = kernel.CloseHandle
+            close.argtypes = [wintypes.HANDLE]
+            close.restype = wintypes.BOOL
+            original = b"<gameList><!--Windows open file--></gameList>"
+            self.exporter.gamelist.write_bytes(original)
+            handle = create(str(self.exporter.gamelist), 0x80000000, 3, None, 3, 0x80, None)
+            if handle == ctypes.c_void_p(-1).value:
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                with self.assertRaises(PermissionError):
+                    self.apply()
+                self.assertEqual(self.exporter.gamelist.read_bytes(), original)
+                self.assertTrue(self.exporter.pending.exists())
+            finally:
+                self.assertTrue(close(handle))
+            self.exporter.recover()
             self.assertEqual(self.exporter.gamelist.read_bytes(), original)
-            self.assertTrue(self.exporter.pending.exists())
-        finally:
-            self.assertTrue(close(handle))
-        self.exporter.recover()
-        self.assertEqual(self.exporter.gamelist.read_bytes(), original)
-        self.apply()
+            self.apply()
 
     def test_interrupted_rollback_can_resume_from_pending_journal(self):
         result = self.apply()

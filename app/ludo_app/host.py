@@ -18,8 +18,8 @@ import re
 RELEASE_REPOSITORY = "bayramog/ludo"
 UPDATE_SUFFIXES = {
     "decky": "-decky.zip",
-    "windows-installer": "-windows-x64-setup.exe",
-    "manual": "-windows-x64-portable.zip",
+    "windows-installer": "-win-x64-setup.exe",
+    "manual": "-win-x64-portable.zip",
 }
 
 

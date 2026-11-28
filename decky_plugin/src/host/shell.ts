@@ -17,6 +17,7 @@ import type {
   HostEvents,
   HostKeyboard,
   HostShell,
+  HostUpdates,
   LaunchSpec,
 } from "./contract";
 
@@ -138,6 +139,71 @@ const events: HostEvents = {
   },
 };
 
+type LoaderListener = (...args: unknown[]) => void;
+type LoaderBackend = {
+  call(route: string, ...args: string[]): Promise<unknown>;
+  eventListeners: Map<string, Set<LoaderListener>>;
+  addEventListener(event: string, listener: LoaderListener): void;
+  removeEventListener(event: string, listener: LoaderListener): void;
+};
+
+const updates: HostUpdates = {
+  async installPlugin(url, version, hooks) {
+    const backend = (window as Window & { DeckyBackend?: LoaderBackend }).DeckyBackend;
+    if (!url || !backend?.call || !backend.eventListeners?.get) return false;
+    const prompt = "loader/add_plugin_install_prompt";
+    const saved = Array.from(backend.eventListeners.get(prompt) ?? []);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let restorePrompt = () => {};
+    let onPrompt: LoaderListener = () => {};
+    let onInfo: LoaderListener = () => {};
+    let onFinish: LoaderListener = () => {};
+    try {
+      return await new Promise<boolean>((resolve, reject) => {
+        let promptRestored = false;
+        restorePrompt = () => {
+          if (promptRestored) return;
+          promptRestored = true;
+          backend.removeEventListener(prompt, onPrompt);
+          for (const listener of saved) backend.addEventListener(prompt, listener);
+        };
+        onPrompt = (...args) => {
+          const [name, , requestId] = args;
+          if (name !== "Ludo") {
+            for (const listener of saved) listener(...args);
+            return;
+          }
+          restorePrompt();
+          if (typeof requestId !== "string") {
+            reject(new Error("Invalid loader install request"));
+            return;
+          }
+          backend.call("utilities/confirm_plugin_install", requestId).catch(reject);
+        };
+        onInfo = (percent) => {
+          if (typeof percent === "number") hooks.progress(Math.max(0, Math.min(100, Math.round(percent))));
+        };
+        onFinish = (name) => {
+          if (name === "Ludo") resolve(true);
+        };
+        backend.eventListeners.get(prompt)?.clear();
+        backend.addEventListener(prompt, onPrompt);
+        backend.addEventListener("loader/plugin_download_info", onInfo);
+        backend.addEventListener("loader/plugin_download_finish", onFinish);
+        timer = setTimeout(() => reject(new Error("Install timed out — check Decky before retrying")), 90000);
+        hooks.beforeReload();
+        backend.call("utilities/install_plugin", url, "Ludo", version, "").catch(reject);
+      });
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      restorePrompt();
+      backend.removeEventListener(prompt, onPrompt);
+      backend.removeEventListener("loader/plugin_download_info", onInfo);
+      backend.removeEventListener("loader/plugin_download_finish", onFinish);
+    }
+  },
+};
+
 export const host: HostShell = {
   name: "decky",
   capabilities,
@@ -146,5 +212,6 @@ export const host: HostShell = {
   launcher,
   focus,
   events,
+  updates,
   uiDocument: () => gamepadUIDocument() ?? document,
 };
