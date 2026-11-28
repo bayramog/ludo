@@ -3,9 +3,12 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
 import sys
+import tempfile
 from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -30,6 +33,45 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def object_fields(value, required, optional=(), name="record"):
+    require(isinstance(value, dict), f"{name} must be an object")
+    require(set(required) <= set(value) <= set(required) | set(optional),
+            f"Missing or unknown {name} fields")
+
+
+def parse_json(content):
+    def unique_keys(pairs):
+        result = {}
+        for key, value in pairs:
+            require(key not in result, f"Duplicate JSON key: {key}")
+            result[key] = value
+        return result
+
+    return json.loads(content, object_pairs_hook=unique_keys)
+
+
+def load_json(path):
+    return parse_json(path.read_text(encoding="utf-8"))
+
+
+def inventory_digest(raw):
+    # Git's Windows checkout may change LF to CRLF, but not inventory content.
+    return hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest()
+
+
+def write_generated_file(path, content):
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
+                                         dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(content)
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def variants(matrix):
     result = {}
     for row in matrix["systems"]:
@@ -48,6 +90,26 @@ def variants(matrix):
 
 def validate_inventory(matrix, tracking):
     require(matrix["schema_version"] == 1, "Unsupported inventory schema")
+    require(tracking["schema_version"] == 1 and tracking["repository"] == "bayramog/ludo",
+            "Unsupported issue receipts")
+    require(isinstance(matrix["systems"], list) and matrix["systems"],
+            "Inventory needs system rows")
+    require(isinstance(tracking["issues"], dict), "Issue receipts must be an object")
+    for row in matrix["systems"]:
+        require(isinstance(row, dict) and isinstance(row.get("id"), str) and row["id"],
+                "Inventory row needs an ID")
+        require(isinstance(row.get("backends"), list),
+                f"Inventory backends must be a list: {row['id']}")
+        for backend in row["backends"]:
+            require(isinstance(backend, dict) and
+                    isinstance(backend.get("emulator"), str) and backend["emulator"] and
+                    isinstance(backend.get("cores"), list) and
+                    all(isinstance(core, str) and core for core in backend["cores"]) and
+                    isinstance(backend.get("tracking_ids"), list) and
+                    all(isinstance(key, str) for key in backend["tracking_ids"]),
+                    f"Invalid inventory backend: {row['id']}")
+            require(backend["emulator"] != "libretro" or backend["cores"] or
+                    row["scope"] == "excluded", f"Included libretro backend needs cores: {row['id']}")
     ids = [row["id"] for row in matrix["systems"]]
     require(len(ids) == len(set(ids)), "Duplicate inventory row ID")
     for row in matrix["systems"]:
@@ -61,9 +123,14 @@ def validate_inventory(matrix, tracking):
                 f"Invalid issue receipt: {issue}")
     recorded = {key for key in tracking["issues"] if key.startswith(("EMU-", "CORE-"))}
     require(recorded == set(variants(matrix).values()), "Inventory/issue coverage differs")
+    numbers = [tracking["issues"][key]["number"] for key in recorded]
+    require(all(type(number) is int and number > 0 for number in numbers) and
+            len(numbers) == len(set(numbers)), "Invalid or duplicate EMU/CORE issue numbers")
 
 
 def audit(matrix, ledger):
+    object_fields(ledger, ("schema_version", "target_commit", "rows", "variants", "flows", "evidence"),
+                  ("inventory_sha256",), "ledger")
     require(ledger["schema_version"] == 1, "Unsupported evidence schema")
     commit = ledger["target_commit"]
     require(commit is None or isinstance(commit, str) and SHA.fullmatch(commit),
@@ -85,9 +152,14 @@ def audit(matrix, ledger):
                          for capability in ("save", "savestate", "launch-sync")}
     allowed_subjects |= {f"flow:{key}" for key in FLOWS}
     for name, proof in evidence.items():
-        require(proof["kind"] in {"live", "automated", "authoritative"},
+        require(isinstance(name, str) and re.fullmatch(r"[\w./:-]+", name),
+                "Evidence ID must not contain Markdown or whitespace")
+        object_fields(proof, ("kind", "result", "commit", "os", "procedure",
+                              "versions", "subjects", "artifacts"), name=f"evidence {name}")
+        require(isinstance(proof["kind"], str) and proof["kind"] in {"live", "automated", "authoritative"},
                 f"Unknown evidence kind: {name}")
-        require(proof["result"] in {"pass", "fail"}, f"Unknown evidence result: {name}")
+        require(isinstance(proof["result"], str) and proof["result"] in {"pass", "fail"},
+                f"Unknown evidence result: {name}")
         require(isinstance(proof["commit"], str) and SHA.fullmatch(proof["commit"]),
                 f"Evidence needs a full commit SHA: {name}")
         require(all(isinstance(proof[field], str) and proof[field].strip()
@@ -98,26 +170,31 @@ def audit(matrix, ledger):
                 all(isinstance(v, str) and v.strip() for v in versions.values()),
                 f"Evidence needs runtime/emulator versions: {name}")
         require(isinstance(proof["subjects"], list) and proof["subjects"] and
+                all(isinstance(subject, str) for subject in proof["subjects"]) and
                 set(proof["subjects"]) <= allowed_subjects, f"Unknown evidence subject: {name}")
         require(isinstance(proof["artifacts"], list) and proof["artifacts"],
                 f"Evidence needs linked artifacts: {name}")
         for link in proof["artifacts"]:
             require(isinstance(link, str) and urlparse(link).scheme == "https" and
-                    urlparse(link).netloc, f"Evidence needs an HTTPS artifact link: {name}")
+                    urlparse(link).hostname and not urlparse(link).username and
+                    not re.search(r"[\s<>|]", link),
+                    f"Evidence needs an HTTPS artifact link without credentials: {name}")
 
     checks = []
 
     def check(subject, record, os_name, capability=False, mapping=False):
-        require(isinstance(record, dict), f"Invalid record: {subject}")
+        object_fields(record, (), ("status", "evidence", "platform_id") if mapping else
+                      ("status", "evidence"), subject)
         status = record.get("status", "open")
         allowed = {"open", "supported"}
         if capability:
             allowed.add("native-not-applicable")
         if mapping:
             allowed = {"open", "resolved"}
-        require(status in allowed, f"Unknown status for {subject}: {status}")
+        require(isinstance(status, str) and status in allowed,
+                f"Unknown status for {subject}: {status}")
         refs = record.get("evidence", [])
-        require(isinstance(refs, list) and all(ref in evidence for ref in refs),
+        require(isinstance(refs, list) and all(isinstance(ref, str) and ref in evidence for ref in refs),
                 f"Missing evidence reference: {subject}")
         proofs = [evidence[ref] for ref in refs]
         require(all(subject in proof["subjects"] for proof in proofs),
@@ -175,7 +252,7 @@ def render(matrix, tracking, ledger, checks):
         "| --- | --- | --- |",
     ]
     for check in checks:
-        refs = ", ".join(f"[{ref}]({ledger['evidence'][ref]['artifacts'][0]})"
+        refs = ", ".join(f"[{ref}](<{ledger['evidence'][ref]['artifacts'][0]}>)"
                          for ref in check["evidence"])
         status = check["status"] if check["done"] else "open"
         detail = refs if check["done"] else "; ".join(filter(None, (refs, check["reason"])))
@@ -209,27 +286,41 @@ def main():
     parser.add_argument("--report", type=Path, default=ROOT / "docs/windows/acceptance-matrix.md")
     parser.add_argument("--write-report", action="store_true")
     parser.add_argument("--require-complete", action="store_true")
+    parser.add_argument("--expected-commit", help="Frozen integration SHA; defaults to checkout HEAD for the final gate")
     args = parser.parse_args()
     try:
-        raw = (ROOT / "docs/windows/support-matrix.json").read_bytes()
-        matrix = json.loads(raw)
-        tracking = json.loads((ROOT / "docs/windows/tracking.json").read_text(encoding="utf-8"))
-        ledger = json.loads(args.ledger.read_text(encoding="utf-8"))
-        require(ledger["inventory_sha256"] == hashlib.sha256(raw).hexdigest(),
+        inventory = ROOT / "docs/windows/support-matrix.json"
+        raw = inventory.read_bytes()
+        matrix = parse_json(raw)
+        tracking = load_json(ROOT / "docs/windows/tracking.json")
+        ledger = load_json(args.ledger)
+        require(isinstance(ledger, dict) and
+                ledger.get("inventory_sha256") == inventory_digest(raw),
                 "Inventory fingerprint changed; explicitly review and rebind the ledger")
         validate_inventory(matrix, tracking)
         checks = audit(matrix, ledger)
         report = render(matrix, tracking, ledger, checks)
         if args.write_report:
-            args.report.write_text(report, encoding="utf-8")
+            write_generated_file(args.report, report)
         else:
             require(args.report.read_text(encoding="utf-8") == report,
                     "Acceptance report is stale; regenerate with --write-report")
         done = sum(check["done"] for check in checks)
-        print(f"Structural audit passed; acceptance {'COMPLETE' if done == len(checks) else 'OPEN'}: "
+        target_matches = True
+        if args.require_complete:
+            expected_commit = args.expected_commit
+            if expected_commit is None:
+                expected_commit = subprocess.check_output(
+                    ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+            require(SHA.fullmatch(expected_commit), "Expected integration commit must be a full SHA")
+            target_matches = ledger["target_commit"] == expected_commit
+        complete = done == len(checks) and target_matches
+        print(f"Structural audit passed; acceptance {'COMPLETE' if complete else 'OPEN'}: "
               f"{done}/{len(checks)} checks")
-        return 1 if args.require_complete and done != len(checks) else 0
-    except (OSError, ValueError, KeyError, TypeError) as error:
+        if not target_matches:
+            print("Ledger target does not match the expected integration commit")
+        return 1 if args.require_complete and not complete else 0
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         print(f"Acceptance audit failed: {error}", file=sys.stderr)
         return 2
 

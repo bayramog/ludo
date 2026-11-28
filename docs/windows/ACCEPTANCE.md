@@ -9,7 +9,7 @@ Windows support. See [issue status](status/F5-04.md) for current limitations.
 ## Reproduction
 
 The inventory and publication receipts were ported unchanged from
-`feat/windows-baseline` at `b314fd1`. The original generator is retained:
+`feat/windows-baseline` at `b314fd1`. The inventory-only generator is retained:
 
 ```sh
 python scripts/windows/generate-plan.py --source /path/to/retrobat-8.3.1-es_systems.cfg
@@ -17,10 +17,12 @@ python scripts/windows/generate-plan.py --source /path/to/retrobat-8.3.1-es_syst
 
 It rejects any source other than SHA-256
 `ab9ddf3a05cc93d3d1b54f0d47e4e9796c0e3bb226857c45501f0422e5bc476a`.
-It also generates `issue-catalog.json`, which is not needed by this acceptance
-checker. Do not publish or overwrite issue receipts when regenerating.
-The evidence ledger separately fingerprints the exact inventory bytes, so a
-scope change requires deliberate review rather than silently shrinking coverage.
+It writes only `support-matrix.json`, atomically and with UTF-8/LF output; it
+never generates issue-publication data or overwrites issue receipts. Use
+`--output /path/to/inventory.json` to reproduce it without changing the checkout.
+The evidence ledger separately fingerprints inventory bytes after CRLF-to-LF
+normalization, so Windows Git checkout line endings do not invalidate the pin.
+Any content or scope change still requires deliberate review.
 
 ```sh
 .venv/bin/python scripts/windows/test_acceptance.py
@@ -31,8 +33,14 @@ scope change requires deliberate review rather than silently shrinking coverage.
 
 The default audit exits 0 only for structurally valid evidence and a fresh
 report, while explicitly printing `acceptance OPEN` when evidence is missing.
-`--require-complete` exits 1 for outstanding acceptance and 2 for invalid data
-or a stale report. Use it before declaring the program complete; a green
+`--require-complete` also requires the ledger's target to match checkout HEAD,
+or an explicitly reviewed full SHA supplied with `--expected-commit <SHA>`.
+It exits 1 for outstanding acceptance or a mismatched target and 2 for invalid
+data or a stale report. A complete old ledger cannot accept a newer integration
+commit. Keep evidence outside the frozen checkout when collecting proof for that
+SHA, using `--ledger` and `--report`, then archive it without changing the tested
+code. The report summarizes evidence for its recorded target, not other commits.
+Use the final gate before declaring the program complete; a green
 structural CI job is not this final gate. The Windows acceptance workflow offers
 the same explicit `require_complete` dispatch input.
 
@@ -56,8 +64,10 @@ Statuses are `open`, `supported`, or (only for save/savestate)
 `native-not-applicable`. A native N/A needs passing `authoritative` evidence
 showing the emulator/core version itself lacks the feature. An unimplemented
 Ludo adapter, unsupported conversion, unknown format or failed test stays open.
-Mappings use `open` or `resolved`. Unknown statuses, excluded/unknown keys,
-missing references, and evidence for a different variant are rejected.
+Mappings use `open` or `resolved`. Unknown statuses/fields, duplicate JSON keys,
+excluded/unknown keys, missing references, and evidence for a different variant
+are rejected. Evidence IDs may contain letters, digits, `_`, `.`, `/`, `:` and
+`-`, not Markdown or whitespace.
 
 Each evidence record contains `kind` (`live`, `automated`, `authoritative`),
 `result` (`pass`, `fail`), full `commit`, `os`, nonempty `versions` object,

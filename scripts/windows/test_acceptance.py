@@ -1,7 +1,11 @@
 """Fail-closed acceptance contracts, runnable on Windows and POSIX."""
 import copy
+from contextlib import redirect_stdout
+import io
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -9,7 +13,7 @@ from unittest.mock import patch
 import acceptance
 
 COMMIT = "a" * 40
-MATRIX = {"systems": [
+MATRIX = {"schema_version": 1, "systems": [
     {"id": "included", "scope": "included", "backends": [
         {"emulator": "libretro", "cores": ["core"], "tracking_ids": ["CORE-core"]},
         {"emulator": "emu", "cores": ["one", "two"], "tracking_ids": ["EMU-emu"]},
@@ -153,15 +157,173 @@ class AcceptanceTests(unittest.TestCase):
                                    acceptance.audit(matrix, self.ledger))
         self.assertIn("| [CORE-core](https://example.test/core) | 1 | 1 |", report)
 
-    def test_checked_in_inventory_has_all_rows_issues_and_variants(self):
+    def test_inventory_rejects_coverage_loss_and_duplicate_issue_receipts(self):
         root = Path(__file__).resolve().parents[2]
         matrix = json.loads((root / "docs/windows/support-matrix.json").read_text(encoding="utf-8"))
         tracking = json.loads((root / "docs/windows/tracking.json").read_text(encoding="utf-8"))
         acceptance.validate_inventory(matrix, tracking)
-        self.assertEqual(len(matrix["systems"]), 244)
-        self.assertEqual(sum(r["scope"] == "included" for r in matrix["systems"]), 173)
-        self.assertEqual(len(acceptance.variants(matrix)), 613)
-        self.assertEqual(len(set(acceptance.variants(matrix).values())), 217)
+        for mutate in ("duplicate-row", "missing-issue", "empty-libretro", "duplicate-issue-number"):
+            with self.subTest(mutate=mutate):
+                changed_matrix, changed_tracking = copy.deepcopy(matrix), copy.deepcopy(tracking)
+                if mutate == "duplicate-row":
+                    changed_matrix["systems"].append(copy.deepcopy(matrix["systems"][0]))
+                elif mutate == "missing-issue":
+                    del changed_tracking["issues"]["CORE-snes9x"]
+                elif mutate == "empty-libretro":
+                    backend = next(b for r in changed_matrix["systems"] if r["scope"] == "included"
+                                   for b in r["backends"] if b["emulator"] == "libretro")
+                    backend["cores"] = []
+                else:
+                    changed_tracking["issues"]["CORE-snes9x"] = copy.deepcopy(
+                        changed_tracking["issues"]["CORE-mgba"])
+                with self.assertRaises(ValueError):
+                    acceptance.validate_inventory(changed_matrix, changed_tracking)
+
+    def test_malformed_or_unknown_evidence_fields_are_rejected(self):
+        subject = "save:included/emu/one"
+        self.claim(subject)
+        for mutate in ("ledger-typo", "proof-not-object", "proof-typo", "record-typo",
+                       "unhashable-subject", "unhashable-reference", "markdown-id"):
+            with self.subTest(mutate=mutate):
+                ledger = copy.deepcopy(self.ledger)
+                if mutate == "ledger-typo":
+                    ledger["varaints"] = {}
+                elif mutate == "proof-not-object":
+                    ledger["evidence"][subject] = []
+                elif mutate == "proof-typo":
+                    ledger["evidence"][subject]["reslut"] = "fail"
+                elif mutate == "record-typo":
+                    ledger["variants"]["included/emu/one"]["save"]["stats"] = "open"
+                elif mutate == "unhashable-subject":
+                    ledger["evidence"][subject]["subjects"] = [{}]
+                elif mutate == "unhashable-reference":
+                    ledger["variants"]["included/emu/one"]["save"]["evidence"] = [{}]
+                else:
+                    ledger["evidence"]["fake | supported\n"] = ledger["evidence"].pop(subject)
+                with self.assertRaises(ValueError):
+                    acceptance.audit(MATRIX, ledger)
+
+    def test_duplicate_json_keys_cannot_hide_a_recorded_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "ledger.json"
+            path.write_text('{"result": "fail", "result": "pass"}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Duplicate JSON key"):
+                acceptance.load_json(path)
+
+    def test_inventory_fingerprint_survives_crlf_but_not_content_changes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "inventory.json"
+            path.write_bytes(b'{"systems": []}\n')
+            digest = acceptance.inventory_digest(path.read_bytes())
+            path.write_bytes(b'{"systems": []}\r\n')
+            self.assertEqual(acceptance.inventory_digest(path.read_bytes()), digest)
+            path.write_bytes(b'{"systems": [{}]}\r\n')
+            self.assertNotEqual(acceptance.inventory_digest(path.read_bytes()), digest)
+
+    def test_failed_report_replace_preserves_previous_file_and_closes_temporary(self):
+        with tempfile.TemporaryDirectory(prefix="ludo \u00e9 %50 ") as temp:
+            path = Path(temp) / "report.md"
+            path.write_text("previous", encoding="utf-8")
+            with patch("acceptance.os.replace", side_effect=PermissionError("sharing violation")):
+                with self.assertRaises(PermissionError):
+                    acceptance.write_generated_file(path, "replacement\n")
+            self.assertEqual(path.read_text(encoding="utf-8"), "previous")
+            self.assertEqual(list(Path(temp).iterdir()), [path])
+            with self.assertRaises(UnicodeEncodeError):
+                acceptance.write_generated_file(path, "invalid surrogate \ud800")
+            self.assertEqual(path.read_text(encoding="utf-8"), "previous")
+            self.assertEqual(list(Path(temp).iterdir()), [path])
+            acceptance.write_generated_file(path, "replacement\n")
+            self.assertEqual(path.read_bytes(), b"replacement\n")
+
+    def test_cli_accepts_crlf_checkout_in_unicode_spaced_path_and_writes_lf(self):
+        with tempfile.TemporaryDirectory(prefix="ludo \u00e9 %50 ") as temp:
+            root = Path(temp)
+            docs = root / "docs/windows"
+            docs.mkdir(parents=True)
+            for name in ("support-matrix.json", "tracking.json", "acceptance-evidence.json",
+                         "acceptance-matrix.md"):
+                raw = (acceptance.ROOT / "docs/windows" / name).read_bytes()
+                (docs / name).write_bytes(raw.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+            with patch("acceptance.ROOT", root):
+                with patch("sys.argv", ["acceptance"]):
+                    self.assertEqual(acceptance.main(), 0)
+                with patch("sys.argv", ["acceptance", "--write-report"]):
+                    self.assertEqual(acceptance.main(), 0)
+            self.assertNotIn(b"\r\n", (docs / "acceptance-matrix.md").read_bytes())
+
+    def test_concurrent_inventory_rebind_cannot_accept_a_different_loaded_snapshot(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            docs = root / "docs/windows"
+            docs.mkdir(parents=True)
+            for name in ("support-matrix.json", "tracking.json", "acceptance-evidence.json",
+                         "acceptance-matrix.md"):
+                (docs / name).write_bytes((acceptance.ROOT / "docs/windows" / name).read_bytes())
+            load_json = acceptance.load_json
+
+            def rebind_during_read(path):
+                ledger = load_json(path)
+                if path.name == "acceptance-evidence.json":
+                    inventory = docs / "support-matrix.json"
+                    changed = load_json(inventory)
+                    changed["systems"] = [row for row in changed["systems"] if row["id"] != "snes"]
+                    inventory.write_text(json.dumps(changed), encoding="utf-8")
+                    ledger["inventory_sha256"] = acceptance.inventory_digest(inventory.read_bytes())
+                return ledger
+
+            with patch("acceptance.ROOT", root), patch("sys.argv", ["acceptance"]), \
+                    patch("acceptance.load_json", side_effect=rebind_during_read):
+                self.assertEqual(acceptance.main(), 2)
+
+    def test_final_gate_rejects_a_complete_ledger_for_another_integration_commit(self):
+        for check in acceptance.audit(MATRIX, self.ledger):
+            subject = check["subject"]
+            if subject.startswith("mapping:"):
+                self.claim(subject, kind="authoritative", status="resolved")
+            else:
+                self.claim(subject, os_name=acceptance.FLOWS.get(
+                    subject.removeprefix("flow:"), "Windows 11 x64"))
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            docs = root / "docs/windows"
+            docs.mkdir(parents=True)
+            matrix = copy.deepcopy(MATRIX)
+            matrix["systems"][1]["scope_reason"] = "Fixture exclusion"
+            tracking = {"schema_version": 1, "repository": "bayramog/ludo", "issues": {
+                "CORE-core": {"number": 1, "url": "https://github.com/bayramog/ludo/issues/1"},
+                "EMU-emu": {"number": 2, "url": "https://github.com/bayramog/ludo/issues/2"},
+            }}
+            for name, value in (("support-matrix", matrix), ("tracking", tracking)):
+                (docs / f"{name}.json").write_text(json.dumps(value), encoding="utf-8")
+            self.ledger["inventory_sha256"] = acceptance.inventory_digest(
+                (docs / "support-matrix.json").read_bytes())
+            ledger = docs / "acceptance-evidence.json"
+            ledger.write_text(json.dumps(self.ledger), encoding="utf-8")
+            report = docs / "report.md"
+            base_args = ["acceptance", "--ledger", str(ledger), "--report", str(report)]
+            with patch("acceptance.ROOT", root):
+                with patch("sys.argv", base_args + ["--write-report"]):
+                    self.assertEqual(acceptance.main(), 0)
+                for commit, result in ((COMMIT, 0), ("b" * 40, 1)):
+                    with patch("sys.argv", base_args + ["--require-complete", "--expected-commit", commit]):
+                        output = io.StringIO()
+                        with redirect_stdout(output):
+                            self.assertEqual(acceptance.main(), result)
+                        if result:
+                            self.assertNotIn("acceptance COMPLETE", output.getvalue())
+
+    def test_generator_rejects_changed_source_without_overwriting_inventory(self):
+        script = Path(__file__).with_name("generate-plan.py")
+        with tempfile.TemporaryDirectory(prefix="ludo \u00e9 %50 ") as temp:
+            source, output = Path(temp) / "source.cfg", Path(temp) / "inventory.json"
+            source.write_text("<systemList/>", encoding="utf-8")
+            output.write_text("previous inventory", encoding="utf-8")
+            result = subprocess.run([sys.executable, str(script), "--source", str(source),
+                                     "--output", str(output)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("Source differs", result.stderr)
+            self.assertEqual(output.read_text(encoding="utf-8"), "previous inventory")
 
     def test_cli_stale_report_and_final_gate_exit_codes(self):
         with tempfile.TemporaryDirectory(prefix="ludo acceptance %50 ") as temp:
