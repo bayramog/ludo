@@ -2038,7 +2038,8 @@ Each standalone backend core and each libretro core is checked separately.
 ## EMU/CORE issue coverage
 
 An issue is accepted only when every associated included variant passes
-save, savestate (or authoritative native N/A) and live launch/sync checks.
+its RomM mapping, save, savestate (or authoritative native N/A) and
+live launch/sync checks.
 
 | Issue | Launch variants | Accepted |
 | --- | ---: | ---: |

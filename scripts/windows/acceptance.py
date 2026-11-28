@@ -182,13 +182,15 @@ def render(matrix, tracking, ledger, checks):
         lines.append(f"| `{check['subject']}` | {status} | {detail} |")
     lines += ["", "## EMU/CORE issue coverage", "",
               "An issue is accepted only when every associated included variant passes",
-              "save, savestate (or authoritative native N/A) and live launch/sync checks.",
+              "its RomM mapping, save, savestate (or authoritative native N/A) and",
+              "live launch/sync checks.",
               "", "| Issue | Launch variants | Accepted |", "| --- | ---: | ---: |"]
     launch_variants = variants(matrix)
     by_subject = {check["subject"]: check["done"] for check in checks}
     for issue in sorted(set(launch_variants.values())):
         keys = [key for key, value in launch_variants.items() if value == issue]
-        accepted = sum(all(by_subject[f"{cap}:{key}"] for cap in
+        accepted = sum(by_subject[f"mapping:{key.split('/')[0]}"] and
+                       all(by_subject[f"{cap}:{key}"] for cap in
                            ("save", "savestate", "launch-sync")) for key in keys)
         lines.append(f"| [{issue}]({tracking['issues'][issue]['url']}) | "
                      f"{len(keys)} | {accepted} |")

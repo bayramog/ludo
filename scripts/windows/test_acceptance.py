@@ -136,6 +136,23 @@ class AcceptanceTests(unittest.TestCase):
         self.ledger["target_commit"] = "b" * 40
         self.assertFalse(all(c["done"] for c in acceptance.audit(MATRIX, self.ledger)))
 
+    def test_issue_rollup_requires_mapping_as_well_as_variant_evidence(self):
+        matrix = copy.deepcopy(MATRIX)
+        matrix["systems"][1]["scope_reason"] = "Fixture exclusion"
+        tracking = {"issues": {
+            "CORE-core": {"url": "https://example.test/core"},
+            "EMU-emu": {"url": "https://example.test/emu"},
+        }}
+        for cap in ("save", "savestate", "launch-sync"):
+            self.claim(f"{cap}:included/libretro/core")
+        report = acceptance.render(matrix, tracking, self.ledger,
+                                   acceptance.audit(matrix, self.ledger))
+        self.assertIn("| [CORE-core](https://example.test/core) | 1 | 0 |", report)
+        self.claim("mapping:included", kind="authoritative", status="resolved")
+        report = acceptance.render(matrix, tracking, self.ledger,
+                                   acceptance.audit(matrix, self.ledger))
+        self.assertIn("| [CORE-core](https://example.test/core) | 1 | 1 |", report)
+
     def test_checked_in_inventory_has_all_rows_issues_and_variants(self):
         root = Path(__file__).resolve().parents[2]
         matrix = json.loads((root / "docs/windows/support-matrix.json").read_text(encoding="utf-8"))
