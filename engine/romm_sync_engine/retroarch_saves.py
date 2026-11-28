@@ -15,6 +15,8 @@ from .save_adapters import FileSaveAdapter, portable_member, require_idle
 CORE_SAVE_LAYOUTS = {
     'sameboy': (('gb', 'gb2players', 'gbc', 'gbc2players'), ('.srm', '.rtc')),
     'sameduck': (('megaduck',), ()),
+    'snes9x': (('satellaview', 'snes', 'snes-msu1', 'sufami'), ('.srm',)),
+    'snes9x2005': (('snes',), ('.srm',)),
     'tgbdual': (('gb', 'gb2players', 'gbc', 'gbc2players'), ('.srm', '.rtc')),
 }
 
