@@ -93,7 +93,7 @@ class RetroBatEvidenceTests(unittest.TestCase):
                     with self.subTest(emulator=emulator, system=system, core=core, kind=kind):
                         context = self.context(emulator, system, core)
                         gate = retrobat_saves.capability(context, kind)
-                        if emulator == 'snes9x':
+                        if emulator in ('snes9x', 'stella', 'supermodel'):
                             self.assertEqual(gate.evidence, 'automated')
                             continue
                         self.assertEqual(gate.state, 'unknown')
@@ -108,7 +108,7 @@ class RetroBatEvidenceTests(unittest.TestCase):
     def test_both_snes_variants_preserve_all_slots_and_sram_and_other_game(self):
         for system in ('snes', 'snes-msu1'):
             self.config(f'../../saves/{system}', f'../../saves/{system}/snes9x/sstates')
-            for kind, slots in (('save', ('battery',)), ('state', ('0', '9', '10', '99'))):
+            for kind, slots in (('save', ('battery',)), ('state', map(str, range(100)))):
                 for slot in slots:
                     with self.subTest(system=system, kind=kind, slot=slot):
                         adapter = self.adapter(self.context(system=system), kind, slot)
@@ -224,6 +224,125 @@ class RetroBatEvidenceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Linked storage'):
                 operation()
         self.assertEqual(unrelated.read_bytes(), b'unrelated')
+
+    def native_adapter(self, emulator, system, version, kind, slot, format, native_name=None,
+                       **changes):
+        context = self.context(emulator, system)
+        ident = identity(member='Game (USA).sfc', runtime=emulator, core=emulator,
+                         runtime_version=version, core_version=version,
+                         kind=kind, slot=slot, format=format)
+        return retrobat_saves.file_adapter(
+            self.installation, context, replace(ident, **changes), lambda: False,
+            exclusive=True, native_name=native_name)
+
+    def test_stella_cart_properties_all_slots_and_owned_nvram_preserve_shared_eeprom(self):
+        emulator = self.emulators / 'stella'
+        emulator.mkdir()
+        (self.local / 'emulatorLauncher.cfg').write_text(f'stella={emulator}\n')
+        shared = emulator / 'nvram'
+        shared.mkdir()
+        sentinels = [shared / name for name in ('savekey_eeprom.dat', 'atarivox_eeprom.dat')]
+        for path in sentinels:
+            path.write_bytes(b'unrelated peripheral data')
+        cases = [('state', str(slot), 'stella-state', 'state', f'.st{slot}')
+                 for slot in range(10)]
+        cases += [('save', 'battery', 'stella-cty-eeprom', 'nvram', '_eeprom.dat'),
+                  ('save', 'flash', 'stella-fa2-flash', 'nvram', '_flash.dat')]
+        for kind, slot, format, directory, suffix in cases:
+            with self.subTest(kind=kind, slot=slot, format=format):
+                adapter = self.native_adapter('stella', 'atari2600', '7.0', kind,
+                                              slot, format, 'Native property (2)')
+                self.assertEqual(adapter.path, emulator / directory / ('Native property (2)' + suffix))
+                adapter.path.parent.mkdir(exist_ok=True)
+                adapter.path.write_bytes(b'native opaque data')
+                pack = self.root / 'artifact.zip'
+                adapter.pack(pack)
+                adapter.path.write_bytes(b'local progress')
+                adapter.restore(pack)
+                self.assertEqual(adapter.path.read_bytes(), b'native opaque data')
+                self.assertTrue(any(p.read_bytes() == b'local progress'
+                                    for p in adapter.path.parent.glob('*.backup-*')))
+        for path in sentinels:
+            self.assertEqual(path.read_bytes(), b'unrelated peripheral data')
+        for name in ('savekey', 'AtariVox'):
+            with self.assertRaisesRegex(NotImplementedError, 'Shared peripheral'):
+                self.native_adapter('stella', 'atari2600', '7.0', 'save', 'battery',
+                                    'stella-cty-eeprom', name)
+        with self.assertRaisesRegex(NotImplementedError, 'shared storage'):
+            self.native_adapter('stella', 'atari2600', '7.0', 'save', 'battery',
+                                'stella-savekey', 'savekey')
+
+    def test_stella_fixed_base_paths_do_not_treat_sqlite_screenshot_settings_as_states(self):
+        import sqlite3
+        emulator = self.emulators / 'stella'
+        emulator.mkdir()
+        (self.local / 'emulatorLauncher.cfg').write_text(f'stella={emulator}\n')
+        with sqlite3.connect(emulator / 'stella.sqlite3') as db:
+            db.execute('CREATE TABLE settings (setting TEXT PRIMARY KEY, value TEXT)')
+            db.executemany('INSERT INTO settings VALUES (?, ?)',
+                           [('statedir', str(self.root / 'wrong-states')),
+                            ('snapsavedir', str(self.root / 'screenshots'))])
+        adapter = self.native_adapter('stella', 'atari2600', '7.0', 'state',
+                                      '0', 'stella-state', 'Property, not filename')
+        self.assertEqual(adapter.path.parent, emulator / 'state')
+        for name in (None, '../escape', 'nested/name', 'CON'):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.native_adapter('stella', 'atari2600', '7.0', 'state',
+                                    '0', 'stella-state', name)
+        for slot in ('10', '-1', 'auto', '00'):
+            with self.subTest(slot=slot), self.assertRaises(ValueError):
+                self.native_adapter('stella', 'atari2600', '7.0', 'state',
+                                    slot, 'stella-state', 'Property')
+        with self.assertRaisesRegex(ValueError, 'native version'):
+            self.native_adapter('stella', 'atari2600', '7.1', 'state',
+                                '0', 'stella-state', 'Property')
+
+    def test_supermodel_loader_name_not_archive_stem_and_all_slots_round_trip(self):
+        emulator = self.root / 'custom-model3'
+        (emulator / 'Config').mkdir(parents=True)
+        (self.local / 'emulatorLauncher.cfg').write_text(f'supermodel={emulator}\n')
+        games = emulator / 'Config/Games.xml'
+        games.write_text('<games><game name="bassdx"/><game name="other"/></games>')
+        # This build's Windows paths are compiled-in, not INI directory overrides.
+        (emulator / 'Config/Supermodel.ini').write_text('[Global]\nSaveStatePath=wrong\n')
+        version = '0d6fdd2c3b011b668e2148519e6e49acb979d2b7'
+        cases = [('save', 'battery', 'supermodel-nvram', 'NVRAM', '.nv')]
+        cases += [('state', str(slot), 'supermodel-state', 'Saves', f'.st{slot}')
+                  for slot in range(10)]
+        for kind, slot, format, directory, suffix in cases:
+            with self.subTest(kind=kind, slot=slot):
+                context = replace(self.context('supermodel', 'model3'),
+                                  rom=str(self.root / 'Renamed archive.zip'))
+                Path(context.rom).write_bytes(b'fixture archive')
+                ident = identity(member='Renamed archive.zip', runtime='supermodel',
+                                 core='supermodel', runtime_version=version, core_version=version,
+                                 kind=kind, slot=slot, format=format)
+                adapter = retrobat_saves.file_adapter(
+                    self.installation, context, ident, lambda: False,
+                    exclusive=True, native_name='bassdx')
+                self.assertEqual(adapter.path, emulator / directory / ('bassdx' + suffix))
+                adapter.path.parent.mkdir(exist_ok=True)
+                other = adapter.path.parent / ('other' + suffix)
+                other.write_bytes(b'other game')
+                adapter.path.write_bytes(b'opaque block file')
+                pack = self.root / 'artifact.zip'
+                adapter.pack(pack)
+                adapter.path.write_bytes(b'local')
+                adapter.restore(pack)
+                self.assertEqual(adapter.path.read_bytes(), b'opaque block file')
+                self.assertEqual(other.read_bytes(), b'other game')
+        for name in (None, 'Renamed archive', 'missing', '../bassdx'):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.native_adapter('supermodel', 'model3', version, 'state',
+                                    '0', 'supermodel-state', name)
+        games.write_text('<games><game name="bassdx"/><game name="bassdx"/></games>')
+        with self.assertRaisesRegex(ValueError, 'not unique'):
+            self.native_adapter('supermodel', 'model3', version, 'state',
+                                '0', 'supermodel-state', 'bassdx')
+        games.unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.native_adapter('supermodel', 'model3', version, 'state',
+                                '0', 'supermodel-state', 'bassdx')
 
 
 class AdapterTests(unittest.TestCase):

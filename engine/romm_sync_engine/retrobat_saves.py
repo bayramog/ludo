@@ -6,6 +6,7 @@ files can reach FileSaveAdapter; unknown/shared storage has no fallback.
 import os
 from pathlib import Path, PurePosixPath
 import re
+import xml.etree.ElementTree as ET
 
 from .installations import Capability
 from .retrobat import RetroBatError, _app_path, _config, resolve_path
@@ -53,10 +54,26 @@ OPEN_REASONS = {
     'simple64': 'Native ROM-header naming, codecs and plugin storage remain unverified.',
     'singe2': 'Script-defined persistence has no established per-game save/state contract.',
     'ssf': 'Backup RAM/card ownership needs format-aware extraction; states are unverified.',
-    'stella': 'State names use cartridge properties, not ROM filenames; SQLite overrides need resolution.',
+    'stella': 'Shared AtariVox/SaveKey EEPROM requires format-aware extraction.',
     'sudachi': 'NAND requires account/title-aware extraction; state support is unknown.',
-    'supermodel': 'Native game short-name and NVRAM/state overrides remain unverified.',
     'teknoparrot': 'Profile-specific persistence has no established per-game storage contract.',
+}
+
+NATIVE_VERSIONS = {
+    'snes9x': '1.63',
+    'stella': '7.0',
+    'supermodel': '0d6fdd2c3b011b668e2148519e6e49acb979d2b7',
+}
+
+# Runtime, kind, native format -> executable-relative directory, slots, suffix.
+FILE_RULES = {
+    ('snes9x', 'save', 'snes9x-sram'): ('', r'battery', '.srm'),
+    ('snes9x', 'state', 'snes9x-state'): ('', r'(?:0|[1-9][0-9]?)', '.{slot:03d}'),
+    ('stella', 'state', 'stella-state'): ('state', r'[0-9]', '.st{slot}'),
+    ('stella', 'save', 'stella-cty-eeprom'): ('nvram', r'battery', '_eeprom.dat'),
+    ('stella', 'save', 'stella-fa2-flash'): ('nvram', r'flash', '_flash.dat'),
+    ('supermodel', 'save', 'supermodel-nvram'): ('NVRAM', r'battery', '.nv'),
+    ('supermodel', 'state', 'supermodel-state'): ('Saves', r'[0-9]', '.st{slot}'),
 }
 
 
@@ -65,9 +82,11 @@ def capability(context, kind):
         raise ValueError('Expected save or state')
     if (context.system, context.core) not in VARIANTS.get(context.emulator, ()):
         raise ValueError('Runtime/system/core pair is outside this evidence batch')
-    if context.emulator == 'snes9x':
+    if any(runtime == context.emulator and artifact_kind == kind
+           for runtime, artifact_kind, _ in FILE_RULES):
         return Capability('available', 'automated',
-                          'Snes9x exact-file fixtures only; explicit ownership and effective config required.')
+                          'Owned native formats only; exact version/name/config evidence required. '
+                          'Shared storage and backend runtime integration remain unsupported.')
     return Capability('unknown', 'automated', OPEN_REASONS[context.emulator])
 
 
@@ -114,11 +133,12 @@ def _snes9x_directory(emulator_dir, kind):
     return Path(resolve_path(raw, str(emulator_dir), windows=os.name == 'nt'))
 
 
-def file_adapter(installation, context, identity, writing, *, exclusive=False):
-    """Resolve one Snes9x artifact, not an entire save tree or a RomM mapping.
+def file_adapter(installation, context, identity, writing, *, exclusive=False, native_name=None):
+    """Resolve one evidenced artifact, not an entire save tree or a RomM mapping.
 
-    Callers must bind an exact ROM member/version and establish exclusive
-    basename ownership. This does not enable the unfinished backend runtime.
+    Callers bind an exact ROM member/version and exclusive filename ownership.
+    Stella needs the effective Cart_Name (including multicart suffix), Supermodel
+    the loader-selected game name. Neither is inferred from the content stem.
     """
     gate = capability(context, identity.kind)
     if gate.state != 'available':
@@ -132,32 +152,56 @@ def file_adapter(installation, context, identity, writing, *, exclusive=False):
             or identity.core != (context.core or context.emulator)
             or identity.os != 'windows'):
         raise ValueError('Save identity does not match the selected Windows runtime')
-    if identity.runtime_version != '1.63' or identity.core_version != '1.63':
-        raise ValueError('Snes9x naming evidence is limited to native version 1.63')
+    version = NATIVE_VERSIONS[context.emulator]
+    if identity.runtime_version != version or identity.core_version != version:
+        raise ValueError(f'{context.emulator} naming evidence is limited to native version {version}')
+    rule = FILE_RULES.get((context.emulator, identity.kind, identity.format))
+    if rule is None:
+        raise NotImplementedError('Native format has no owned-file evidence; shared storage is refused')
+    subdirectory, slots, suffix = rule
+    if not re.fullmatch(slots, identity.slot):
+        raise ValueError('Slot is outside the evidenced native format')
     member = PurePosixPath(identity.member)
     portable_member(member.name)
     rom = Path(context.rom)
     if not rom.is_absolute() or rom.name != member.name or not rom.is_file():
         raise ValueError('Exact resolved content member is required')
-    if rom.suffix.lower() in ('.zip', '.7z', '.squashfs'):
-        raise NotImplementedError('Archive member resolution has no Snes9x evidence')
+    if context.emulator != 'supermodel' and rom.suffix.lower() in ('.zip', '.7z', '.squashfs'):
+        raise NotImplementedError('Archive member resolution has no native ownership evidence')
     if exclusive is not True:
         raise ValueError('Shared or colliding names need a format-aware ownership adapter')
     local = Path(installation.root) / 'emulationstation'
-    emulator_dir = _app_path(_config(local / 'emulatorLauncher.cfg'), local, context.emulator)
-    directory = _snes9x_directory(emulator_dir, identity.kind)
-    if directory.exists() and not directory.is_dir():
-        raise RetroBatError('Configured Snes9x storage is not a directory')
-    if identity.kind == 'save':
-        if identity.slot != 'battery' or identity.format != 'snes9x-sram':
-            raise ValueError('Expected Snes9x battery SRAM identity')
-        extension = '.srm'
+    launcher_config = local / 'emulatorLauncher.cfg'
+    _unlinked_path(launcher_config)
+    emulator_dir = _app_path(_config(launcher_config), local, context.emulator)
+    _unlinked_path(emulator_dir)
+    if context.emulator == 'snes9x':
+        if native_name is not None:
+            raise ValueError('Snes9x uses the resolved content stem, not a native-name override')
+        name = member.stem
+        directory = _snes9x_directory(emulator_dir, identity.kind)
     else:
-        if identity.format != 'snes9x-state' or not re.fullmatch(r'(?:0|[1-9][0-9]?)', identity.slot):
-            raise ValueError('Expected Snes9x numbered state slot 0 through 99')
-        extension = f'.{int(identity.slot):03d}'
-    filename = member.stem + extension
+        if not isinstance(native_name, str) or not native_name:
+            raise ValueError('Exact effective native name evidence is required')
+        if len(portable_member(native_name).parts) != 1:
+            raise ValueError('Native name must be one filename component')
+        name = native_name
+        directory = emulator_dir / subdirectory
+        if context.emulator == 'supermodel':
+            games = emulator_dir / 'Config/Games.xml'
+            _unlinked_path(games)
+            root = ET.parse(games).getroot()
+            matches = [game for game in root.findall('game') if game.get('name') == name]
+            if root.tag != 'games' or len(matches) != 1:
+                raise ValueError('Native game name is not unique in effective Games.xml')
+    if directory.exists() and not directory.is_dir():
+        raise RetroBatError('Configured native storage is not a directory')
+    extension = suffix.format(slot=int(identity.slot)) if identity.kind == 'state' else suffix
+    filename = name + extension
     portable_member(filename)
+    if context.emulator == 'stella' and filename.casefold() in (
+            'savekey_eeprom.dat', 'atarivox_eeprom.dat'):
+        raise NotImplementedError('Shared peripheral EEPROM requires format-aware extraction')
     path = directory / filename
     _unlinked_path(path)
 
