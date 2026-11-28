@@ -132,3 +132,4 @@ zi??????
 
 # Bounded local/CI test evidence
 test-evidence/
+.test-evidence/

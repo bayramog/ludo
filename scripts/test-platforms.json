@@ -43,6 +43,7 @@
       "test_keys_sync.py",
       "test_latest_state_shared_folder.py",
       "test_no_file_grouping.py",
+      "test_no_webbrowser_import.py",
       "test_orphan_skip.py",
       "test_pcee2_card.py",
       "test_physical_games.py",
@@ -63,8 +64,10 @@
       "test_save_naming.py",
       "test_server_delete.py",
       "test_server_title_ids.py",
+      "test_save_convert_contracts.py",
       "test_settings_key.py",
       "test_standalone_download_guard.py",
+      "test_snapshot_states.py",
       "test_state_folder_names.py",
       "test_switch_content.py",
       "test_switch_mod_paths.py",
@@ -73,10 +76,19 @@
       "test_switch_sibling_attribution.py",
       "test_title_ids.py",
       "test_toast_flush.py",
+      "test_upload_echo.py",
       "test_windows_paths.py",
       "test_zip_bad_extra.py"
     ],
     "windows_exclusions": {
+      "test_save_convert.py": {
+        "reason": "Real save-unit conversion requires Sigil collect/restore, not yet bundled on Windows. Conversion selection, naming and unavailable-library behavior run separately.",
+        "issue": "https://github.com/bayramog/ludo/issues/8"
+      },
+      "test_sigil_saves.py": {
+        "reason": "Real native save-unit collection/restoration and C header layout checks require a Windows Sigil library and compiler toolchain; retain the full Linux integration test.",
+        "issue": "https://github.com/bayramog/ludo/issues/8"
+      },
       "test_bios_folder.py": {
         "reason": "Flatpak RetroArch config/first-launch fixture; Windows deliberately bypasses _unconfigured_tree and uses different install discovery.",
         "issue": "https://github.com/bayramog/ludo/issues/9"
@@ -130,6 +142,7 @@
   "app": {
     "portable": [
       "test_archive_launch.py",
+      "test_appimage_arch.py",
       "test_assets.py",
       "test_autosync_restart.py",
       "test_bios_gap.py",
@@ -147,10 +160,15 @@
       "test_profiles_rpc.py",
       "test_repair_keeps_sync.py",
       "test_rpc_io.py",
+      "test_romm_5_5_library.py",
+      "test_settings_persistence.py",
       "test_snapshot_seed.py",
+      "test_snapshot_file_ids.py",
       "test_switch_add_ons.py",
       "test_switch_bios_inventory.py",
       "test_variant_own_id.py",
+      "test_token_bound_device.py",
+      "test_token_revoke.py",
       "test_wiiu_launch_path.py"
     ],
     "windows_exclusions": {
