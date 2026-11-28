@@ -57,6 +57,33 @@ class BaselineTests(unittest.TestCase):
             baseline.result_status(0, output, baseline.counts(output), True), "failed",
         )
 
+    def test_collector_does_not_borrow_failures_from_negative_child_tests(self):
+        inner = ('ok check\nFAIL expected negative check\nSKIP expected negative check\n'
+                 'Ran 1 test in 0.1s\nFAILED (failures=1, errors=1)\n')
+        for final, expected, measured in (
+                ('OK', 'automated-only', {'unittest_cases': 53}),
+                ('OK (skipped=3)', 'incomplete',
+                 {'unittest_cases': 53, 'unittest_skipped': 3}),
+                ('FAILED (errors=2)', 'failed',
+                 {'unittest_cases': 53, 'unittest_errors': 2})):
+            with self.subTest(final=final):
+                output = inner + f'Ran 53 tests in 1.0s\n{final}\n'
+                self.assertEqual(baseline.counts(output), measured)
+                self.assertEqual(baseline.result_status(0, output, measured, True), expected)
+
+    def test_failed_engine_without_structural_report_stays_failed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with patch.object(baseline, 'inventory', return_value={}), \
+                    patch.object(baseline, 'commands', return_value=[
+                        ('engine', root, [sys.executable, '-c', 'raise SystemExit(2)'])]), \
+                    patch.object(baseline, 'ROOT', root):
+                destination = root / 'evidence'
+                self.assertEqual(baseline.collect(['engine'], destination), 1)
+            result = json.loads((destination / 'summary.json').read_text())['results'][0]
+            self.assertEqual(result['returncode'], 2)
+            self.assertEqual(result['status'], 'failed')
+
     def test_node_spec_reporter_counts_are_not_treated_as_empty(self):
         output = "\x1b[32m\u2139 tests 12\x1b[0m\r\n\u2139 pass 12\r\n\u2139 fail 0\r\n\u2139 skipped 0\r\n"
         measured = baseline.counts(output)

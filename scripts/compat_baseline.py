@@ -87,15 +87,17 @@ def counts(output):
     cases = re.findall(r"^Ran (\d+) tests? in ", output, re.MULTILINE)
     if cases:
         result["unittest_cases"] = int(cases[-1])
-    for label in ("failures", "errors", "skipped"):
-        matches = re.findall(rf"\b{label}=(\d+)", output)
-        if matches:
-            result[f"unittest_{label}"] = int(matches[-1])
+        outcome = output[output.rfind("\nRan "):] if "\nRan " in output else output
+        for label in ("failures", "errors", "skipped"):
+            matches = re.findall(rf"^(?:OK|FAILED) \([^\n]*\b{label}=(\d+)",
+                                 outcome, re.MULTILINE)
+            if matches:
+                result[f"unittest_{label}"] = int(matches[-1])
     assertions = re.findall(r"^[ \t]*ok[ \t]+\S", output, re.MULTILINE)
-    if assertions and not files:
+    if assertions and not files and not cases:
         result["custom_checks_passed"] = len(assertions)
     failures = re.findall(r"^[ \t]*FAIL(?:[ \t]|:)", output, re.MULTILINE)
-    if failures and not files:
+    if failures and not files and not cases:
         result["custom_checks_failed"] = len(failures)
     if (not files and not cases and not assertions
             and re.search(r"^(?:ok|all [^\n]*checks passed)\s*$", output, re.MULTILINE)):
@@ -105,6 +107,8 @@ def counts(output):
 
 def result_status(returncode, output, measured, test_command):
     output = plain_output(output)
+    if "unittest_cases" in measured and "\nRan " in output:
+        output = output[output.rfind("\nRan "):]
     if returncode != 0:
         return "failed"
     if any(measured.get(key, 0) for key in (
@@ -123,8 +127,9 @@ def result_status(returncode, output, measured, test_command):
     if ("node_tests" in measured
             and measured["node_tests"] != measured.get("node_pass", 0)):
         return "incomplete"
-    if "unittest_cases" in measured and not re.search(r"^OK\s*$", output, re.MULTILINE):
-        return "incomplete"
+    if "unittest_cases" in measured:
+        if not re.search(r"^OK\s*$", output, re.MULTILINE):
+            return "incomplete"
     if test_command and not any(measured.get(key, 0) for key in (
         "pytest_passed", "node_pass", "engine_files_passed", "custom_checks_passed",
         "unittest_cases", "custom_scripts_completed",
@@ -244,7 +249,7 @@ def collect(suites, destination):
                           and all(item["status"] == "automated-only" for item in files))
                 status = ("incomplete" if excluded else "automated-only") if passed else "failed"
             else:
-                status = "incomplete"
+                status = "incomplete" if returncode == 0 else "failed"
         report["results"].append({
             "name": name, "suite": suite, "cwd": str(cwd.relative_to(ROOT)),
             "command": command, "returncode": returncode, "status": status,

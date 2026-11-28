@@ -1,5 +1,6 @@
 """Execution contracts, using actual child processes and synthetic fixture repos."""
 import json
+import ctypes
 import io
 import os
 from pathlib import Path
@@ -9,12 +10,13 @@ import shutil
 import sys
 import tempfile
 import time
+import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from test_support import (ROOT, OUTPUT_LIMIT, REPORT_LIMIT, engine_evidence,
-                          fixture_environment, run_child, save_report, select_tests)
+                          fixture_environment, run_child, save_report, select_tests, WindowsJob)
 
 
 class RunnerTests(unittest.TestCase):
@@ -83,6 +85,91 @@ print('ok isolated')
         result = self.child("import sys\nsys.stdout.buffer.write(b'all independent Switch key sync checks passed\\r\\n')")
         self.assertEqual(result['status'], 'passed')
         self.assertEqual(result['evidence']['completion_markers'], 1)
+
+    def test_failed_unittest_summary_retains_skip_count(self):
+        evidence = engine_evidence('Ran 2 tests in 0.1s\r\nFAILED (failures=1, skipped=1)\r\n')
+        self.assertEqual(evidence['unittest_cases'], 2)
+        self.assertEqual(evidence['skipped'], 1)
+
+    def test_windows_job_waits_for_process_resources_and_closes_handles(self):
+        class Accounting(ctypes.Structure):
+            _fields_ = [('active_processes', ctypes.c_uint32)]
+
+        for wait_status in (0, 258):
+            with self.subTest(wait_status=wait_status):
+                job = WindowsJob.__new__(WindowsJob)
+                job.ctypes, job.accounting, job.handle = ctypes, Accounting, 42
+                job.kernel = Mock()
+                job.kernel.WaitForSingleObject.return_value = wait_status
+                job.process_handles = Mock(return_value=[101, 102])
+                if wait_status == 0:
+                    job.terminate()
+                    self.assertEqual(job.kernel.WaitForSingleObject.call_count, 2)
+                    job.kernel.QueryInformationJobObject.assert_called_once()
+                else:
+                    with self.assertRaises(TimeoutError):
+                        job.terminate()
+                    job.kernel.QueryInformationJobObject.assert_not_called()
+                self.assertEqual([call.args[0] for call in job.kernel.CloseHandle.call_args_list],
+                                 [101, 102])
+
+    def test_windows_wrapper_bypasses_redirector_but_preserves_venv_identity(self):
+        def spawn(command, **kwargs):
+            kwargs['stdout'].write(b'ok wrapper\n')
+            (self.root / 'profile/process-started').touch()
+            child = Mock()
+            child.wait.return_value = 0
+            child.poll.return_value = 0
+            return child
+
+        windows_os = types.SimpleNamespace(name='nt', environ=os.environ, pathsep=os.pathsep)
+        with patch('test_support.os', windows_os), \
+                patch('test_support.WindowsJob') as job, \
+                patch('test_support.subprocess.Popen', side_effect=spawn) as popen, \
+                patch('sys.prefix', '/selected-venv'), \
+                patch('sys.base_prefix', '/selected-base'), \
+                patch('sys._base_executable', '/selected-base/python.exe'):
+            result = self.child("print('ok fixture')")
+        self.assertEqual(result['status'], 'passed')
+        invocation = popen.call_args.args[0]
+        self.assertEqual(invocation[0], '/selected-base/python.exe')
+        self.assertEqual(popen.call_args.kwargs['env']['__PYVENV_LAUNCHER__'], sys.executable)
+        self.assertEqual(invocation[-2:], [sys.executable, str(self.root / 'fixture.py')])
+        job.return_value.terminate.assert_called_once()
+        job.return_value.close.assert_called_once()
+
+    def test_windows_job_process_snapshot_grows_and_handles_exit_races(self):
+        for error in (87, 5):
+            with self.subTest(error=error):
+                job = WindowsJob.__new__(WindowsJob)
+                job.ctypes = types.SimpleNamespace(
+                    Structure=ctypes.Structure, c_size_t=ctypes.c_size_t,
+                    byref=ctypes.byref, sizeof=ctypes.sizeof,
+                    get_last_error=Mock(side_effect=[234, error]),
+                    WinError=lambda code: OSError(code, 'simulated Windows API error'))
+                job.dword, job.handle = ctypes.c_uint32, 42
+                job.kernel = Mock()
+
+                def query(handle, kind, pointer, size, returned):
+                    data = pointer._obj
+                    if len(data.pids) == 64:
+                        data.assigned = 65
+                        return False
+                    data.count = 2
+                    data.pids[0], data.pids[1] = 1001, 1002
+                    return True
+
+                job.kernel.QueryInformationJobObject.side_effect = query
+                job.kernel.OpenProcess.side_effect = [101, None]
+                if error == 87:
+                    self.assertEqual(job.process_handles(), [101])
+                    job.kernel.CloseHandle.assert_not_called()
+                else:
+                    with self.assertRaises(OSError):
+                        job.process_handles()
+                    job.kernel.CloseHandle.assert_called_once_with(101)
+                self.assertEqual([call.args for call in job.kernel.OpenProcess.call_args_list],
+                                 [(0x100000, False, 1001), (0x100000, False, 1002)])
 
     def test_zero_unittest_suite_is_rejected(self):
         result = self.child('import unittest\nunittest.main()')

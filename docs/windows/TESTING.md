@@ -91,9 +91,13 @@ exit 2, child/test/zero-test/skip failures exit 1, all selected files passing ex
 Timeouts must be positive and finite. On POSIX the runner terminates its owned
 process group even after a successful parent exit. On Windows a Python wrapper
 joins a kill-on-close job before spawning the test; descendants cannot race job
-assignment. The runner retains the job handle, terminates the tree and waits
-for zero active processes before deleting fixtures, so sharing violations do
-not race asynchronous termination. The wrapper closes its own handle after
+assignment. In a Windows venv the wrapper starts the selected base interpreter
+directly with CPython's `__PYVENV_LAUNCHER__` identity, retaining the selected
+venv and avoiding the redirector's separate silent-breakaway job. The runner
+retains handles to the job's processes, terminates the tree, waits on those
+process handles and checks for zero active processes before deleting fixtures.
+Job accounting alone does not guarantee asynchronous resource cleanup has
+finished. The wrapper closes its own handle after
 joining, leaving the runner's last handle to enforce kill-on-close if the runner
 exits abruptly. These are test-process cleanup rules, not a product
 background/tray/service lifetime policy. Windows job execution still
