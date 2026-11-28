@@ -1,16 +1,15 @@
 # Ludo — desktop client
 
 A generic build of the sync app, for people running RetroArch **without** a
-Steam Deck / Decky. Only Linux is built and shipped (an AppImage). Windows
-backend lifecycle has a native CI gate, not a shipped Windows artifact or
-Windows 11 device acceptance; see [F1-03 status](../docs/windows/status/F1-03.md).
+Steam Deck / Decky. Linux ships as an AppImage. Windows x64 installer and ZIP
+builds are defined; device acceptance is still open, not a support claim.
 
 It shares the UI, the backend and the sync engine with the Decky plugin, and
 differs only in the shell around them — see [CONTRIBUTING.md](../CONTRIBUTING.md).
 This shell replaces Decky's `callable` IPC with HTTP: `callable` POSTs to
 `/api/<method>`, and `backend/server.py` dispatches to `backend.<method>(*args)`.
 
-`npm test` runs the shell and built-UI suites in `tests/`:
+`npm test` runs both suites in `tests/`:
 
 - **`host-shell.test.mjs`** — the seam. Exercises both shells' adapters in one
   process against `ui/host/contract.ts`.
@@ -72,37 +71,31 @@ npm run electron       # build the UI, then launch the window
 npm run electron:dev   # launch against the Vite dev server (hot reload)
 ```
 
-The interpreter is `desktop/.venv/bin/python` (or `.venv/Scripts/python.exe` on
+From source the interpreter is `desktop/.venv/bin/python` (or `.venv/Scripts/python.exe` on
 Windows) if present, then the repository-root `.venv` from CONTRIBUTING.md,
 else `python3`/`python`; override with `ROMM_PYTHON`.
-Packaged Windows launches always use `resources/python/python.exe`, without
-that override or a system-Python fallback. The Windows child is hidden, receives
-an isolated Python startup environment, and joins a kill-on-close Job Object
-before importing the engine.
 
-Windows shutdown requests the existing bounded RPC drain over a private stdin
-pipe. Shell crash/owner-pipe loss follows the same shutdown path; a ten-second
-watchdog bounds stuck finalization, and Electron forces the still-owned child
-after eleven seconds (with a further two-second exit deadline). Job membership
-contains descendants, not externally launched emulator processes. External
-Eden must be closed by the player on Windows: `SIGTERM` there is not a graceful
-emulator quit. POSIX keeps SIGINT and its three-second force timer.
+Packaged Windows launches never use that override or fall back to system Python.
+External Eden must be closed by the player on Windows: `SIGTERM` is not a
+graceful emulator quit. No tray, service or background policy is introduced.
+The [lifecycle workflow](../.github/workflows/backend-lifecycle.yml) exercises
+native interpreter/pipe/process-tree contracts; see
+[F1-03 status](../docs/windows/status/F1-03.md) for its evidence boundaries.
 
-Closing all desktop windows still quits Ludo and stops its owned backend.
-Profile reload waits for shutdown before rebinding. This is not a tray,
-service, startup task or background-lifetime decision; #4 remains deferred.
-Decky panel visibility continues to be separate from plugin load/unload.
+A packaged Windows shell expects `resources/python/python.exe` and
+`resources/app-src/desktop/backend/{server,windows_lifetime}.py`. The shell
+starts the interpreter hidden and reports launch or bind errors in a dialog.
+Closing the last window or choosing Exit waits for the backend. Switching
+profiles waits for the old backend to exit before reopening the port.
 
-`node --test tests/backend-lifecycle.test.mjs` runs OS-boundary simulations.
-With Python dependencies installed and `python` on PATH,
-`node --test tests/backend.native.mjs` exercises real POSIX subprocesses and,
-on Windows, requires `LUDO_TEST_EMBEDDED_PYTHON` pointing to a staged embedded
-CPython with the engine/backend dependencies in its `._pth` search path.
-It covers both dev venv locations, packaged layout, occupied ports, native
-import errors and sustained Unicode output on both child pipes.
-The [lifecycle workflow](../.github/workflows/backend-lifecycle.yml) stages that
-fixture and additionally runs `python desktop/tests/windows_process_tree.py`
-from the repository root on Windows. It does not build a release package.
+On Windows the shell requests shutdown through the child's stdin. Losing the
+shell also closes that pipe. The backend gives the existing RPC drain time to
+finish, with a ten-second watchdog. A private Windows job contains the backend
+and its descendants; already-running external processes are not members.
+Games spawned by the backend would be descendants too: no external-launch
+survival policy is accepted before the F0-03 decision.
+The shell escalates after eleven seconds and waits up to two more for exit.
+POSIX shutdown uses SIGINT and retains the three-second escalation.
 
 ### Launch from the host, not from a container (NVIDIA)
 
@@ -177,6 +170,25 @@ together — see [RELEASING.md](../RELEASING.md). Don't publish an AppImage to a
 GitHub release by hand: the two front-ends share an updater that skips releases
 missing either asset.
 
+## Packaging (Windows x64)
+
+On a native Windows x64 builder with Python 3.13 and Node 22:
+
+```powershell
+npm ci
+npm run dist:windows
+python tools/check-windows-packages.py
+```
+
+The outputs are `release/Ludo-v<version>-win-x64-setup.exe` (per-user NSIS)
+and `release/Ludo-v<version>-win-x64-portable.zip` (unzip, run `Ludo.exe`).
+Neither needs Python, Node or Git at runtime. Both retain settings in the
+existing per-user paths, not beside the executable; the ZIP does not transport
+credentials. Windows does not offer the AppImage updater.
+See [the layout and migration contract](../docs/windows/PACKAGING.md) and
+[F1-05 status](../docs/windows/status/F1-05.md) before treating these as accepted
+Windows releases.
+
 ## Button-hint legend
 
 `src/host/footer.tsx` rebuilds the Deck's bottom hint bar, out of the glyphs in
@@ -245,8 +257,6 @@ inside text fields (the caret needs them) and when a modifier is held.
 
 The GTK shell's NVIDIA/Wayland `__NV_DISABLE_EXPLICIT_SYNC` workaround is
 deliberately **not** carried over — it's a WebKitGTK-specific bug.
-
-Installers/AppImage packaging are a separate follow-up.
 
 ## Steam library tile
 

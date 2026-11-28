@@ -32,12 +32,14 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 _owner_stop = None
 if __name__ == "__main__" and os.name == "nt" and os.environ.pop("LUDO_OWNER_PIPE", None) == "1":
+    # Embedded distributions can ignore PYTHONIOENCODING via their ._pth.
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8", errors="backslashreplace")
-    # Embedded Python's ._pth may omit even the entry script's directory.
+    # An embedded Python's ._pth may omit even the entry script's directory.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from windows_lifetime import watch_owner
     _owner_stop = watch_owner()
+
 
 # ── The backend ─────────────────────────────────────────────────────────────
 #
@@ -73,9 +75,10 @@ DESKTOP_ARCH = {"amd64": "x86_64", "arm64": "aarch64"}.get(
     platform.machine().lower(), platform.machine().lower())
 DESKTOP_HOST = HostProfile(
     version=read_package_version(DESKTOP_DIR / "package.json"),
-    asset_suffix=f"-{DESKTOP_ARCH}.AppImage",
-    download_dir=Path.home() / ".config" / "ludo" / "updates",
+    asset_suffix="-win-x64-setup.exe" if os.name == "nt" else f"-{DESKTOP_ARCH}.AppImage",
+    download_dir=(_paths.machine_dir() if os.name == "nt" else Path.home() / ".config" / "ludo") / "updates",
     name="desktop",
+    updates_enabled=os.name != "nt",
 )
 
 STATIC_ROOT = Path(__file__).resolve().parent.parent / "dist"
@@ -184,6 +187,8 @@ class Engine:
             raise
         self._ready = threading.Event()
         self._startup_error = None
+        self._startup_task = None
+        self._startup_cancelled = threading.Event()
         self._state_lock = threading.Lock()
         self._stopping = False
         self._thread = threading.Thread(target=self._run, name="engine-loop",
@@ -193,17 +198,28 @@ class Engine:
         asyncio.set_event_loop(self.loop)
         # _main() constructs the sync managers and starts the watchdog threads,
         # exactly as Decky's load path does.
-        async def initialize():
+        try:
             try:
-                await self.plugin._main()
-            except Exception as e:
+                self._startup_task = self.loop.create_task(self.plugin._main())
+                self.loop.run_until_complete(self._startup_task)
+                if self._startup_cancelled.is_set():
+                    raise RuntimeError("engine startup was cancelled")
+            except BaseException as e:
                 self._startup_error = e
+                try:
+                    self.loop.run_until_complete(self.plugin._unload())
+                except Exception:
+                    logging.exception("Desktop cleanup after failed startup")
+                return
             finally:
                 self._ready.set()
-        try:
-            self.loop.create_task(initialize())
             self.loop.run_forever()
         finally:
+            if self._startup_cancelled.is_set() and self._startup_error is None:
+                try:
+                    self.loop.run_until_complete(self.plugin._unload())
+                except Exception:
+                    logging.exception("Desktop cleanup after late startup cancellation")
             pending = asyncio.all_tasks(self.loop)
             for task in pending:
                 task.cancel()
@@ -216,10 +232,24 @@ class Engine:
     def start(self, timeout=60):
         self._thread.start()
         if not self._ready.wait(timeout):
-            self.stop()
+            # Synchronous startup work can finish before queued cancellation runs.
+            self._startup_cancelled.set()
+            def cancel_startup():
+                if self._ready.is_set():
+                    self.loop.stop()
+                elif self._startup_task is not None:
+                    self._startup_task.cancel()
+            try:
+                self.loop.call_soon_threadsafe(cancel_startup)
+            except RuntimeError:
+                if not self.loop.is_closed():
+                    raise
+            self._thread.join(timeout=3)
+            if self._thread.is_alive():
+                logging.warning("Desktop engine startup thread did not stop after cancellation")
             raise RuntimeError("engine _main() did not complete in time")
         if self._startup_error is not None:
-            self.stop()
+            self._thread.join(timeout=1)
             raise RuntimeError("engine startup failed") from self._startup_error
 
     def call(self, method: str, args: list):
@@ -516,11 +546,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class DesktopHTTPServer(ThreadingHTTPServer):
+    # Windows SO_REUSEADDR can steal an occupied listener.
     allow_reuse_address = os.name != "nt"
 
     def server_bind(self):
         if os.name == "nt":
-            # SO_REUSEADDR on Windows can steal an occupied listener.
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         super().server_bind()
 
@@ -535,16 +565,20 @@ def serve(host="127.0.0.1", port=8723):
     """
     global ENGINE
     httpd = DesktopHTTPServer((host, port), Handler)
+    remove_sink = None
     try:
         ENGINE = Engine()
         from romm_sync_engine import events as _engine_events
-        _engine_events.add_sink(EVENTS.push)
+        remove_sink = _engine_events.add_sink(EVENTS.push)
         print("[server] starting engine…", flush=True)
         ENGINE.start()
         print("[server] engine ready", flush=True)
     except BaseException:
         httpd.server_close()
+        if remove_sink is not None:
+            remove_sink()
         raise
+
     print(f"[server] listening on http://{host}:{port}", flush=True)
     return httpd, ENGINE
 

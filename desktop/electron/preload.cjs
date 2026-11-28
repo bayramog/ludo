@@ -54,6 +54,7 @@ window.__rommNativePads = () => {
 // Desktop-only bridge the shared plugin UI feature-detects (window.__rommDesktop)
 // to show an Exit row in the account menu — the Deck build has no such object.
 window.__rommDesktop = {
+  selfUpdate: process.platform === "linux",
   quit() { ipcRenderer.send("romm:quit"); },
   // Relaunch after the AppImage has been swapped by a self-update.
   restart() { ipcRenderer.send("romm:restart"); },

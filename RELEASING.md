@@ -1,28 +1,33 @@
 # Releasing Ludo
 
-The fork's Windows 11 x64 integration is preparatory, not an additional release
-artifact or support claim. Its [support and evidence policy](docs/windows/README.md)
-requires packaging, updater and live acceptance gates before Windows publication.
-The existing artifact/version contract below is unchanged.
+The fork's Windows 11 x64 artifacts remain preparatory until the
+[support and evidence policy](docs/windows/README.md) gates are satisfied.
+Pinned native dependency integrity and redistribution requirements are in
+[native-deps.md](docs/windows/native-deps.md); packaging is not device acceptance.
 
-One release carries **three** artifacts, built from the same tag:
-
-Windows dependency payloads are preparatory work, not a fourth release asset.
-Their pinned build, integrity and redistribution contract is documented in
-[docs/windows/native-deps.md](docs/windows/native-deps.md). Installer/portable
-assembly and clean-machine acceptance remain F1-05 work; the release gate below
-is unchanged.
+One release carries **five** artifacts, built from the same tag:
 
 | Front-end | Asset | Consumed by |
 |---|---|---|
 | Decky plugin (x86_64 and aarch64) | `Ludo-v<version>-decky.zip` | Decky Loader's `install_plugin` |
 | Desktop, x86_64 | `Ludo-v<version>-x86_64.AppImage` | `apply_appimage_update` in `app/ludo_app/backend.py` |
 | Desktop, aarch64 | `Ludo-v<version>-aarch64.AppImage` | `apply_appimage_update` in `app/ludo_app/backend.py` |
+| Windows desktop, x64 | `Ludo-v<version>-win-x64-setup.exe` | Per-user NSIS, manual install/upgrade |
+| Windows desktop, x64 | `Ludo-v<version>-win-x64-portable.zip` | Extract and run `Ludo.exe`, manual replacement |
 
 The Decky zip serves both architectures: compiled dependencies are vendored once
 per arch under `py_modules/_native/`. The AppImage is built once per arch, each on
 a native runner. A machine picks its AppImage by suffix, and neither suffix ends
 with the other.
+
+Windows artifacts use one staged embedded-Python runtime and version. CI builds
+them on Windows x64, exercises the actual ZIP and NSIS installer, and requires
+both before publication. Hosted Windows Server checks are not Windows 11 live
+acceptance. Native Sigil/NSZ acceptance under F1-04 remains open; see
+[F1-05 status](docs/windows/status/F1-05.md). The Windows shell deliberately
+does not advertise the Linux AppImage self-updater; platform update strategy
+is a separate issue. [Windows packaging](docs/windows/PACKAGING.md) specifies
+the runtime pins, licenses, writable data paths and manual migration/rollback.
 
 **They are never released separately, and never at different versions.** There
 is no such thing as an AppImage-only or Decky-only release, and no such thing as

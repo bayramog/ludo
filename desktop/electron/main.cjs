@@ -1,4 +1,4 @@
-// Ludo — Electron desktop shell. Release packaging is Linux-only.
+// Ludo — Electron desktop shell. Linux AppImages and Windows x64 packages.
 // Windows backend lifecycle has native CI fixtures, not device acceptance.
 //
 // Replaces an earlier GTK3/WebKit2GTK shell. Same lifecycle: spawn the
@@ -240,7 +240,7 @@ for (const stream of [process.stdout, process.stderr]) {
 function startBackend(host, port) {
   const windows = process.platform === "win32";
   const env = backendEnv(process.env, host, port, PACKAGED, process.platform);
-  const child = spawn(pythonExe(), [SERVER_PY], {
+  const child = spawn(pythonExe(), windows ? ["-B", SERVER_PY] : [SERVER_PY], {
     env, windowsHide: windows,
     stdio: [windows ? "pipe" : "ignore", "pipe", "pipe"],
   });
