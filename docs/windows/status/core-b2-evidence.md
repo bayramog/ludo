@@ -145,6 +145,13 @@ are fixture data and exercised by the all-variant save round-trip loop, in
 addition to the negative/shared-storage cases. Production policy remains one
 data-driven table, not duplicated per-emulator adapters. Non-RetroArch runtime
 profiles are refused even if the caller supplies a matching foreign identity.
+The [Gearsystem source pin `bcf7408f1b6872016d1492536ec9c9cab7ce7b10`](https://github.com/drhelius/Gearsystem/blob/bcf7408f1b6872016d1492536ec9c9cab7ce7b10/platforms/libretro/libretro.cpp)
+also confirms that the `gg_link_2p` subsystem overrides the link-enable option.
+The single-member adapter now requires both captured `gearsystem_link_enable =
+"Disabled"` and an explicitly empty subsystem. Missing facts return unknown;
+linked sessions return unsupported. This is shared engine policy, not a shell
+branch or a claim that production launch capture has been wired.
+Save-root game overrides now exercise every safe component/variant too.
 
 ## First-pass verification (historical)
 

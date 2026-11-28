@@ -70,14 +70,26 @@ CORE_CUSTOM_SAVE_REASONS = {
              'shared disk media needs a format-aware adapter',
 }
 
+CORE_SINGLE_CONTENT_OPTIONS = {
+    'gearsystem': ('gearsystem_link_enable', 'Disabled'),
+}
 
-def core_file_capability(core, system, kind, format, core_options=None):
+
+def core_file_capability(core, system, kind, format, core_options=None, subsystem=None):
     """Report only the explicitly researched, single-file format contract."""
     if kind not in ('save', 'state'):
         raise ValueError('Invalid RetroArch artifact kind')
     policy = CORE_FILE_POLICIES.get(core)
     if policy is None or system not in policy[1]:
         return Capability(reason='Core/system file layout has not been established')
+    single_content = CORE_SINGLE_CONTENT_OPTIONS.get(core)
+    if single_content:
+        key, value = single_content
+        if subsystem is None or key not in (core_options or {}):
+            return Capability(reason='Effective single-content launch and core option are unknown')
+        if subsystem != '' or core_options[key] != value:
+            return Capability('unsupported', 'automated',
+                              'Linked/subsystem artifacts require a multi-member identity')
     if kind == 'state':
         if format != 'retroarch-state':
             return Capability('unsupported', 'automated', 'Unknown state format')
@@ -104,8 +116,9 @@ def core_file_capability(core, system, kind, format, core_options=None):
                       'Synthetic file contract only; installed version and live loading remain unverified')
 
 
-def core_artifact_name(core, system, content, kind, slot, format, core_options=None):
-    capability = core_file_capability(core, system, kind, format, core_options)
+def core_artifact_name(core, system, content, kind, slot, format, core_options=None,
+                       subsystem=None):
+    capability = core_file_capability(core, system, kind, format, core_options, subsystem)
     if capability.state != 'available':
         raise NotImplementedError(f'{core}/{system}: {capability.reason}')
     stem = Path(content).stem
@@ -135,7 +148,7 @@ def core_artifact_name(core, system, content, kind, slot, format, core_options=N
 
 def core_file_adapter(profile, context, identity, config_file, *,
                       application_dir, session=None, core_options=None,
-                      exclusive=False, writing=lambda: False):
+                      subsystem=None, exclusive=False, writing=lambda: False):
     """Bind an evidenced file to existing installation/launch/save contracts.
 
     The caller supplies the generated config and resolved launch member, never
@@ -163,7 +176,8 @@ def core_file_adapter(profile, context, identity, config_file, *,
     if identity.member != member:
         raise ValueError('Artifact member does not match resolved launch content')
     filename = core_artifact_name(context.core, context.system, content,
-                                  identity.kind, identity.slot, identity.format, core_options)
+                                  identity.kind, identity.slot, identity.format,
+                                  core_options, subsystem)
     library = CORE_FILE_POLICIES[context.core][0]
     directories = effective_directories(
         config_file, content, library,

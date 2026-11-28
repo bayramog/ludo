@@ -49,7 +49,7 @@ class CoreFileTests(unittest.TestCase):
                                    / 'core-b2.json').read_text())
 
     def adapter(self, core, system, kind, slot, format, core_options=None,
-                content_name='Game (USA).rom'):
+                content_name='Game (USA).rom', *, subsystem=None):
         content = self.roms / system / content_name
         content.parent.mkdir(exist_ok=True)
         content.write_bytes(b'fixture, not playable content')
@@ -59,7 +59,7 @@ class CoreFileTests(unittest.TestCase):
             'retroarch', 'fixture-1', core, 'fixture-1', kind, slot, format, 'windows')
         return retroarch_saves.core_file_adapter(
             self.profile, context, identity, self.cfg, application_dir=self.root,
-            core_options=core_options, exclusive=True)
+            core_options=core_options, subsystem=subsystem, exclusive=True)
 
     def test_every_manifest_variant_and_file_component(self):
         for issue, row in self.fixture.items():
@@ -69,8 +69,9 @@ class CoreFileTests(unittest.TestCase):
                     for format in saves:
                         adapter = self.adapter(
                             row['core'], system, 'save', format, format,
-                            row.get('save_options', {}).get(system),
-                            row.get('content_name', 'Game (USA).rom'))
+                            row.get('core_options', {}) | row.get('save_options', {}).get(system, {}),
+                            row.get('content_name', 'Game (USA).rom'),
+                            subsystem=row.get('subsystem'))
                         expected = self.saves / row['library']
                         self.assertEqual(adapter.path, expected / f'Game (USA).{format}')
                         adapter.path.parent.mkdir(parents=True, exist_ok=True)
@@ -87,7 +88,8 @@ class CoreFileTests(unittest.TestCase):
                     for slot, suffix in (('quicksave', '.state'), ('slot1', '.state1'),
                                          ('slot42', '.state42'), ('auto', '.state.auto')):
                         capability = retroarch_saves.core_file_capability(
-                            row['core'], system, 'state', 'retroarch-state')
+                            row['core'], system, 'state', 'retroarch-state',
+                            row.get('core_options'), row.get('subsystem'))
                         supported = (row['states'] is True
                                      or isinstance(row['states'], list) and system in row['states'])
                         if not supported:
@@ -96,7 +98,9 @@ class CoreFileTests(unittest.TestCase):
                             with self.assertRaises(NotImplementedError):
                                 self.adapter(row['core'], system, 'state', slot, 'retroarch-state')
                             continue
-                        adapter = self.adapter(row['core'], system, 'state', slot, 'retroarch-state')
+                        adapter = self.adapter(
+                            row['core'], system, 'state', slot, 'retroarch-state',
+                            row.get('core_options'), subsystem=row.get('subsystem'))
                         self.assertEqual(adapter.path, self.states / ('Game (USA)' + suffix))
                         png = adapter.path.with_name(adapter.path.name + '.png')
                         retroarch_saves.replace_artifacts({adapter.path: b'state', png: b'png'})
@@ -225,6 +229,33 @@ class CoreFileTests(unittest.TestCase):
                     self.adapter(core, system, 'save', format, format)
                 self.assertEqual(native.read_bytes(), b'unrelated native progress')
 
+    def test_linked_or_unknown_launch_cannot_use_a_single_member_identity(self):
+        row = self.fixture['62']
+        for system in row['systems']:
+            for kind, slot, format in (('save', 'srm', 'srm'),
+                                       ('state', 'slot42', 'retroarch-state')):
+                for options, subsystem, state in (
+                        (None, '', 'unknown'),
+                        ({}, '', 'unknown'),
+                        ({'gearsystem_link_enable': 'Disabled'}, None, 'unknown'),
+                        ({'gearsystem_link_enable': 'Enabled'}, '', 'unsupported'),
+                        ({'gearsystem_link_enable': 'Disabled'}, 'gg_link_2p', 'unsupported')):
+                    with self.subTest(system=system, kind=kind, options=options,
+                                      subsystem=subsystem):
+                        capability = retroarch_saves.core_file_capability(
+                            row['core'], system, kind, format, options, subsystem)
+                        self.assertEqual(capability.state, state)
+                        with self.assertRaises(NotImplementedError):
+                            self.adapter(row['core'], system, kind, slot, format,
+                                         options, subsystem=subsystem)
+        linked = self.saves / row['library'] / 'Game (USA).srm2'
+        linked.parent.mkdir(parents=True)
+        linked.write_bytes(b'screen two progress')
+        with self.assertRaises(NotImplementedError):
+            self.adapter(row['core'], 'gamegear', 'save', 'srm2', 'srm2',
+                         row['core_options'], subsystem='')
+        self.assertEqual(linked.read_bytes(), b'screen two progress')
+
     def test_system_generated_roots_and_session_relocation_for_every_variant(self):
         for row in self.fixture.values():
             for system in row['systems']:
@@ -282,6 +313,9 @@ class CoreFileTests(unittest.TestCase):
             folder = self.root / 'config' / library
             folder.mkdir(parents=True, exist_ok=True)
             (folder / 'Game (USA).cfg').write_text(
+                'savefile_directory = ":/game-saves"\n'
+                'sort_savefiles_by_content_enable = "true"\n'
+                'sort_savefiles_enable = "true"\n'
                 'savestate_directory = ":/game-states"\n'
                 'sort_savestates_by_content_enable = "true"\n'
                 'sort_savestates_enable = "true"\n', encoding='utf-8')
@@ -289,11 +323,23 @@ class CoreFileTests(unittest.TestCase):
                 supported = (row['states'] is True
                              or isinstance(row['states'], list) and system in row['states'])
                 with self.subTest(core=core, system=system):
+                    saves = row.get('save_overrides', {}).get(system, row['saves'])
+                    options = row.get('core_options', {}) | row.get('save_options', {}).get(system, {})
+                    for format in saves:
+                        adapter = self.adapter(
+                            core, system, 'save', format, format, options,
+                            row.get('content_name', 'Game (USA).rom'),
+                            subsystem=row.get('subsystem'))
+                        self.assertEqual(adapter.path, self.root / 'game-saves'
+                                         / system / library / f'Game (USA).{format}')
+                        self.assertFalse(adapter.path.exists())
                     if not supported:
                         with self.assertRaises(NotImplementedError):
                             self.adapter(core, system, 'state', 'slot42', 'retroarch-state')
                         continue
-                    adapter = self.adapter(core, system, 'state', 'slot42', 'retroarch-state')
+                    adapter = self.adapter(
+                        core, system, 'state', 'slot42', 'retroarch-state',
+                        row.get('core_options'), subsystem=row.get('subsystem'))
                     self.assertEqual(adapter.path, self.root / 'game-states'
                                      / system / library / 'Game (USA).state42')
                     self.assertFalse(adapter.path.exists())

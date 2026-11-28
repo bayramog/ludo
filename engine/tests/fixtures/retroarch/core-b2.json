@@ -16,7 +16,7 @@
   "59": {"core": "gambatte", "library": "Gambatte", "systems": ["gb", "gbc"], "saves": ["srm", "rtc"], "states": true},
   "60": {"core": "gearcoleco", "library": "Gearcoleco", "systems": ["adam", "colecovision"], "saves": ["srm"], "save_overrides": {"adam": []}, "states": true},
   "61": {"core": "geargrafx", "library": "Geargrafx", "systems": ["supergrafx"], "saves": ["srm"], "states": true},
-  "62": {"core": "gearsystem", "library": "Gearsystem", "systems": ["gamegear", "mastersystem", "multivision", "sg1000"], "saves": ["srm"], "states": true},
+  "62": {"core": "gearsystem", "library": "Gearsystem", "systems": ["gamegear", "mastersystem", "multivision", "sg1000"], "saves": ["srm"], "core_options": {"gearsystem_link_enable": "Disabled"}, "subsystem": "", "states": true},
   "63": {"core": "genesis_plus_gx", "library": "Genesis Plus GX", "systems": ["gamegear", "mastersystem", "megacd", "megadrive", "megadrive-msu", "sg1000"], "saves": ["srm"], "save_overrides": {"megacd": ["brm"]}, "save_options": {"megacd": {"genesis_plus_gx_system_bram": "per game"}}, "states": true},
   "64": {"core": "genesis_plus_gx_expanded", "library": null, "systems": ["megadrive-msu"], "saves": [], "states": null},
   "65": {"core": "genesis_plus_gx_wide", "library": "Genesis Plus GX Wide", "systems": ["megacd", "megadrive", "megadrive-msu"], "saves": ["srm"], "save_overrides": {"megacd": ["brm"]}, "save_options": {"megacd": {"genesis_plus_gx_wide_system_bram": "per game"}}, "states": true},
