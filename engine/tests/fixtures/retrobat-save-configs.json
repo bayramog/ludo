@@ -1,0 +1,30 @@
+{
+  "source_revision": "ec36b1310a72c9ba5cd159525f96bbf0246170aa",
+  "description": "Relevant verbatim fields from RetroBat 8.3.1 templates; not complete generated configurations.",
+  "configs": {
+    "arcadeduck": {
+      "text": "[Main]\nSaveStateCompression = DeflateDefault\n[Folders]\nSaveStates = savestates\n",
+      "roots": {"states": "emulators/arcadeduck/savestates"}
+    },
+    "azahar": {
+      "text": "[Data%20Storage]\nnand_directory\\default=false\nnand_directory=../../saves/3ds/azahar/nand/\nsdmc_directory\\default=false\nsdmc_directory=../../saves/3ds/azahar/sdmc/\n",
+      "roots": {"nand": "saves/3ds/azahar/nand", "sdmc": "saves/3ds/azahar/sdmc"}
+    },
+    "citra": {
+      "text": "[Data%20Storage]\nnand_directory\\default=false\nnand_directory=..\\\\..\\\\saves\\\\3ds\\\\Citra\\\\nand\nsdmc_directory\\default=false\nsdmc_directory=..\\\\..\\\\saves\\\\3ds\\\\Citra\\\\sdmc\n",
+      "roots": {"nand": "saves/3ds/Citra/nand", "sdmc": "saves/3ds/Citra/sdmc"}
+    },
+    "capriceforever": {
+      "text": "[Snapshot]\nSnapshotDirectory=..\\..\\saves\\amstradcpc\\capriceforever\nSNASaveCompressedMemory=1\nSNASaveROMs=1\nSNASaveTape=1\nSNASaveDiskDrives=1\n",
+      "roots": {"states": "saves/amstradcpc/capriceforever"}
+    },
+    "cemu": {
+      "text": "<content><mlc_path>../../saves/wiiu/cemu/mlc01</mlc_path></content>\n",
+      "roots": {"mlc": "saves/wiiu/cemu/mlc01"}
+    },
+    "demul": {
+      "text": "[files]\nnvram = ..\\..\\emulators\\demul\\nvram\\\n",
+      "roots": {"nvram": "emulators/demul/nvram"}
+    }
+  }
+}

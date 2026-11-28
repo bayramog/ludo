@@ -58,6 +58,7 @@
       "test_reconcile_marks.py",
       "test_restore_folder.py",
       "test_retroarch_process_detect.py",
+      "test_retrobat_saves.py",
       "test_rom_match_cache.py",
       "test_save_channels.py",
       "test_save_file_category.py",

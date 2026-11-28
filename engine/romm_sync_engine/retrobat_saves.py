@@ -1,0 +1,185 @@
+"""Opt-in effective-config evidence, not frontend-wide save support.
+
+Read the configuration AFTER RetroBat's generator has run. A template or an
+installation inventory root alone cannot establish exclusive game ownership.
+"""
+import configparser
+import io
+import os
+from pathlib import Path
+import re
+import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
+
+from . import cemu_saves
+from .installations import Capability
+from .retrobat import resolve_path
+from .retrobat_inventory import select_variant
+from .save_adapters import FileSaveAdapter, _is_link, portable_member, require_idle
+
+
+# Keys come from the pinned 8.3.1 templates; values always come from the
+# selected installation's effective configuration, never from this table.
+ROOT_KEYS = {
+    'arcadeduck': ('ini', {'states': ('Folders', 'SaveStates')}),
+    'azahar': ('ini', {
+        'nand': ('Data%20Storage', 'nand_directory'),
+        'sdmc': ('Data%20Storage', 'sdmc_directory'),
+    }),
+    'citra': ('ini', {
+        'nand': ('Data%20Storage', 'nand_directory'),
+        'sdmc': ('Data%20Storage', 'sdmc_directory'),
+    }),
+    'capriceforever': ('ini', {'states': ('Snapshot', 'SnapshotDirectory')}),
+    'cemu': ('xml', {'mlc': ('mlc_path',)}),
+    'demul': ('ini', {'nvram': ('files', 'nvram')}),
+}
+
+
+def configured_roots(emulator, values, working_dir, *, windows=False):
+    """Resolve explicit values, including launch overrides, without host CWD.
+
+    Keys are tuples of section/key (INI) or element path (XML). Unknown defaults
+    and Qt's enabled default flags are refused instead of guessed.
+    """
+    if emulator not in ROOT_KEYS:
+        raise NotImplementedError(f'{emulator}: effective storage mapping is unknown')
+    roots = {}
+    for name, key in ROOT_KEYS[emulator][1].items():
+        flag = values.get((*key[:-1], key[-1] + '\\default'), 'false').lower()
+        if flag not in ('false', '0'):
+            raise NotImplementedError(f'{emulator}: default location for {name} is unknown')
+        value = values.get(key, '').strip()
+        if not value or '%' in value or value.startswith('~'):
+            raise NotImplementedError(f'{emulator}: effective location for {name} is unknown')
+        roots[name] = resolve_path(value, str(working_dir), windows=windows)
+    return roots
+
+
+def effective_roots(profile, system, emulator, core, config_file, working_dir,
+                    *, overrides=None):
+    """Read one explicitly selected, installation-owned generated config.
+
+    ``overrides`` carries final launch settings (e.g. Cemu's --mlc), using the
+    same keys as configured_roots. The caller must supply the emulator's own
+    working directory, not the frontend launcher's directory.
+    """
+    profile.require_connected()
+    if profile.frontend != 'retrobat':
+        raise ValueError('Effective RetroBat roots require a RetroBat installation')
+    select_variant(system, emulator=emulator, core=core)
+    if emulator not in ROOT_KEYS:
+        raise NotImplementedError(f'{emulator}: effective storage mapping is unknown')
+    root = Path(profile.root).resolve(strict=True)
+    config_file = Path(config_file).resolve(strict=True)
+    working_dir = Path(working_dir).resolve(strict=True)
+    if (root not in config_file.parents
+            or not (working_dir == root or root in working_dir.parents)
+            or not working_dir.is_dir()):
+        raise ValueError('Configuration and working directory must belong to the selected installation')
+    parser, keys = ROOT_KEYS[emulator]
+    if parser == 'ini':
+        config = configparser.ConfigParser(interpolation=None, strict=True)
+        config.optionxform = str
+        config.read_string(config_file.read_text(encoding='utf-8-sig'))
+        values = {(section, key): value
+                  for section in config.sections() for key, value in config.items(section)}
+    else:
+        config = ET.parse(config_file).getroot()
+        values = {key: (config.findtext('/'.join(key)) or '') for key in keys.values()}
+    values.update(overrides or {})
+    roots = configured_roots(emulator, values, working_dir, windows=os.name == 'nt')
+    for name, value in roots.items():
+        path = Path(value)
+        if path.exists() and not path.is_dir():
+            raise ValueError(f'{emulator}: {name} root is not a directory: {path}')
+    return {key: Path(value) for key, value in roots.items()}
+
+
+def storage_capability(emulator, *, shared=False):
+    if shared:
+        return Capability('unsupported', 'automated',
+                          'Whole cards, HDD, NAND and userdata require a format-aware per-game adapter.')
+    return Capability('unknown', 'none',
+                      f'{emulator}: roots alone do not prove game naming, slots or format compatibility.')
+
+
+class CemuSaveAdapter(FileSaveAdapter):
+    """Versioned envelope around the existing title/account-aware Cemu format.
+
+    Title ID must come from verified game metadata, not a ROM filename guess.
+    The selected local account may differ between explicit installations.
+    """
+    def __init__(self, profile, identity, mlc, title_id, account, writing):
+        if (not isinstance(title_id, str)
+                or not re.fullmatch(r'0005000[02][0-9a-fA-F]{8}', title_id)
+                or int(title_id[8:], 16) == 0):
+            raise ValueError('A verified Wii U game/demo title ID is required')
+        if type(account) is not int or not 0x80000001 <= account <= 0xffffffff:
+            raise ValueError('A selected Cemu persistent account ID is required')
+        title_id = title_id.lower()
+        if (profile.frontend != 'retrobat' or identity.installation_id != profile.id
+                or identity.runtime != 'cemu' or identity.core != 'cemu'
+                or identity.kind != 'save' or identity.slot != 'account'
+                or identity.format != f'cemu-account-v1:{title_id}'
+                or identity.os != 'windows'):
+            raise ValueError('Cemu requires exact installation, title format and save identity')
+        profile.require_connected()
+        self.profile = profile
+        self.mlc = Path(mlc)
+        if not self.mlc.is_absolute():
+            raise ValueError('Cemu MLC must be resolved from effective configuration')
+        self.title_id, self.account = title_id, account
+        self.unit = cemu_saves.unit(self.mlc, title_id, account)
+        super().__init__(identity, self.unit['meta'].parent, writing, exclusive=True)
+
+    def _validate_roots(self):
+        self.profile.require_connected()
+        require_idle(self.writing)
+        for folder in self.unit.values():
+            for path in (folder, *folder.parents):
+                if _is_link(path):
+                    raise ValueError(f'symlink in Cemu save path: {path}')
+                if path == self.mlc:
+                    break
+            for path in folder.rglob('*'):
+                if _is_link(path):
+                    raise ValueError(f'symlink in Cemu save path: {path}')
+
+    def discover(self):
+        self._validate_roots()
+        present = any(path.is_file() for name in ('account', 'common')
+                      for path in self.unit[name].rglob('*'))
+        require_idle(self.writing)
+        return self.identity if present else None
+
+    def _payload(self):
+        if self.discover() is None:
+            raise FileNotFoundError('The selected Cemu title/account has no save data')
+        with tempfile.TemporaryDirectory(prefix='ludo-cemu-') as folder:
+            destination = Path(folder) / 'save.zip'
+            if cemu_saves.pack(self.unit, self.title_id, destination) is None:
+                raise FileNotFoundError('The selected Cemu save disappeared during packing')
+            self._validate_roots()
+            return destination.read_bytes()
+
+    def restore(self, source):
+        artifact = self.read(source)
+        self.compatibility(artifact)
+        self._validate_roots()
+        low = self.title_id[8:]
+        allowed = (f'{low}/meta', f'{low}/user/common',
+                   f'{low}/user/{cemu_saves.PACK_ACCOUNT}')
+        with zipfile.ZipFile(io.BytesIO(artifact.payload)) as archive:
+            for info in archive.infolist():
+                member = str(portable_member(info.filename))
+                if not any(member == prefix or member.startswith(prefix + '/')
+                           for prefix in allowed):
+                    raise ValueError(f'Unowned Cemu save member: {member}')
+        with tempfile.TemporaryDirectory(prefix='ludo-cemu-') as folder:
+            payload = Path(folder) / 'save.zip'
+            payload.write_bytes(artifact.payload)
+            cemu_saves.restore(payload, self.mlc, self.title_id, self.account,
+                               writing=self.writing)
+        return self.path
