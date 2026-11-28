@@ -1,0 +1,40 @@
+name: Frontend synchronization safety
+
+on:
+  push:
+    branches: ['**']
+    tags-ignore: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  frontend-sync:
+    name: Frontend safety (${{ matrix.os }}, Python ${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.11', '3.13']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Record runtime
+        run: python -c "import platform, sys; print(platform.platform()); print(sys.version)"
+      - name: Install engine and backend
+        run: |
+          python -m pip install -e engine
+          python -m pip install -e "app[test]"
+      - name: Process detection, restore deferral and failed-write recovery
+        run: python engine/tests/test_frontend_sync_safety.py
+      - name: Existing process and play-session regressions
+        run: |
+          python engine/tests/test_retroarch_process_detect.py
+          python engine/tests/test_play_sessions.py
+      - name: Shared backend launch regressions
+        run: python -m pytest -q app/tests/test_archive_launch.py app/tests/test_wiiu_launch_path.py app/tests/test_variant_own_id.py
