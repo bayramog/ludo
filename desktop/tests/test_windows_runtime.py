@@ -1,5 +1,6 @@
 """Portable build-tool tests. No user settings or native interpreter are imported."""
 import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -19,6 +20,47 @@ checker_spec.loader.exec_module(checker)
 
 
 class RuntimeTests(unittest.TestCase):
+    def test_backend_smoke_checks_profiles_and_reports_rpc_failures_without_retry(self):
+        cases = (
+            (200, '{"result":{"current":"default"}}', None),
+            (404, '{"error":"unknown method: get_profiles"}', RuntimeError),
+            (200, '{"error":""}', AssertionError),
+            (200, '{"result":null}', AssertionError),
+            (200, '{"result":{"current":"other"}}', AssertionError),
+        )
+        for status, body, failure in cases:
+            with self.subTest(status=status, body=body):
+                child = MagicMock()
+                child.poll.return_value = None
+                child.returncode = 0
+
+                def respond(request, timeout):
+                    if isinstance(request, str):
+                        return io.BytesIO(b"<html>built UI</html>")
+                    self.assertTrue(request.full_url.endswith("/api/get_profiles"))
+                    self.assertEqual(request.data, b'{"args":[]}')
+                    if status >= 400:
+                        raise checker.urllib.error.HTTPError(
+                            request.full_url, status, "fixture", {}, io.BytesIO(body.encode()))
+                    response = io.BytesIO(body.encode())
+                    response.status = status
+                    return response
+
+                with patch.object(checker.subprocess, "Popen", return_value=child), \
+                        patch.object(checker.urllib.request, "urlopen", side_effect=respond) as request, \
+                        patch.object(checker.time, "sleep") as sleep:
+                    if failure is None:
+                        checker.smoke_backend(Path("fixture-package"), {})
+                    else:
+                        with self.assertRaises(failure) as error:
+                            checker.smoke_backend(Path("fixture-package"), {})
+                        self.assertIn(f"HTTP {status}", str(error.exception))
+                        self.assertIn(body, str(error.exception))
+                    self.assertEqual(request.call_count, 2)
+                    sleep.assert_not_called()
+                    child.stdin.close.assert_called_once()
+                    child.wait.assert_called_once_with(timeout=15)
+
     def test_missing_artifacts_report_each_missing_package_and_failed_build_cause(self):
         for present in ((), ("setup.exe",), ("portable.zip",)):
             with self.subTest(present=present), tempfile.TemporaryDirectory() as tmp:

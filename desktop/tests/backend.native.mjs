@@ -115,8 +115,11 @@ for (const mode of ["development", "repository venv", "packaged layout", "occupi
       const res = await fetch(`http://127.0.0.1:${port}/api/${method}`, {
         method: "POST", body: JSON.stringify({ args }), signal: AbortSignal.timeout(5000),
       });
-      const reply = await res.json();
-      assert.ok(!reply.error, reply.error);
+      const body = await res.text();
+      const diagnostic = `${method} returned HTTP ${res.status}: ${body}`;
+      assert.ok(res.ok, diagnostic);
+      const reply = JSON.parse(body);
+      assert.ok(!Object.hasOwn(reply, "error"), diagnostic);
       return reply.result;
     };
     assert.equal((await rpc("get_profiles")).current, "default");

@@ -107,11 +107,21 @@ def smoke_backend(package, env):
                 try:
                     with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=1) as response:
                         assert b"<html" in response.read().lower()
-                    request = urllib.request.Request(f"http://127.0.0.1:{port}/api/get_status",
+                    request = urllib.request.Request(f"http://127.0.0.1:{port}/api/get_profiles",
                                                      data=b'{"args":[]}', headers={"Content-Type": "application/json"})
                     with urllib.request.urlopen(request, timeout=5) as response:
-                        assert isinstance(json.load(response)["result"], dict)
+                        body = response.read().decode("utf-8")
+                        diagnostic = f"get_profiles returned HTTP {response.status}: {body}"
+                        assert 200 <= response.status < 300, diagnostic
+                        reply = json.loads(body)
+                        assert "error" not in reply, diagnostic
+                        assert isinstance(reply.get("result"), dict), diagnostic
+                        assert reply["result"].get("current") == "default", diagnostic
                     break
+                except urllib.error.HTTPError as error:
+                    body = error.read().decode("utf-8", errors="replace")
+                    raise RuntimeError(
+                        f"Backend smoke request {error.url} returned HTTP {error.code}: {body}") from error
                 except (urllib.error.URLError, TimeoutError):
                     if time.monotonic() >= deadline:
                         log.seek(0)

@@ -30,14 +30,17 @@ try {
     assert.equal(await page.evaluate(key => localStorage.getItem(key), storageKey),
       "retained UI state fixture", "relocation/install/uninstall must preserve the real UI origin's storage");
   }
-  const status = await page.evaluate(async () => {
-    const response = await fetch("/api/get_status", {
+  const profiles = await page.evaluate(async () => {
+    const response = await fetch("/api/get_profiles", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: '{"args":[]}',
     });
-    return response.json();
+    return { ok: response.ok, status: response.status, body: await response.text() };
   });
-  assert.equal(typeof status.result, "object");
-  assert.notEqual(status.result, null);
+  const diagnostic = `get_profiles returned HTTP ${profiles.status}: ${profiles.body}`;
+  assert.ok(profiles.ok, diagnostic);
+  const reply = JSON.parse(profiles.body);
+  assert.ok(!Object.hasOwn(reply, "error"), diagnostic);
+  assert.equal(reply.result?.current, "default", diagnostic);
   assert.deepEqual(errors, []);
   const exited = once(application, "close", { signal: AbortSignal.timeout(20000) });
   await page.evaluate(() => window.__rommDesktop.quit());

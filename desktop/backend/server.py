@@ -7,8 +7,8 @@ bridge the host adapter's `callable` targets: it constructs a LudoBackend — th
 same class the Decky plugin runs — and dispatches POST /api/<method> onto its
 coroutine methods.
 
-  browser  --POST /api/get_status {args:[...]}-->  this server
-                                                      -> await plugin.get_status(*args)
+  browser  --POST /api/get_profiles {args:[]}-->  this server
+                                                      -> await plugin.get_profiles()
                                                    <-- {"result": ...}
 
 The engine (sync_core, watchdog, the RomM client) and the backend above it are

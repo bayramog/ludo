@@ -88,8 +88,12 @@ for (const mode of ["ON Quit", "ON kill Electron", "OFF close"]) {
         const response = await fetch(`http://127.0.0.1:${port}/api/get_profiles`, {
           method: "POST", body: '{"args":[]}', signal: AbortSignal.timeout(5000),
         });
-        const reply = await response.json();
-        assert.equal(reply.result.current, "default");
+        const body = await response.text();
+        const diagnostic = `get_profiles returned HTTP ${response.status}: ${body}`;
+        assert.ok(response.ok, diagnostic);
+        const reply = JSON.parse(body);
+        assert.ok(!Object.hasOwn(reply, "error"), diagnostic);
+        assert.equal(reply.result?.current, "default", diagnostic);
       };
       await rpc();
       await until(() => fs.existsSync(path.join(root, "middle-ready")));
