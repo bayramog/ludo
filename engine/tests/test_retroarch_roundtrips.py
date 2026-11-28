@@ -734,6 +734,21 @@ class CoreEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(NotImplementedError, 'Linked ROM directories'):
             self.resolve(context, identity)
 
+    def test_windows_reparse_directory_is_not_exclusive_storage(self):
+        context, identity = self.inputs('81', 'zx81')
+        lstat = Path.lstat
+
+        def reparse(path, *args, **kwargs):
+            if path == self.app / 'states':
+                return SimpleNamespace(st_mode=save_adapters.stat.S_IFDIR,
+                                       st_file_attributes=0x400)
+            return lstat(path, *args, **kwargs)
+
+        with patch.object(save_adapters.stat, 'FILE_ATTRIBUTE_REPARSE_POINT',
+                          0x400, create=True), patch.object(Path, 'lstat', reparse):
+            with self.assertRaisesRegex(ValueError, 'shared storage'):
+                self.resolve(context, identity)
+
     def test_strict_slots_match_integer_frontend_naming_without_changing_legacy(self):
         context, identity = self.inputs('81', 'zx81')
         for slot, suffix in (('000', '.state'), ('slot000', '.state'),

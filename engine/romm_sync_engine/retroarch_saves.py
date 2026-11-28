@@ -4,7 +4,7 @@ import os
 import re
 from pathlib import Path
 from .installations import Capability
-from .save_adapters import portable_member, replace_artifacts
+from .save_adapters import _is_link, portable_member, replace_artifacts
 
 
 # Source observations, not installed binary versions or cross-OS compatibility.
@@ -267,7 +267,7 @@ def resolve_core_artifacts(profile, context, identity, *, config_file,
     if content.resolve(strict=True) != roms.joinpath(*member.parts).resolve():
         raise ValueError('Artifact member differs from the exact launched content')
     if (not content.resolve().is_relative_to(roms.resolve())
-            or any(path.is_symlink() for path in (content, *content.parents)
+            or any(_is_link(path) for path in (content, *content.parents)
                    if path == roms or roms in path.parents)):
         raise ValueError('Artifact content must not escape or alias the selected ROM root')
     if not exclusive or subsystem:
@@ -309,10 +309,10 @@ def resolve_core_artifacts(profile, context, identity, *, config_file,
         raise NotImplementedError(f'Effective RetroArch {kind} directory is unknown; '
                                   'provide the generated launch configuration')
     destination = directories[kind] / name
-    if any(path.is_symlink() for path in (destination, *destination.parents)):
+    if any(_is_link(path) for path in (destination, *destination.parents)):
         raise ValueError('Artifact destination must not alias shared storage through symlinks')
     for folder, subfolders, files in os.walk(roms, onerror=_raise_scan_error):
-        if any((Path(folder) / child).is_symlink() for child in subfolders):
+        if any(_is_link(Path(folder) / child) for child in subfolders):
             raise NotImplementedError('Linked ROM directories prevent exclusive '
                                       'artifact ownership verification')
         for filename in files:

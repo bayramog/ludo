@@ -75,7 +75,9 @@ The selected ROM inventory is scanned read-only for case-insensitive
 same-stem collisions in the effective destination. Collisions are refused
 until effective content-directory overrides/sorting separate the roots.
 Enumeration errors propagate; linked ROM directories and linked content or
-destination ancestors cannot provide exclusive ownership evidence. This is
+destination ancestors cannot provide exclusive ownership evidence. The checks
+reuse the shared save adapter's symlink/Windows reparse-point predicate rather
+than overlooking junction aliases with a POSIX-only symlink check. This is
 deliberately conservative, including same-stem auxiliary content files: a
 multi-file set requires a format-aware binding rather than a blanket assertion.
 
