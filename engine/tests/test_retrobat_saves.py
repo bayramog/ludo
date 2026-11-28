@@ -143,16 +143,72 @@ class RetroBatSaveTests(unittest.TestCase):
         self.assertEqual(roots['mlc'], custom)
 
     def test_all_known_config_keys_accept_explicit_final_root_overrides(self):
-        for emulator, (_, keys) in R.ROOT_KEYS.items():
-            with self.subTest(emulator=emulator):
-                config, cwd = self.config(emulator)
-                system = next(s for s in self.systems
-                              if any(v['emulator'] == emulator for v in s['variants']))
-                core = next(v['core'] for v in system['variants'] if v['emulator'] == emulator)
-                overrides = {key: str(self.root / 'custom' / name) for name, key in keys.items()}
-                roots = R.effective_roots(self.profile, system, emulator, core, config, cwd,
-                                         overrides=overrides)
-                self.assertEqual(roots, {name: self.root / 'custom' / name for name in keys})
+        for system in self.systems:
+            if system['scope'] != 'included':
+                continue
+            for variant in system['variants']:
+                emulator, core = variant['emulator'], variant['core']
+                if emulator not in R.ROOT_KEYS:
+                    continue
+                with self.subTest(emulator=emulator, system=system['system'], core=core):
+                    config, cwd = self.config(emulator)
+                    keys = R.ROOT_KEYS[emulator][1]
+                    overrides = {key: str(self.root / 'custom' / name) for name, key in keys.items()}
+                    roots = R.effective_roots(self.profile, system, emulator, core, config, cwd,
+                                             overrides=overrides)
+                    self.assertEqual(roots, {name: self.root / 'custom' / name for name in keys})
+
+    def test_blastem_variables_malformed_configs_and_native_names(self):
+        config, cwd = self.config('blastem')
+        system = next(s for s in self.systems if s['system'] == 'megadrive')
+        for value in ('$USERDATA/blastem/$ROMNAME', '$EXEDIR/saves', '%LOCALAPPDATA%/saves'):
+            config.write_text(f'ui {{\n save_path {value}\n}}\n')
+            with self.assertRaisesRegex(NotImplementedError, 'effective location'):
+                R.effective_roots(self.profile, system, 'blastem', None, config, cwd)
+        for text in ('ui {\n save_path saves\n', '}\n',
+                     'ui {\n save_path a\n save_path b\n}\n'):
+            config.write_text(text)
+            with self.assertRaises(ValueError):
+                R.effective_roots(self.profile, system, 'blastem', None, config, cwd)
+        save_root, state_root = self.root / 'lock-on', self.root / 'primary'
+        for device, filename in [('sram', 'save.sram'), ('i2c', 'save.eeprom'), ('nor', 'save.nor')]:
+            self.assertEqual(R.blastem_save_file(save_root, device), save_root / filename)
+        with self.assertRaises(NotImplementedError):
+            R.blastem_save_file(save_root, 'shared-disk')
+        for slot in range(10):
+            self.assertEqual(R.blastem_state_file(state_root, 'genesis', slot, 'native'),
+                             state_root / f'slot_{slot}.state')
+            self.assertEqual(R.blastem_state_file(state_root, 'genesis', slot, 'gst'),
+                             state_root / f'slot_{slot}.gst')
+            self.assertEqual(R.blastem_state_file(state_root, 'sms', slot, 'gst'),
+                             state_root / f'slot_{slot}.state')
+        self.assertEqual(R.blastem_state_file(state_root, 'genesis', 'quick', 'native'),
+                         state_root / 'quicksave.state')
+        self.assertEqual(R.blastem_state_file(state_root, 'genesis', 'quick', 'gst'),
+                         state_root / 'quicksave.gst')
+        for slot in (-1, 10, True, '0', '../other'):
+            with self.assertRaises(ValueError):
+                R.blastem_state_file(state_root, 'genesis', slot, 'native')
+        for native_system in ('sega32x', 'megacd', 'unknown'):
+            with self.assertRaises(NotImplementedError):
+                R.blastem_state_file(state_root, native_system, 0, 'native')
+        with self.assertRaises(ValueError):
+            R.blastem_state_file(state_root, 'sms', 0, 'unknown')
+
+    def test_amiberry_flat_paths_preserve_native_last_assignment_and_override(self):
+        config, cwd = self.config('amiberry')
+        system = next(s for s in self.systems if s['system'] == 'amiga500')
+        text = config.read_text(encoding='utf-8-sig')
+        config.write_text(text + 'Diskfile=first.adf\nDiskfile=second.adf\n'
+                          'savestate_dir=final-states\n')
+        roots = R.effective_roots(self.profile, system, 'amiberry', None, config, cwd)
+        self.assertEqual(roots['states'], cwd / 'final-states')
+        roots = R.effective_roots(self.profile, system, 'amiberry', None, config, cwd,
+                                 overrides={('savestate_dir',): str(self.root / 'uae-override')})
+        self.assertEqual(roots['states'], self.root / 'uae-override')
+        config.write_text(text.replace('nvram_dir=../../saves/custom/amiberry/nvram\n', ''))
+        with self.assertRaises(NotImplementedError):
+            R.effective_roots(self.profile, system, 'amiberry', None, config, cwd)
 
     def test_windows_drive_unc_relative_and_unknown_defaults(self):
         for value, want in [('..\\..\\saves\\custom', r'C:\RetroBat\saves\custom'),

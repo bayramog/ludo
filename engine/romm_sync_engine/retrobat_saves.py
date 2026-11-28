@@ -22,6 +22,11 @@ from .save_adapters import FileSaveAdapter, _is_link, portable_member, require_i
 # Keys come from the pinned 8.3.1 templates; values always come from the
 # selected installation's effective configuration, never from this table.
 ROOT_KEYS = {
+    'amiberry': ('flat', {
+        'states': ('savestate_dir',),
+        'nvram': ('nvram_dir',),
+        'images': ('saveimage_dir',),
+    }),
     'arcadeduck': ('ini', {'states': ('Folders', 'SaveStates')}),
     'azahar': ('qt', {
         'nand': ('Data%20Storage', 'nand_directory'),
@@ -32,9 +37,39 @@ ROOT_KEYS = {
         'sdmc': ('Data%20Storage', 'sdmc_directory'),
     }),
     'capriceforever': ('ini', {'states': ('Snapshot', 'SnapshotDirectory')}),
+    'blastem': ('braces', {'game': ('ui', 'save_path')}),
     'cemu': ('xml', {'mlc': ('mlc_path',)}),
     'demul': ('ini', {'nvram': ('files', 'nvram')}),
 }
+
+
+def _brace_values(text):
+    """BlastEm's line-oriented section grammar, not shell/path expansion."""
+    values, sections = {}, []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        if line.endswith('{'):
+            name = line[:-1].strip()
+            if not name:
+                raise ValueError('Unnamed BlastEm config section')
+            sections.append(name)
+        elif line == '}':
+            if not sections:
+                raise ValueError('Unexpected BlastEm config section end')
+            sections.pop()
+        else:
+            parts = line.split(None, 1)
+            if len(parts) != 2:
+                raise ValueError('Missing BlastEm config value')
+            key = (*sections, parts[0])
+            if key in values:
+                raise ValueError(f'Duplicate BlastEm config key: {key}')
+            values[key] = parts[1]
+    if sections:
+        raise ValueError('Unclosed BlastEm config section')
+    return values
 
 
 def _qt_string(value):
@@ -69,7 +104,7 @@ def configured_roots(emulator, values, working_dir, *, windows=False):
         if flag not in ('false', '0'):
             raise NotImplementedError(f'{emulator}: default location for {name} is unknown')
         value = values.get(key, '').strip()
-        if not value or '%' in value or value.startswith('~'):
+        if not value or any(c in value for c in ('%', '$', '"')) or value.startswith('~'):
             raise NotImplementedError(f'{emulator}: effective location for {name} is unknown')
         roots[name] = resolve_path(value, str(working_dir), windows=windows)
     return roots
@@ -111,6 +146,13 @@ def effective_roots(profile, system, emulator, core, config_file, working_dir,
             }
             values = {key: _qt_string(value) for key, value in values.items()
                       if key in relevant}
+    elif parser == 'flat':
+        config = configparser.ConfigParser(interpolation=None, strict=False)
+        config.optionxform = str
+        config.read_string('[effective]\n' + config_file.read_text(encoding='utf-8-sig'))
+        values = {key: config.get('effective', key[0], fallback='') for key in keys.values()}
+    elif parser == 'braces':
+        values = _brace_values(config_file.read_text(encoding='utf-8-sig'))
     else:
         config = ET.parse(config_file).getroot()
         values = {key: (config.findtext('/'.join(key)) or '') for key in keys.values()}
@@ -129,6 +171,29 @@ def storage_capability(emulator, *, shared=False):
                           'Whole cards, HDD, NAND and userdata require a format-aware per-game adapter.')
     return Capability('unknown', 'none',
                       f'{emulator}: roots alone do not prove game naming, slots or format compatibility.')
+
+
+BLASTEM_SAVE_NAMES = {'sram': 'save.sram', 'i2c': 'save.eeprom', 'nor': 'save.nor'}
+
+
+def blastem_save_file(save_root, save_type):
+    """One verified native save device; lock-on may use a different game root."""
+    if save_type not in BLASTEM_SAVE_NAMES:
+        raise NotImplementedError('BlastEm save device is absent or unverified')
+    return Path(save_root) / BLASTEM_SAVE_NAMES[save_type]
+
+
+def blastem_state_file(state_root, native_system, slot, state_format):
+    """Source-evidenced naming only; does not establish installed/core support."""
+    if native_system not in ('genesis', 'sms'):
+        raise NotImplementedError('BlastEm native system/state support is unverified')
+    if state_format not in ('native', 'gst'):
+        raise ValueError('BlastEm requires an explicit native/gst state format')
+    if slot != 'quick' and (type(slot) is not int or not 0 <= slot <= 9):
+        raise ValueError('BlastEm slots are 0-9 or quick')
+    extension = 'gst' if native_system == 'genesis' and state_format == 'gst' else 'state'
+    name = 'quicksave' if slot == 'quick' else f'slot_{slot}'
+    return Path(state_root) / f'{name}.{extension}'
 
 
 class CemuSaveAdapter(FileSaveAdapter):

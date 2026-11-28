@@ -1,7 +1,13 @@
 {
   "source_revision": "ec36b1310a72c9ba5cd159525f96bbf0246170aa",
-  "description": "Relevant verbatim fields from RetroBat 8.3.1 templates; not complete generated configurations.",
+  "description": "Relevant fields from RetroBat 8.3.1 templates, plus explicitly synthetic effective configs with upstream field citations; not complete generated configurations or installed-build evidence.",
   "configs": {
+    "amiberry": {
+      "source": "https://github.com/BlitterStudio/amiberry/blob/v7.0.0/src/osdep/amiberry.cpp",
+      "synthetic": true,
+      "text": "savestate_dir=../../saves/custom/amiberry/states\nnvram_dir=../../saves/custom/amiberry/nvram\nsaveimage_dir=../../saves/custom/amiberry/images\n",
+      "roots": {"states": "saves/custom/amiberry/states", "nvram": "saves/custom/amiberry/nvram", "images": "saves/custom/amiberry/images"}
+    },
     "arcadeduck": {
       "text": "[Main]\nSaveStateCompression = DeflateDefault\n[Folders]\nSaveStates = savestates\n",
       "roots": {"states": "emulators/arcadeduck/savestates"}
@@ -17,6 +23,12 @@
     "capriceforever": {
       "text": "[Snapshot]\nSnapshotDirectory=..\\..\\saves\\amstradcpc\\capriceforever\nSNASaveCompressedMemory=1\nSNASaveROMs=1\nSNASaveTape=1\nSNASaveDiskDrives=1\n",
       "roots": {"states": "saves/amstradcpc/capriceforever"}
+    },
+    "blastem": {
+      "source": "https://github.com/libretro/blastem/blob/ef8917cf581954fe19ced558a0fa4f7dc17665d6/blastem.c",
+      "synthetic": true,
+      "text": "# Caller-selected effective config, not an inferred default\nui {\n  save_path ../../saves/custom/blastem/verified-game\n  state_format native\n}\n",
+      "roots": {"game": "saves/custom/blastem/verified-game"}
     },
     "cemu": {
       "text": "<content><mlc_path>../../saves/wiiu/cemu/mlc01</mlc_path></content>\n",
