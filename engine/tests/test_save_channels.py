@@ -486,6 +486,7 @@ def test_session_routing():
                 return True
 
         m = AutoSyncManager.__new__(AutoSyncManager)
+        m.is_retroarch_running = lambda: False
         m.romm_client = Client()
         m.settings = type('S', (), {'get': lambda self, *a: 'dev-1'})()
         m.build_sync_inventory = lambda: list(inventory)

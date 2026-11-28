@@ -199,6 +199,18 @@ def main():
               m._restore_ps2_save(zip_op, 'dev', 1), False)
         check('and the card is untouched', card.read_bytes() == before, True)
 
+        # A whole-card artifact cannot erase another game's folders.
+        shared = {**SAVE, 'BASLUS-20152SYS/icon.sys': b'other game'}
+        card_with(card, shared, 'BASLUS-20152')
+        before = card.read_bytes()
+        incoming = card_with(tmp / 'incoming.ps2', SAVE, 'BASCUS-97490')
+        m = manager(tmp, games, [card], server=incoming.read_bytes())
+        m._rom_save_id = lambda *args: 'BASCUS-97490'
+        whole_op = {'rom_id': 7, 'save_id': 12, 'file_name': 'Rogue Galaxy.ps2'}
+        check('whole card cannot overwrite another game',
+              m._restore_ps2_card(whole_op, 'dev', 1), False)
+        check('shared card is untouched', card.read_bytes() == before, True)
+
     print('\nall passed' if not FAILURES else f'\n{len(FAILURES)} FAILED')
     return 1 if FAILURES else 0
 

@@ -20,12 +20,12 @@ roots is what lets the two clients restore each other's saves. Discovery and
 packing here are read-only; restore backs up whatever it replaces.
 """
 
-import os
 import re
-import shutil
 import time
 import zipfile
 from pathlib import Path
+
+from .save_adapters import portable_member, restore_roots
 
 # ── zipping folders under root names ────────────────────────────────────────
 
@@ -70,32 +70,8 @@ def _dir_entry(name, folder):
 def zip_roots(zip_path):
     """The top-level folder names in a zip."""
     with zipfile.ZipFile(zip_path) as z:
-        return {i.filename.split('/', 1)[0] for i in z.infolist() if '/' in i.filename}
-
-
-def _replace_with_root(z, root, destination, backup_dir):
-    """Replace ``destination`` with the zip's ``root``/ subtree."""
-    destination = Path(destination)
-    if destination.exists():
-        if backup_dir:
-            dest = Path(backup_dir) / f'{destination.name}-{time.strftime("%Y%m%d-%H%M%S")}'
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(destination), str(dest))
-        else:
-            shutil.rmtree(destination)
-    destination.mkdir(parents=True, exist_ok=True)
-    base = destination.resolve()
-    for info in z.infolist():
-        if info.is_dir() or not info.filename.startswith(root + '/'):
-            continue
-        rel = info.filename[len(root) + 1:]
-        out = (destination / rel).resolve()
-        if base not in out.parents:
-            raise ValueError(f'{info.filename}: escapes the save folder')
-        out.parent.mkdir(parents=True, exist_ok=True)
-        tmp = out.with_name(out.name + '.part')
-        tmp.write_bytes(z.read(info))
-        os.replace(tmp, out)
+        return {portable_member(i.filename).parts[0] for i in z.infolist()
+                if '/' in i.filename}
 
 
 def _newest(folders):
@@ -189,31 +165,21 @@ def psp_serial_of_zip(zip_path):
     return serials.pop() if len(serials) == 1 else None
 
 
-def psp_restore(zip_path, savedata, serial, backup_dir=None):
+def psp_restore(zip_path, savedata, serial, backup_dir=None, writing=lambda: False):
     """Replace this game's folders in ``savedata`` with the zip's. Returns them."""
     serial = serial.upper()
+    if not re.fullmatch(r'[A-Z]{4}\d{5}', serial):
+        raise ValueError(f'invalid PSP serial: {serial}')
     roots = zip_roots(zip_path)
     if not roots or any(not r.upper().startswith(serial) for r in roots):
         raise ValueError(f'not a save of {serial}: {sorted(roots)}')
     savedata = Path(savedata)
     savedata.mkdir(parents=True, exist_ok=True)
-    for old in psp_folders(savedata, serial):
-        if old.name not in roots:
-            _replace_with_root_none(old, backup_dir)
     with zipfile.ZipFile(zip_path) as z:
-        for root in sorted(roots):
-            _replace_with_root(z, root, savedata / root, backup_dir)
+        restore_roots(z, {r: savedata / r for r in sorted(roots)}, backup_dir,
+                      writing, removals=[old for old in psp_folders(savedata, serial)
+                                         if old.name not in roots])
     return psp_folders(savedata, serial)
-
-
-def _replace_with_root_none(folder, backup_dir):
-    """Remove a folder the incoming save no longer has, keeping a backup."""
-    if backup_dir:
-        dest = Path(backup_dir) / f'{folder.name}-{time.strftime("%Y%m%d-%H%M%S")}'
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(folder), str(dest))
-    else:
-        shutil.rmtree(folder)
 
 
 # ── 3DS ─────────────────────────────────────────────────────────────────────
@@ -288,14 +254,13 @@ def n3ds_pack(unit, destination):
     return pack_roots(roots, destination) if roots else None
 
 
-def n3ds_restore(zip_path, unit, backup_dir=None):
+def n3ds_restore(zip_path, unit, backup_dir=None, writing=lambda: False):
     """Replace each component the zip carries; leave the others alone."""
-    roots = zip_roots(zip_path) & {'data', 'extdata'}
-    if not roots:
+    roots = zip_roots(zip_path)
+    if not roots or roots - {'data', 'extdata'}:
         raise ValueError(f'not a 3DS save: {sorted(zip_roots(zip_path))}')
     with zipfile.ZipFile(zip_path) as z:
-        for root in sorted(roots):
-            _replace_with_root(z, root, unit[root], backup_dir)
+        restore_roots(z, {r: unit[r] for r in sorted(roots)}, backup_dir, writing)
     return sorted(roots)
 
 

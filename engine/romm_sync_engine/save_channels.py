@@ -127,9 +127,12 @@ def rom_file_for_save(files, save_stem):
     if not files:
         return None
     stem = (save_stem or '').lower()
-    for f in files:
-        if Path(f.get('file_name') or '').stem.lower() == stem:
-            return f
+    matches = [f for f in files
+               if Path((f.get('file_name') or '').replace('\\', '/')).stem.lower() == stem]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        return None
     if len(files) == 1:
         return files[0]
     m3u = [f for f in files if (f.get('file_name') or '').lower().endswith('.m3u')]

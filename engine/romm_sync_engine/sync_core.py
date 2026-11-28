@@ -20,6 +20,7 @@ from .settings_file import read_settings, write_settings
 from .process_lock import ProcessLock
 from .owned_tasks import OwnedTasks
 from .save_channels import snapshots_supported
+from .save_adapters import portable_member, staged_file
 from . import events as _events
 from . import (cemu_saves, eden_config, emulator_saves, folder_saves, gamecube_saves,
                play_sessions, ps2_memcard, save_channels, save_convert, switch_content,
@@ -12343,7 +12344,6 @@ class RetroArchInterface:
         # content — but they have to be *discovered* either way.
         save_extensions = {'.srm', '.sav', '.dsv', '.mcr', '.eep', '.fla', '.mpk', '.sra',
                            '.ps2', '.mcd', '.raw', '.gci'}
-        state_extensions = {'.state', '.state1', '.state2', '.state3', '.state4', '.state5', '.state6', '.state7', '.state8', '.state9'}
         
         for save_type, directory in self.save_dirs.items():
             if directory.exists():
@@ -12394,7 +12394,9 @@ class RetroArchInterface:
                                     'retroarch_emulator': retroarch_emulator,
                                     'relative_path': str(file_path.relative_to(directory))
                                 })
-                            elif save_type == 'states' and (file_path.suffix.lower() in state_extensions or file_path.name.lower().endswith('.state.auto')):
+                            elif save_type == 'states' and (
+                                    save_channels.state_slot(file_path.suffix) is not None
+                                    or file_path.name.lower().endswith('.state.auto')):
                                 files.append({
                                     'name': file_path.name,
                                     'path': str(file_path),
@@ -12455,8 +12457,8 @@ class RetroArchInterface:
                 stem = stem[:-len('.state.auto')]
             stem = re.sub(r'\.state\d*$', '', stem)
             existing = {f.get('name') for f in local}
-            tgt_name = next((f"{stem}.state{n}" for n in range(1, 10)
-                             if f"{stem}.state{n}" not in existing), f"{stem}.state1")
+            tgt_name = next(f"{stem}.state{n}" for n in range(1, len(existing) + 2)
+                            if f"{stem}.state{n}" not in existing)
         return dest_dir, tgt_name
 
     def restore_save_version(self, romm_client, game, entry, save_type,
@@ -12479,43 +12481,33 @@ class RetroArchInterface:
             else:
                 logging.info(msg)
         try:
+            writing = lambda: bool(emulator_saves.runtime_pids('retroarch'))
             dest_dir, tgt_name = self.resolve_restore_dest(game, entry, save_type, as_copy,
                                                            local_name=local_name,
                                                            default_dir=default_dir)
             if not dest_dir or not tgt_name:
                 return {'success': False, 'dest': None, 'tgt_name': None,
                         'error': 'Could not determine restore location (download the game first).'}
+            portable_member(tgt_name)
+            if len(Path(tgt_name).parts) != 1:
+                raise ValueError('Restore filename must be a single member')
             dest = Path(dest_dir) / tgt_name
             save_id = entry.get('id')
-            if dest.exists() and not as_copy:
-                backup = dest.with_suffix(dest.suffix + '.backup')
-                try:
-                    if backup.exists():
-                        backup.unlink()
-                    dest.rename(backup)
-                    _log(f"💾 Backed up current {dest.name} → {backup.name}")
-                except Exception as e:
-                    logging.warning(f"Restore backup failed for {dest}: {e}")
-            ok = romm_client.download_save_by_id(
-                save_id, save_type, dest, fallback_url=entry.get('download_path'))
-            if not ok:
-                return {'success': False, 'dest': str(dest), 'tgt_name': tgt_name,
-                        'error': f'Failed to restore {save_type} id={save_id}'}
+            with staged_file(dest, writing, replace_existing=not as_copy) as staged:
+                ok = romm_client.download_save_by_id(
+                    save_id, save_type, staged, fallback_url=entry.get('download_path'))
+                if not ok:
+                    raise RuntimeError(f'Failed to restore {save_type} id={save_id}')
             # Restore the matching screenshot so RetroArch's thumbnail stays in sync.
             if save_type == 'states':
                 try:
                     data = romm_client.fetch_screenshot_bytes(entry, save_type)
                     if data:
                         shot = dest.with_name(dest.name + '.png')
-                        if shot.exists() and not as_copy:
-                            try:
-                                shot.rename(shot.with_suffix(shot.suffix + '.backup'))
-                            except Exception:
-                                pass
-                        with open(shot, 'wb') as f:
-                            f.write(data)
+                        with staged_file(shot, writing) as staged:
+                            staged.write_bytes(data)
                 except Exception as e:
-                    logging.debug(f"Restore screenshot failed: {e}")
+                    logging.warning(f"Restore screenshot failed: {e}")
             _log(f"✅ Restored {save_type[:-1]} → {dest.name}")
             return {'success': True, 'dest': str(dest), 'tgt_name': tgt_name, 'error': None}
         except Exception as e:
@@ -13785,14 +13777,15 @@ class AutoSyncManager:
                         continue
                     
                     # More specific detection - exclude our own AppImage
-                    if name == 'retroarch':  # Exact binary name match
+                    if name in ('retroarch', 'retroarch.exe'):
                         return True
                     # The process name is the main thread's, and a core may
                     # rename that thread (PPSSPP does), so check the program
                     # too. The app_id test below can't catch this one: our
                     # launches pass --appendconfig <app>-launch.cfg, which puts
                     # the app's own name on RetroArch's command line.
-                    if cmdline and Path(cmdline[0]).name.lower() == 'retroarch':
+                    if cmdline and cmdline[0].replace('\\', '/').rsplit('/', 1)[-1].lower() in (
+                            'retroarch', 'retroarch.exe'):
                         return True
                     elif len(cmdline) > 0:
                         cmd_str = ' '.join(cmdline).lower()
@@ -15510,12 +15503,24 @@ class AutoSyncManager:
                 device_id=device_id, session_id=session_id):
             return False
         try:
-            ps2_memcard.Card.open(staged)
-            server_hash = RomMClient.compute_content_hash(staged)
-            card_path.parent.mkdir(parents=True, exist_ok=True)
+            incoming = ps2_memcard.Card.open(staged)
             if card_path.is_file():
-                shutil.copy2(card_path, str(card_path) + '.backup')
-            shutil.copyfile(staged, card_path)
+                existing = ps2_memcard.Card.open(card_path)
+                own_id = (self._rom_save_id(op.get('rom_id'), 'ps2')
+                          or ps2_memcard.card_save_id(existing))
+                if not own_id:
+                    raise ps2_memcard.CardError('No exact game identity for whole-card restore')
+                incoming_files = {f.name: {e.name: data for e, data in incoming.files(f)}
+                                  for f in incoming.folders()}
+                for folder in existing.folders():
+                    if not ps2_memcard.folder_matches(folder.name, own_id):
+                        current = {e.name: data for e, data in existing.files(folder)}
+                        if incoming_files.get(folder.name) != current:
+                            raise ps2_memcard.CardError(
+                                'Whole-card restore would overwrite another game; use a per-game pack')
+            server_hash = RomMClient.compute_content_hash(staged)
+            with staged_file(card_path, self.is_retroarch_running) as target:
+                shutil.copyfile(staged, target)
         except (ps2_memcard.CardError, OSError) as e:
             self.log(f"⚠️ Save-sync: could not restore {file_name}: {e}")
             return False
@@ -15798,14 +15803,16 @@ class AutoSyncManager:
                 savedata = self._psp_savedata_for(rom_id, serial) if serial else None
                 if not savedata:
                     raise ValueError('no serial or save folder for it')
-                restored = folder_saves.psp_restore(staged, savedata, serial, backups)
+                restored = folder_saves.psp_restore(staged, savedata, serial, backups,
+                                                   writing=self.is_retroarch_running)
                 what = f"{len(restored)} PSP save folder(s) for {serial}"
             else:
                 tid = self._rom_save_id(rom_id, '3ds')
                 unit = self._n3ds_unit_for(rom_id, tid) if tid else None
                 if not unit:
                     raise ValueError('no title id for it')
-                restored = folder_saves.n3ds_restore(staged, unit, backups)
+                restored = folder_saves.n3ds_restore(staged, unit, backups,
+                                                    writing=self.is_retroarch_running)
                 what = f"3DS {' + '.join(restored)} for {self._title_id_key(tid)}"
         except (ValueError, OSError, _zipfile.BadZipFile) as e:
             self.log(f"⚠️ Save-sync: could not restore {file_name!r}: {e}")
@@ -16062,7 +16069,8 @@ class AutoSyncManager:
                 raise ValueError('no title id for it')
             pack_hash = RomMClient.compute_content_hash(staged)
             parts = cemu_saves.restore(staged, inst.mlc, title_id, pid,
-                                       cemu_saves.backup_dir_for(cache_dir()))
+                                       cemu_saves.backup_dir_for(cache_dir()),
+                                       writing=emulator_saves.cemu_is_running)
         except (ValueError, OSError, _zipfile.BadZipFile) as e:
             self.log(f"⚠️ Save-sync: could not restore {file_name!r}: {e}")
             return False
@@ -17049,14 +17057,10 @@ class AutoSyncManager:
             sync.finish_download(rom_file_id, out.channel, out.snapshot)
             return save_channels.ChannelOutcome('downloaded', snapshot=out.snapshot,
                                                 channel=out.channel)
-        if out.backup and path.exists():
-            stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
-            shutil.copy2(path, path.with_suffix(path.suffix + f".local-{stamp}"))
-        tmp = path.with_suffix(path.suffix + '.part')
-        tmp.write_bytes(data)
-        converted = self._convert_channel_save(tmp, path, save, game)
-        if not converted:
-            os.replace(tmp, path)
+        with staged_file(path, self.is_retroarch_running,
+                         backup_prefix='.local-' if out.backup else '.backup-') as tmp:
+            tmp.write_bytes(data)
+            converted = self._convert_channel_save(tmp, path, save, game)
         sync.finish_download(rom_file_id, out.channel, out.snapshot)
         if converted:
             # The snapshot's hashes are of the other client's unit, which
@@ -17091,9 +17095,12 @@ class AutoSyncManager:
             return False
         unit = tmp.with_suffix(Path(save.get('file_name') or '').suffix or '.bin')
         os.replace(tmp, unit)
-        if save_convert.convert_into_core(unit, path, platform, core,
-                                          game.get('local_path'), self.log):
-            return True
+        with tempfile.TemporaryDirectory(dir=path.parent, prefix='.convert-') as directory:
+            converted = Path(directory) / path.name
+            if save_convert.convert_into_core(unit, converted, platform, core,
+                                              game.get('local_path'), self.log):
+                os.replace(converted, tmp)
+                return True
         os.replace(unit, tmp)
         return False
 
@@ -17172,13 +17179,10 @@ class AutoSyncManager:
             if data is None:
                 self.log(f"❌ Could not download state slot {slot} of {dest.name}")
                 return False
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            if local is not None and backup:
-                stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
-                shutil.copy2(dest, dest.with_name(dest.name + f'.local-{stamp}'))
-            tmp = dest.with_name(dest.name + '.part')
-            tmp.write_bytes(data)
-            os.replace(tmp, dest)
+            with staged_file(dest, self.is_retroarch_running,
+                             backup_prefix='.local-' if backup else '.backup-',
+                             replace_existing=overwrite) as tmp:
+                tmp.write_bytes(data)
             if shot_path:
                 self._write_state_png(sync, shot_path, dest.with_name(dest.name + '.png'))
             written += 1
@@ -19732,7 +19736,9 @@ class SaveFileHandler(FileSystemEventHandler):
                 return True
             # RetroArch auto-savestate is "<content>.state.auto"; Path.suffix is
             # ".auto" so it won't match the numbered-slot set above — match by name.
-            if self.save_type == 'states' and path.name.lower().endswith('.state.auto'):
+            if self.save_type == 'states' and (
+                    save_channels.state_slot(path.suffix) is not None
+                    or path.name.lower().endswith('.state.auto')):
                 return True
             return False
         except Exception:
