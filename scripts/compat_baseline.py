@@ -34,7 +34,7 @@ def commands(suite):
     if suite == "app":
         return [("app", ROOT / "app", [python, "-m", "pytest", "-q"])]
     if suite == "engine":
-        return [("engine", ROOT / "engine", ["bash", "tests/run.sh"])]
+        return [("engine", ROOT / "engine", [python, "tests/run.py"])]
     if suite == "windows-contracts":
         return [
             (Path(name).stem, ROOT / "engine", [python, f"tests/{name}"])
@@ -194,8 +194,6 @@ def collect(suites, destination):
               "inventory": inventory(), "results": []}
     env = dict(os.environ, LUDO_TEST_PYTHON=sys.executable,
                PYTHONIOENCODING="utf-8", NO_COLOR="1")
-    # The shell runner normally discards output from successful files, including
-    # skip messages. Retain it without changing its normal console behavior.
     env.pop("LUDO_TEST_LOG_DIR", None)
     (destination / "summary.json").write_text(
         json.dumps(report, indent=2) + "\n", encoding="utf-8",
@@ -206,7 +204,7 @@ def collect(suites, destination):
         log = destination / f"{name}.log"
         command_env = dict(env)
         if suite == "engine":
-            command_env["LUDO_TEST_LOG_DIR"] = str((destination / "engine-files").resolve())
+            command = [*command, "--report-dir", str((destination / "engine-files").resolve())]
         with log.open("w", encoding="utf-8") as stream:
             try:
                 if None in command:
@@ -225,29 +223,23 @@ def collect(suites, destination):
         status = result_status(returncode, output, measured, test_command)
         files = []
         if suite == "engine":
-            for filename, file_result in re.findall(
-                    r"^(test_\S+\.py)\s+(PASS|FAIL)$", output, re.MULTILINE):
-                file_log = destination / "engine-files" / f"{filename}.log"
-                if file_log.is_file():
-                    file_output = file_log.read_text(encoding="utf-8", errors="replace")
-                    file_returncode = 0 if file_result == "PASS" else 1
-                else:
-                    file_output = f"Missing retained engine log: {file_log.name}"
-                    file_returncode = None
-                    with log.open("a", encoding="utf-8") as stream:
-                        stream.write(file_output + "\n")
-                file_counts = counts(file_output)
-                files.append({
-                    "name": filename, "counts": file_counts,
-                    "status": result_status(
-                        file_returncode, file_output, file_counts, True,
-                    ),
-                    "log": file_log.relative_to(destination).as_posix(),
-                })
-            if any(item["status"] == "failed" for item in files):
-                status = "failed"
-            elif status == "automated-only" and any(
-                    item["status"] != "automated-only" for item in files):
+            structural = destination / "engine-files" / "summary.json"
+            if structural.is_file():
+                evidence = json.loads(structural.read_text(encoding="utf-8"))
+                files = [{
+                    "name": item["files"][0], "counts": item["evidence"],
+                    "status": "automated-only" if item["status"] == "passed" else "failed",
+                    "failure": item["failure"],
+                } for item in evidence["results"]]
+                measured["engine_files_passed"] = sum(item["status"] == "automated-only" for item in files)
+                measured["engine_files_failed"] = sum(item["status"] == "failed" for item in files)
+                measured["engine_failed_files"] = [item["name"] for item in files if item["status"] == "failed"]
+                status = ("automated-only" if returncode == 0 and files
+                          and len(files) == evidence["selected_files"]
+                          and evidence["status"] == "passed" and not evidence["excluded"]
+                          and all(item["status"] == "automated-only" for item in files)
+                          else "failed")
+            else:
                 status = "incomplete"
         report["results"].append({
             "name": name, "suite": suite, "cwd": str(cwd.relative_to(ROOT)),

@@ -63,7 +63,7 @@ describe("desktop handheld interaction", { skip: !distIsBuilt() ? "run npm run b
         window.__clicks = 0;
         button.focus();
       });
-      await r.page.addScriptTag({ content: `(() => { const require = () => ({ ipcRenderer: { on() {}, sendSync() { return null; } } }); ${preload} })();` });
+      await r.page.addScriptTag({ content: `(() => { const process = { platform: "linux" }; const require = () => ({ ipcRenderer: { on() {}, sendSync() { return null; } } }); ${preload} })();` });
       const setPad = async (buttons) => {
         await r.page.evaluate((indices) => {
           window.__padState.pads = [{ id: "Xbox", connected: true, mapping: "standard", axes: [0, 0],

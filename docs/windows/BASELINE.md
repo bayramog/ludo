@@ -166,8 +166,9 @@ cd ..
 ```
 
 On Windows use the installed venv's `Scripts/python.exe` instead. Do not run
-the complete engine Bash suite on Windows and call its omissions passes: the
-portable full-suite runner/fixture work belongs to #11. `windows-contracts`
+the complete engine Bash suite on Windows and call its omissions passes: use
+#11's `python engine/tests/run.py --native` and reviewed exclusion inventory.
+`windows-contracts`
 explicitly selects existing path/settings, credential, native process-lock,
 backend installation/shutdown and autosync tests, plus a new real desktop
 HTTP/backend clean-user startup test. The latter starts on an OS-assigned
@@ -183,8 +184,10 @@ Each output directory must be new. Reports retain:
 - Exact Git commit and dirty flag, UTC start, OS/architecture, Python/installed
   package versions, Node/npm/pnpm, installed Electron/frontend package versions
   and bundled Sigil hashes.
-- Each command, working directory, duration, exit code, raw fixture log and
+- Each command, working directory, duration, exit code, shell fixture logs and
   separate pytest/unittest cases, Node tests, engine files and custom checks.
+  Engine per-file outcomes come from #11's bounded structural summary, not raw
+  credential-bearing child output.
 - Individual failed engine filenames. Failed exits, reported failures, skipped
   suites and zero/unrecognized test execution fail the collector gate.
 

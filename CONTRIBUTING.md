@@ -102,7 +102,8 @@ Three things to know:
 
 For Windows/Linux compatibility baselines, see
 [docs/windows/BASELINE.md](docs/windows/BASELINE.md). Its collector retains exact
-commit/runtime identities, logs and distinct test counts, without treating
+commit/runtime identities, structured per-file engine evidence and shell logs,
+with distinct test counts, without treating
 hosted runners or browser fixtures as live Windows 11/Steam Deck acceptance.
 
 ## Conventions

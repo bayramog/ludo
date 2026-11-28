@@ -20,6 +20,7 @@ function bridge() {
   };
   runInNewContext(preload, {
     window,
+    process: { platform: "linux" },
     document: {
       readyState: "complete",
       hasFocus: () => state.focused,

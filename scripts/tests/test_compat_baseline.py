@@ -104,7 +104,7 @@ class BaselineTests(unittest.TestCase):
                 self.assertIsNone(report["results"][0]["returncode"])
                 self.assertIn("Could not launch missing", (destination / "missing.log").read_text())
 
-    def test_engine_success_output_is_retained_and_skips_are_not_passes(self):
+    def test_engine_structural_evidence_rejects_skips_and_empty_files(self):
         with tempfile.TemporaryDirectory(prefix="baseline spaces \u00f6\u011f ") as temp:
             root = Path(temp)
             tests = root / "tests"
@@ -113,16 +113,19 @@ class BaselineTests(unittest.TestCase):
             (tests / "test_empty.py").write_text("")
             (tests / "test_passed.py").write_text("print('ok actual check')\n")
             driver = """
-import os
+import json
 from pathlib import Path
-import subprocess
 import sys
-logs = Path(os.environ["LUDO_TEST_LOG_DIR"])
+logs = Path(sys.argv[sys.argv.index("--report-dir") + 1])
 logs.mkdir()
-for test in sorted(Path("tests").glob("test_*.py")):
-    result = subprocess.run([sys.executable, str(test)], capture_output=True)
-    (logs / (test.name + ".log")).write_bytes(result.stdout + result.stderr)
-    print(test.name, "PASS" if result.returncode == 0 else "FAIL")
+results = [
+    {"files": ["test_empty.py"], "status": "failed", "failure": "zero_tests", "evidence": {}},
+    {"files": ["test_passed.py"], "status": "passed", "failure": None, "evidence": {"ok_lines": 1}},
+    {"files": ["test_skipped.py"], "status": "failed", "failure": "unexpected_skip", "evidence": {"skipped": 1}},
+]
+(logs / "summary.json").write_text(json.dumps({
+    "results": results, "selected_files": 3, "excluded": {}, "status": "failed",
+}))
 """
             selected = [("engine", root, [sys.executable, "-c", driver])]
             with patch.object(baseline, "inventory", return_value={}), \
@@ -133,13 +136,14 @@ for test in sorted(Path("tests").glob("test_*.py")):
                 report = json.loads((destination / "summary.json").read_text())
                 result = report["results"][0]
                 self.assertEqual(result["returncode"], 0)
-                self.assertEqual(result["status"], "incomplete")
+                self.assertEqual(result["status"], "failed")
                 self.assertEqual({f["name"]: f["status"] for f in result["files"]}, {
-                    "test_empty.py": "incomplete", "test_passed.py": "automated-only",
-                    "test_skipped.py": "incomplete",
+                    "test_empty.py": "failed", "test_passed.py": "automated-only",
+                    "test_skipped.py": "failed",
                 })
-                self.assertEqual((destination / "engine-files/test_skipped.py.log").read_text(),
-                                 "skip: unsupported platform\n")
+                self.assertEqual(result["counts"]["engine_failed_files"],
+                                 ["test_empty.py", "test_skipped.py"])
+                self.assertFalse((destination / "engine-files/test_skipped.py.log").exists())
 
     def test_collect_keeps_failed_log_and_runs_remaining_commands(self):
         with tempfile.TemporaryDirectory() as temp:
