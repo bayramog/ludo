@@ -210,6 +210,16 @@ class AcceptanceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Duplicate JSON key"):
                 acceptance.load_json(path)
 
+    def test_artifact_links_reject_userinfo_and_report_breaking_characters(self):
+        proof = self.claim("save:included/emu/one")
+        for link in ("http://example.test/proof", "https://@example.test/proof",
+                     "https://:redacted@example.test/proof", "https://example.test/a\nb",
+                     "https://example.test/a\x00b", "https://example.test/a|b"):
+            with self.subTest(link=link):
+                proof["artifacts"] = [link]
+                with self.assertRaisesRegex(ValueError, "HTTPS artifact link"):
+                    acceptance.audit(MATRIX, self.ledger)
+
     def test_inventory_fingerprint_survives_crlf_but_not_content_changes(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "inventory.json"

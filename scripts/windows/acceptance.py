@@ -176,8 +176,8 @@ def audit(matrix, ledger):
                 f"Evidence needs linked artifacts: {name}")
         for link in proof["artifacts"]:
             require(isinstance(link, str) and urlparse(link).scheme == "https" and
-                    urlparse(link).hostname and not urlparse(link).username and
-                    not re.search(r"[\s<>|]", link),
+                    urlparse(link).hostname and urlparse(link).username is None and
+                    urlparse(link).password is None and not re.search(r"[\s<>|\x00-\x1f\x7f]", link),
                     f"Evidence needs an HTTPS artifact link without credentials: {name}")
 
     checks = []

@@ -93,7 +93,7 @@ jobs:
       - name: Fail if any tests skipped
         working-directory: desktop
         run: |
-          if grep -qE "skipping render tests|no build at|^# skipped [1-9][0-9]*" test-output.txt; then
+          if grep -qE "skipping render tests|no build at|(^|[[:space:]])skipped [1-9][0-9]*" test-output.txt; then
             echo "::error::Tests skipped -- all desktop suites must run in CI."
             exit 1
           fi
