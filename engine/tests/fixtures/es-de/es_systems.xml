@@ -1,0 +1,13 @@
+<?xml version="1.0"?>
+<systemList>
+  <system>
+    <name>snes</name>
+    <fullname>Super Nintendo</fullname>
+    <path>%ROMPATH%/snes</path>
+    <extension>.sfc</extension>
+    <command label="Default">%EMULATOR_RETROARCH% -L %CORE_RETROARCH%\snes9x_libretro.dll %ROM%</command>
+    <command label="Alternative">%EMULATOR_RETROARCH% -L %CORE_RETROARCH%\bsnes_libretro.dll %ROM%</command>
+    <platform>snes</platform>
+    <theme>snes</theme>
+  </system>
+</systemList>
