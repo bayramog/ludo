@@ -21,6 +21,10 @@ from .save_adapters import FileSaveAdapter, _is_link, portable_member, require_i
 
 # Keys come from the cited templates/native source; values always come from the
 # selected installation's effective configuration, never from this table.
+THREEDS_STORAGE_KEYS = {
+    'nand': ('Data%20Storage', 'nand_directory'),
+    'sdmc': ('Data%20Storage', 'sdmc_directory'),
+}
 ROOT_KEYS = {
     'amiberry': ('flat', {
         'states': ('savestate_dir',),
@@ -29,14 +33,8 @@ ROOT_KEYS = {
     }),
     'arcadeduck': ('ini', {'states': ('Folders', 'SaveStates')}),
     'ares': ('bml', {'saves': ('Paths', 'Saves')}),
-    'azahar': ('qt', {
-        'nand': ('Data%20Storage', 'nand_directory'),
-        'sdmc': ('Data%20Storage', 'sdmc_directory'),
-    }),
-    'citra': ('qt', {
-        'nand': ('Data%20Storage', 'nand_directory'),
-        'sdmc': ('Data%20Storage', 'sdmc_directory'),
-    }),
+    'azahar': ('qt', THREEDS_STORAGE_KEYS),
+    'citra': ('qt', THREEDS_STORAGE_KEYS),
     'capriceforever': ('ini', {'states': ('Snapshot', 'SnapshotDirectory')}),
     'blastem': ('braces', {'game': ('ui', 'save_path')}),
     'cemu': ('xml', {'mlc': ('mlc_path',)}),
