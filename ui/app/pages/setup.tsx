@@ -1,5 +1,5 @@
 import { cloneElement, useEffect, useRef, useState } from "react";
-import { finishOnboarding, getConfig, getProfiles, getRommLogo, getSteamTileStatus, pairDevice, repairEmulatorPaths, saveConfig, setDeviceNameRpc, setLibraryPaths, setSteamTile, testRommConnection } from "../rpc";
+import { finishOnboarding, getConfig, getInstallationSetup, getProfiles, getRommLogo, getSteamTileStatus, pairDevice, repairEmulatorPaths, saveConfig, setDeviceNameRpc, setLibraryPaths, setSteamTile, testRommConnection } from "../rpc";
 import { FileSelectionType, Focusable, Navigation, host, openFilePicker, showModal, ModalRoot, GamepadButton } from "@ludo/host";
 import { toaster } from "../toast";
 import { V2 } from "../theme";
@@ -11,6 +11,7 @@ import { V2Bg } from "../media";
 import { V2_FOCUS_STYLE } from "../focus";
 import { discardNewProfile } from "../profiles";
 import { QrCode, pickerStart, useQrPairing } from "../pairing";
+import { InstallationSetupSection } from "../installationSetup";
 import { EmuStalePath, InstallProgressBar, PlatformSyncList, installSize, loadEmulatorStatus, publishEmulatorStatus, startEmulatorInstall, useEmulatorInstall, useEmulatorStatus, usePlatformSync, setWizardOpen} from "../emulator";
 // First run: welcome, connect, folders, done.
 //
@@ -215,6 +216,7 @@ export function FoldersSection() {
   ].filter(Boolean) as any[];
 
   return (
+    <>
     <V2SettingsSection title="Emulator & folders">
       {/* One card, not one per folder: these are a single answer to "what did
           Ludo find and where does my library live", and reading them as a block
@@ -232,6 +234,8 @@ export function FoldersSection() {
         }))}
       </div>
     </V2SettingsSection>
+    <InstallationSetupSection />
+    </>
   );
 }
 // Per-folder actions, in the account-menu chrome. A on a folder row opens this
@@ -379,6 +383,15 @@ export function SetupWizard() {
   // flag: installing from inside the step would drop the step out from under
   // the user mid-install, shifting every index after it.
   const [hasEmuStep, setHasEmuStep] = useState<boolean | null>(null);
+  const [hasInstallationsStep, setHasInstallationsStep] = useState<boolean | null>(null);
+  useEffect(() => {
+    getInstallationSetup([]).then((reply) => {
+      setHasInstallationsStep(!!reply?.enabled);
+    }).catch(() => {
+      setHasInstallationsStep(false);
+      toaster.toast({ title: 'Installation diagnostics', body: 'Could not inspect installations. Retry from Settings.' });
+    });
+  }, []);
   useEffect(() => {
     if (emu && hasEmuStep === null) setHasEmuStep(!emu.installed);
   }, [emu, hasEmuStep]);
@@ -410,7 +423,8 @@ export function SetupWizard() {
   // Steps are addressed by name, not by index: the Emulator step is conditional,
   // so every `step === 2` in here would otherwise mean a different page
   // depending on what is installed.
-  const STEPS = ['welcome', 'connect', ...(hasEmuStep ? ['emulator'] : []), 'folders',
+  const STEPS = ['welcome', 'connect', ...(hasEmuStep ? ['emulator'] : []),
+    ...(hasInstallationsStep ? ['installations'] : []), 'folders',
     ...(hasPlatformStep ? ['platforms'] : []), 'ready'];
   const TOTAL = STEPS.length;
   const cur = STEPS[Math.min(step, TOTAL - 1)];
@@ -418,6 +432,7 @@ export function SetupWizard() {
   const urlFocusRef = useAutoFocus(cur === 'connect', step);
   const emuNextRef = useAutoFocus(cur === 'emulator', step);
   const foldersNextRef = useAutoFocus(cur === 'folders', step);
+  const installationsNextRef = useAutoFocus(cur === 'installations', step);
   const platformsNextRef = useAutoFocus(cur === 'platforms', step);
   const finishFocusRef = useAutoFocus(cur === 'ready', step);
 
@@ -836,7 +851,8 @@ export function SetupWizard() {
                 Connect to your RomM server to browse, download, and sync saves.
               </div>
               <div style={{ marginTop: '8px', display: 'flex', gap: '10px' }}>
-                <GameActionButton variant="emphasized" label="Get started" focusRef={startFocusRef} icon={<FaPlay size={13} style={{ marginLeft: '2px' }} />} onClick={next} />
+                <GameActionButton variant="emphasized" label="Get started" disabled={hasInstallationsStep === null}
+                  focusRef={startFocusRef} icon={<FaPlay size={13} style={{ marginLeft: '2px' }} />} onClick={next} />
                 {/* A new profile starts here, signed out: Back drops it and
                     returns to the profile it was added from. */}
                 {otherProfiles && (
@@ -1068,6 +1084,16 @@ export function SetupWizard() {
               </div>
             );
           })()}
+
+          {cur === 'installations' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', width: '100%' }}>
+              <InstallationSetupSection />
+              {footer(
+                <GameActionButton icon={null} variant="emphasized" label="Continue with existing emulator settings"
+                  focusRef={installationsNextRef} onClick={next} />
+              )}
+            </div>
+          )}
 
           {cur === 'folders' && (
             <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px', width: '100%' }}>
