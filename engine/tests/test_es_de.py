@@ -13,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from emudeck_fixture import directory_link, remove_directory_link
 _home = tempfile.TemporaryDirectory(prefix='ludo-esde-tests-')
 os.environ.update(HOME=_home.name, USERPROFILE=_home.name,
                   LOCALAPPDATA=str(Path(_home.name) / 'local'),
@@ -482,10 +483,8 @@ class EsDeTests(unittest.TestCase):
         plan = self.export()
         outside = self.root / 'outside'
         shutil.move(str(plan.target.parent), outside)
-        try:
-            plan.target.parent.symlink_to(outside, target_is_directory=True)
-        except OSError as error:
-            self.fail(f'Symlink fixture requires permission: {error}')
+        directory_link(plan.target.parent, outside)
+        self.addCleanup(remove_directory_link, plan.target.parent)
         for action in (self.plan, lambda: es_de.commit(plan, plan.token, frontend_closed=True),
                        lambda: es_de.rollback(plan.target, frontend_closed=True)):
             with self.assertRaisesRegex(es_de.EsDeError, 'Symlink'):

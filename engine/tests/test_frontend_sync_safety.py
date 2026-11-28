@@ -50,9 +50,13 @@ class FrontendSafetyTests(unittest.TestCase):
             kernelbase=SimpleNamespace(QueryInterruptTime=total,
                                        QueryUnbiasedInterruptTime=awake),
             ntdll=SimpleNamespace(NtQuerySystemInformation=boot))
+
+        def load(name, **kwargs):
+            self.assertIn(name, ('kernelbase', 'ntdll'))
+            return getattr(api, name)
+
         with patch.object(play_sessions, 'os', SimpleNamespace(name='nt')), patch.object(
-                ctypes, 'WinDLL', side_effect=lambda name, **kw:
-                api.ntdll if name == 'ntdll' else api.kernelbase, create=True):
+                ctypes, 'WinDLL', side_effect=load, create=True):
             self.assertEqual(play_sessions.suspended_seconds(), 60)
             self.assertEqual(play_sessions.boot_id(), str(guid))
             api.kernelbase.QueryUnbiasedInterruptTime = lambda ptr: 0

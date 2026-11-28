@@ -3,14 +3,16 @@
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from emudeck_fixture import directory_link, remove_directory_link
 from romm_sync_engine import frontend_metadata as M
 
 
@@ -43,7 +45,7 @@ class MetadataTests(unittest.TestCase):
             if element is None:
                 element = ET.SubElement(game, field)
             element.text = text
-        tree.write(self.path, encoding='utf-8')
+        self.path.write_bytes(ET.tostring(tree.getroot(), encoding='utf-8'))
 
     def test_preview_idempotence_xml_and_windows_paths(self):
         self.games[0]['fields']['name'] += ' \u6771\u4eac'
@@ -633,20 +635,34 @@ exporter.apply('server', games, exporter.preview('server', games)['token'], fron
         self.assertEqual(before, [self.path.read_bytes(), self.exporter.ledger.read_bytes()])
         self.assertFalse(self.exporter.journal.exists())
 
+    def test_windows_junction_metadata_is_rejected_before_reading(self):
+        info = Mock(st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        with patch.object(Path, 'lstat', return_value=info), \
+                patch.object(Path, 'read_bytes') as read:
+            with self.assertRaisesRegex(ValueError, 'junction'):
+                M._read(self.path)
+        read.assert_not_called()
+
     def test_symlink_media_escape_and_symlink_target_are_rejected(self):
         with tempfile.TemporaryDirectory(prefix='outside-metadata-') as outside:
             image = Path(outside) / 'cover.png'
             image.write_bytes(b'not ours')
-            try:
+            if os.name == 'nt':
+                linked = self.root / 'linked-media'
+                directory_link(linked, Path(outside))
+                self.addCleanup(remove_directory_link, linked)
+                media = './linked-media/cover.png'
+            else:
                 (self.root / 'cover.png').symlink_to(image)
-            except OSError as error:
-                if os.name == 'nt' and getattr(error, 'winerror', None) == 1314:
-                    self.skipTest('Windows account lacks symlink privilege (error 1314)')
-                raise
-            self.games[0]['fields']['image'] = './cover.png'
+                media = './cover.png'
+            self.games[0]['fields']['image'] = media
             with self.assertRaises(ValueError):
                 self.apply()
-            self.path.symlink_to(Path(outside) / 'gamelist.xml')
+            if os.name == 'nt':
+                directory_link(self.path, Path(outside))
+                self.addCleanup(remove_directory_link, self.path)
+            else:
+                self.path.symlink_to(Path(outside) / 'gamelist.xml')
             with self.assertRaises(ValueError):
                 self.apply()
 

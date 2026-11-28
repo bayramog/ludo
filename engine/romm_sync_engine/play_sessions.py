@@ -92,7 +92,7 @@ def suspended_seconds():
         if os.name == 'nt':
             import ctypes
             total, awake = ctypes.c_uint64(), ctypes.c_uint64()
-            kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+            kernel = ctypes.WinDLL('kernelbase', use_last_error=True)
             kernel.QueryInterruptTime.argtypes = [ctypes.POINTER(ctypes.c_uint64)]
             kernel.QueryInterruptTime.restype = None
             kernel.QueryUnbiasedInterruptTime.argtypes = [ctypes.POINTER(ctypes.c_uint64)]

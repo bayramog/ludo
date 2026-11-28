@@ -111,7 +111,7 @@ def relative_rom_path(root, path):
 def frontend_running():
     for process in psutil.process_iter():
         try:
-            if process.name().casefold() in (
+            if process.is_running() and process.name().casefold() in (
                     "emulationstation.exe", "emulationstation"):
                 return True
         except psutil.NoSuchProcess:
