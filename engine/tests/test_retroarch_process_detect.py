@@ -40,7 +40,8 @@ def running(procs):
         setattr(fake, err, type(err, (Exception,), {}))
     sys.modules['psutil'] = fake
     m = AutoSyncManager.__new__(AutoSyncManager)
-    return m.is_retroarch_running()
+    with patch.object(sys, 'platform', 'linux'):
+        return m.is_retroarch_running()
 
 
 ARGV = ['/app/retrodeck/components/retroarch/bin/retroarch', '-L',

@@ -10,6 +10,7 @@ import shutil
 import threading
 import pickle
 import time
+import tempfile
 import logging
 import copy
 from functools import wraps
@@ -42,6 +43,12 @@ import queue
 from collections import defaultdict, deque, OrderedDict
 import struct
 import zipfile as _zipfile
+
+
+def _retroarch_executable(value):
+    if sys.platform == 'win32':
+        return PureWindowsPath(value).name.casefold() == 'retroarch.exe'
+    return Path(value).name.lower() == 'retroarch'
 
 
 # RomM zips a game folder on the fly, and some of those archives carry an extra
@@ -6212,6 +6219,7 @@ class RomMClient:
         if not self.ensure_authenticated() or not save_id:
             return False
 
+        response = None
         try:
             download_url = urljoin(self.base_url, f"/api/{save_type}/{save_id}/content")
             params = []
@@ -6229,6 +6237,7 @@ class RomMClient:
             # Retry without device_id on 404
             if response.status_code == 404 and device_id:
                 download_url = urljoin(self.base_url, f"/api/{save_type}/{save_id}/content")
+                response.close()
                 response = self.session.get(download_url, stream=True, timeout=30)
                 used_device_id = False
 
@@ -6236,6 +6245,7 @@ class RomMClient:
             if response.status_code != 200 and fallback_url:
                 full_fallback = urljoin(self.base_url, fallback_url)
                 logging.debug(f"Trying fallback URL for {save_type} {save_id}: {fallback_url}")
+                response.close()
                 response = self.session.get(full_fallback, stream=True, timeout=30)
                 used_device_id = False
 
@@ -6269,6 +6279,9 @@ class RomMClient:
         except Exception as e:
             logging.warning(f"Error downloading {save_type} {save_id}: {e}")
             return False
+        finally:
+            if response is not None:
+                response.close()
 
     def get_save_history(self, rom_id):
         """Fetch all server saves/states for a ROM via its detail endpoint.
@@ -10422,11 +10435,16 @@ class RetroArchInterface:
                     if proc.info['pid'] == me or proc.info['status'] in ('zombie', 'dead'):
                         continue
                     name = (proc.info['name'] or '').lower()
-                    if name == 'retroarch':
+                    if _retroarch_executable(name):
                         return True
                     if name in _NOT_EMULATORS:
                         continue
-                    cmd = ' '.join(proc.info['cmdline'] or []).lower()
+                    argv = proc.info['cmdline'] or []
+                    if argv and _retroarch_executable(argv[0]):
+                        return True
+                    if sys.platform == 'win32':
+                        continue
+                    cmd = ' '.join(argv).lower()
                     # A real launch: the flatpak/snap wrapper running the
                     # emulator with a core.
                     if (('org.libretro.retroarch' in cmd
@@ -13790,19 +13808,19 @@ class AutoSyncManager:
                         continue
                     
                     # More specific detection - exclude our own AppImage
-                    if name == 'retroarch' or (os.name == 'nt' and name == 'retroarch.exe'):
+                    if _retroarch_executable(name):
                         return True
                     # The process name is the main thread's, and a core may
                     # rename that thread (PPSSPP does), so check the program
                     # too. The app_id test below can't catch this one: our
                     # launches pass --appendconfig <app>-launch.cfg, which puts
                     # the app's own name on RetroArch's command line.
-                    executable = (PureWindowsPath(cmdline[0]) if os.name == 'nt'
-                                  else Path(cmdline[0])) if cmdline else None
-                    if executable and executable.name.lower() in (
-                            ('retroarch', 'retroarch.exe') if os.name == 'nt' else ('retroarch',)):
+                    if cmdline and _retroarch_executable(cmdline[0]):
                         return True
-                    elif len(cmdline) > 0:
+                    elif len(cmdline) > 0 and sys.platform != 'win32':
+                        if name in ('python', 'python3', 'bash', 'sh', 'zsh', 'fish',
+                                    'node', 'grep', 'pgrep', 'ugrep', 'awk', 'sed'):
+                            continue
                         cmd_str = ' '.join(cmdline).lower()
                         # Exclude our own app but include real RetroArch
                         if ('retroarch' in cmd_str and 
@@ -14796,6 +14814,9 @@ class AutoSyncManager:
 
         Returns a short description of what it did, or '' for nothing.
         """
+        if self.is_retroarch_running():
+            self.log("Save relocation deferred while RetroArch is running; retry after exit")
+            return ''
         # Flip sorting BEFORE deciding where the save belongs: this runs ahead
         # of build_launch_command, so reading the mode first would file the
         # save for the old layout and RetroArch would then read the new one.
@@ -14997,6 +15018,9 @@ class AutoSyncManager:
         Another core's folder is never a source: state compatibility is not
         implied by a shared content name. Returns a description or ''.
         """
+        if self.is_retroarch_running():
+            self.log("State relocation deferred while RetroArch is running; retry after exit")
+            return ''
         try:
             base, target_dir, _ = self.state_location_for_game(game, core_name)
             if not target_dir:
@@ -17073,6 +17097,9 @@ class AutoSyncManager:
         bytes are the channel's, whatever name the other device gave them.
         A local copy holding work the server lacks is kept beside it first.
         """
+        if self.is_retroarch_running():
+            self.log("Channel restore deferred while RetroArch is running; retry after exit")
+            return save_channels.ChannelOutcome('failed', reason='RetroArch is running; retry after exit')
         save = (out.snapshot or {}).get('save')
         artifacts = {}
         converted = False
@@ -17192,6 +17219,9 @@ class AutoSyncManager:
         from a client that only syncs some slots. ``backup`` keeps a differing
         local state beside the new one, as a downloaded save does.
         """
+        if self.is_retroarch_running():
+            self.log("State restore deferred while RetroArch is running; retry after exit")
+            return False
         bank = ((snapshot or {}).get('states') or {}).get(states.core) or {}
         if not bank:
             return True
@@ -17512,6 +17542,10 @@ class AutoSyncManager:
                             summary['skipped_standalone'] = \
                                 summary.get('skipped_standalone', 0) + 1
                         continue
+                    if self.is_retroarch_running():
+                        summary['deferred'] = summary.get('deferred', 0) + 1
+                        self.log("Save download deferred while RetroArch is running")
+                        continue
                     ok = self.romm_client.download_save_by_id(
                         op.get('save_id'), 'saves', target,
                         device_id=device_id, session_id=session_id,
@@ -17530,6 +17564,10 @@ class AutoSyncManager:
                     # since. Ignored, it would linger here and (on servers
                     # before 5.4, which answered "upload") come straight back.
                     entry = inv_by_key.get((rom_id, slot))
+                    if self.is_retroarch_running():
+                        summary['deferred'] = summary.get('deferred', 0) + 1
+                        self.log("Save deletion deferred while RetroArch is running")
+                        continue
                     if self._apply_server_delete(entry):
                         summary['deleted'] += 1
                     else:
@@ -17566,6 +17604,10 @@ class AutoSyncManager:
                                 summary['errors'] += 1
                                 _errored_paths.add(str(entry['_path']))
                     elif choice == 'server':
+                        if self.is_retroarch_running():
+                            summary['deferred'] = summary.get('deferred', 0) + 1
+                            self.log("Conflict restore deferred while RetroArch is running")
+                            continue
                         # Back up local before overwriting it — whatever chose
                         # 'server' (resolver or preference), never lose local work.
                         if entry:
@@ -18818,8 +18860,14 @@ class AutoSyncManager:
 
             if rom_id:
                 self.log(f"🔄 Pre-launch sync for {game_name}...")
+                if self.is_retroarch_running():
+                    self.log(f"Pre-launch restore deferred for {game_name}: RetroArch is running")
+                    return
                 self.download_saves_for_specific_game(game, core_name=core_name)
-                self.log(f"✅ Pre-launch sync complete for {game_name}")
+                if self.is_retroarch_running():
+                    self.log(f"Pre-launch restore deferred for {game_name}: RetroArch started")
+                    return
+                self.log(f"Pre-launch restore attempt finished for {game_name}; see sync results above")
             else:
                 self.log(f"⚠️ No ROM ID available for pre-launch sync of {game_name}")
         
@@ -19027,6 +19075,9 @@ class AutoSyncManager:
         decides the per-core destination folder instead of the emulator RomM
         recorded from whichever device uploaded them (see _target_core_dir).
         """
+        if self.is_retroarch_running():
+            self.log("Game restore deferred while RetroArch is running; retry after exit")
+            return
         try:
             from gi.repository import Adw as _Adw
         except ImportError:
@@ -19502,6 +19553,9 @@ class AutoSyncManager:
                             skipped_count += 1
 
                     if not skip and original_filename and emulator_save_dir and final_path:
+                        if self.is_retroarch_running():
+                            self.log("Save restore deferred: RetroArch started during sync")
+                            return
                         downloads_attempted += 1
                         emulator_save_dir.mkdir(parents=True, exist_ok=True)
 
@@ -19631,6 +19685,9 @@ class AutoSyncManager:
                             skipped_count += 1
 
                     if not skip and original_filename and emulator_state_dir and final_path:
+                        if self.is_retroarch_running():
+                            self.log("State restore deferred: RetroArch started during sync")
+                            return
                         downloads_attempted += 1
                         emulator_state_dir.mkdir(parents=True, exist_ok=True)
 
@@ -19749,6 +19806,14 @@ class SaveFileHandler(FileSystemEventHandler):
         # Only process file events, not directory events
         if not event.is_directory and self.is_save_file(event.src_path):
             self.callback(event.src_path, self.save_type)
+
+    def on_created(self, event):
+        if not event.is_directory and self.is_save_file(event.src_path):
+            self.callback(event.src_path, self.save_type)
+
+    def on_moved(self, event):
+        if not event.is_directory and self.is_save_file(event.dest_path):
+            self.callback(event.dest_path, self.save_type)
 
     def is_save_file(self, file_path):
         """Check if the file is a save file we should monitor"""

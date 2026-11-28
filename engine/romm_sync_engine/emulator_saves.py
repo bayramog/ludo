@@ -27,6 +27,7 @@ import os
 import re
 import shutil
 import signal
+import sys
 import time
 import zipfile
 from pathlib import Path
