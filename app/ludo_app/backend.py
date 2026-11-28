@@ -5830,6 +5830,14 @@ class LudoBackend:
         """
         return select_release(channel, asset_suffix or self._host.asset_suffix)
 
+    def _update_restriction(self):
+        if self._host.updates_enabled:
+            return None
+        message = "Close Ludo and update manually; this installation has no supported in-app updater"
+        logging.info(f"[UPDATE] {message}")
+        return {'success': False, 'available': False,
+                'current': self._host.version, 'message': message}
+
     async def check_for_update(self, channel: str = None,
                                asset_suffix: str = None):
         """Query GitHub for a newer release on the selected channel.
@@ -5838,6 +5846,9 @@ class LudoBackend:
         notes, url, asset_name}. `available` is only True when a newer version
         AND a downloadable asset both exist.
         """
+        restriction = self._update_restriction()
+        if restriction is not None:
+            return restriction
         import requests
         try:
             asset_suffix = asset_suffix or self._host.asset_suffix
@@ -5905,6 +5916,9 @@ class LudoBackend:
 
     async def download_update(self, url: str, asset_name: str = None):
         """Download a release zip into the plugin runtime dir. Returns its path."""
+        restriction = self._update_restriction()
+        if restriction is not None:
+            return restriction
         try:
             import requests
             if not url:
@@ -5960,6 +5974,9 @@ class LudoBackend:
         Returns {'success', 'restart_required'}. The caller is responsible for
         relaunching: the swap only takes effect on the next start.
         """
+        restriction = self._update_restriction()
+        if restriction is not None:
+            return restriction
         try:
             target = os.environ.get('APPIMAGE')
             if not target:

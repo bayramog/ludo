@@ -26,12 +26,14 @@ class HostProfile:
                    they want ('-decky.zip' vs '-x86_64.AppImage').
     download_dir:  writable directory for downloaded update artifacts.
     name:          human-readable host, for logs.
+    updates_enabled: whether this installation has a supported in-app updater.
     """
 
     version: str
     asset_suffix: str
     download_dir: Path
     name: str = "unknown"
+    updates_enabled: bool = True
 
     def __post_init__(self):
         object.__setattr__(self, "version", str(self.version).lstrip("vV"))

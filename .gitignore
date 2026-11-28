@@ -109,6 +109,8 @@ node_modules/
 # desktop packaging outputs
 desktop/runtime/
 desktop/release/
+engine/build/
+app/build/
 
 # Local libsigil build (scripts/build_sigil.sh). The build directory is scratch;
 # the copy the script installs into the engine package is a SHIPPED artifact and

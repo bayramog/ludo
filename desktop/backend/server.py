@@ -75,9 +75,10 @@ DESKTOP_ARCH = {"amd64": "x86_64", "arm64": "aarch64"}.get(
     platform.machine().lower(), platform.machine().lower())
 DESKTOP_HOST = HostProfile(
     version=read_package_version(DESKTOP_DIR / "package.json"),
-    asset_suffix=f"-{DESKTOP_ARCH}.AppImage",
-    download_dir=Path.home() / ".config" / "ludo" / "updates",
+    asset_suffix="-win-x64-setup.exe" if os.name == "nt" else f"-{DESKTOP_ARCH}.AppImage",
+    download_dir=(_paths.machine_dir() if os.name == "nt" else Path.home() / ".config" / "ludo") / "updates",
     name="desktop",
+    updates_enabled=os.name != "nt",
 )
 
 STATIC_ROOT = Path(__file__).resolve().parent.parent / "dist"

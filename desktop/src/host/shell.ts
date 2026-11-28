@@ -28,6 +28,7 @@ import type {
  * of this adapter and the UI asks about capabilities instead.
  */
 type DesktopBridge = {
+  selfUpdate?: boolean;
   quit?: () => void;
   restart?: () => void;
   reloadBackend?: () => void;
@@ -97,7 +98,7 @@ const capabilities: HostCapabilities = {
   // The release asset is a single AppImage. We download it, swap the running
   // file, and the swap only takes effect on restart.
   get selfUpdate() {
-    return !!bridge()?.restart;
+    return !!bridge()?.restart && bridge()?.selfUpdate !== false;
   },
   get exit() {
     return !!bridge()?.quit;

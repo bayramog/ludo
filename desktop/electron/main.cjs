@@ -1,4 +1,4 @@
-// Ludo — Electron desktop shell. The release workflow builds a Linux AppImage.
+// Ludo — Electron desktop shell. Linux AppImages and Windows x64 packages.
 //
 // Replaces an earlier GTK3/WebKit2GTK shell. Same lifecycle: spawn the
 // existing Python backend (backend/server.py) on a free localhost port at launch,

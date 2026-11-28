@@ -131,6 +131,16 @@ test("desktop: a PC has a real keyboard, so there is none to summon", async () =
   assert.doesNotThrow(() => host.keyboard.hide());
 });
 
+test("desktop: Windows keeps exit and profile reload without offering AppImage updates", async () => {
+  globalThis.window = {
+    __rommDesktop: { selfUpdate: false, restart() {}, quit() {}, reloadBackend() {} },
+  };
+  globalThis.document = {};
+  const { host } = await loadShell(DESKTOP);
+  assert.equal(host.capabilities.selfUpdate, false);
+  assert.equal(host.capabilities.exit, true);
+});
+
 test("desktop: toasts are ours to place, and there is one document", async () => {
   const doc = { marker: "the only document" };
   globalThis.window = {};

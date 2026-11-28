@@ -86,3 +86,26 @@ def test_both_hosts_coexist_in_one_process():
 def test_download_dir_comes_from_the_host_not_the_environment(monkeypatch):
     monkeypatch.setenv("DECKY_PLUGIN_RUNTIME_DIR", "/tmp/should-be-ignored")
     assert LudoBackend(host=DESKTOP)._host.download_dir == Path("/tmp/desk-rt")
+
+
+@pytest.mark.parametrize("method,args", [
+    ("check_for_update", ("beta", "-decky.zip")),
+    ("download_update", ("https://example.invalid/update", "update.zip")),
+    ("apply_appimage_update", ("downloaded.AppImage",)),
+])
+async def test_manual_only_host_never_enters_an_existing_updater(monkeypatch, tmp_path, method, args):
+    host = HostProfile("1.2.3", "-win-x64-setup.exe", tmp_path / "updates",
+                       "desktop", updates_enabled=False)
+    backend = LudoBackend(host=host)
+    async def unexpected_io(*args):
+        pytest.fail("manual-only update attempted network or file I/O")
+    monkeypatch.setattr(backend, "_run_rpc_io", unexpected_io)
+    installed = tmp_path / "installed"
+    installed.write_bytes(b"unchanged installed application")
+    monkeypatch.setenv("APPIMAGE", str(installed))
+    result = await getattr(backend, method)(*args)
+    assert result["success"] is False
+    assert result["available"] is False
+    assert "update manually" in result["message"]
+    assert installed.read_bytes() == b"unchanged installed application"
+    assert not host.download_dir.exists()
