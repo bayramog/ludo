@@ -1,5 +1,11 @@
 # RetroBat 8.3.1 discovery fixtures
 
+`es_systems-launcher.cfg` is the separate hand-authored launcher schema fixture
+for #16, including excluded `pico8`. `gameinfo.xml` and the controller values
+are synthetic, not a captured installation. Launcher parser cross-check:
+`RetroBat-Official/emulatorlauncher@2b713647a29747d7838c66d77abbad95f928028b`.
+Neither reference revision proves the behavior of a live 8.3.1 binary.
+
 Reduced real template data from RetroBat tag `8.3.1`, commit
 `ec36b1310a72c9ba5cd159525f96bbf0246170aa`:
 

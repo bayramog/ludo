@@ -1,0 +1,41 @@
+name: RetroBat launcher contract
+
+on:
+  push:
+    branches: ['**']
+    tags-ignore: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  launcher:
+    name: Launcher (${{ matrix.os }}, Python ${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.11', '3.13']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Record native runtime
+        run: python -c "import platform, sys; print(platform.platform()); print(sys.version)"
+      - name: Install shared engine and backend tests
+        run: |
+          python -m pip install -e engine
+          python -m pip install -e "app[test]"
+      # Windows compiles a local .NET executable under the selected portable
+      # root and exercises real CreateProcess argv/cwd. No RetroBat binary,
+      # controller, user ROM or Windows 11 support is implied by this probe.
+      - name: Frontend argv, native child ownership and backend dispatch
+        run: python -m pytest -q app/tests/test_retrobat_launcher.py --junitxml=retrobat-tests.xml
+      - name: Require native Windows executable probes
+        if: runner.os == 'Windows'
+        run: |
+          python -c "import xml.etree.ElementTree as E; t=[x for x in E.parse('retrobat-tests.xml').iter('testcase') if x.get('name','').startswith('test_native_windows_executable_argv')]; assert len(t)==3 and all(x.find('skipped') is None for x in t), 'Native Windows executable probes must run'"

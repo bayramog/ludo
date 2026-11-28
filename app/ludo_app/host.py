@@ -27,6 +27,8 @@ class HostProfile:
     download_dir:  writable directory for downloaded update artifacts.
     name:          human-readable host, for logs.
     updates_enabled: whether this installation has a supported in-app updater.
+    retrobat_root: explicit installation/launcher capability; None preserves the
+                   existing Linux/Decky launcher. No auto-discovery/fallback.
     """
 
     version: str
@@ -34,10 +36,13 @@ class HostProfile:
     download_dir: Path
     name: str = "unknown"
     updates_enabled: bool = True
+    retrobat_root: Path | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "version", str(self.version).lstrip("vV"))
         object.__setattr__(self, "download_dir", Path(self.download_dir))
+        if self.retrobat_root is not None:
+            object.__setattr__(self, "retrobat_root", Path(self.retrobat_root))
 
 
 def read_package_version(package_json: Path, fallback: str = "0.0.0") -> str:
