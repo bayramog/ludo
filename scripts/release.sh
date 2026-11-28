@@ -48,7 +48,8 @@ preflight() {
   git fetch --quiet --tags origin
   local local_head remote_head
   local_head="$(git rev-parse HEAD)"
-  remote_head="$(git rev-parse "origin/$branch" 2>/dev/null || echo "$local_head")"
+  remote_head="$(git rev-parse "origin/$branch")" \
+    || die "origin/$branch is missing; publish the branch before cutting a release"
   [ "$local_head" = "$remote_head" ] || die "HEAD differs from origin/$branch; push or pull first"
 
   echo "current: decky=$(pkg_version "$DECKY_PKG") desktop=$(pkg_version "$DESK_PKG")"
@@ -94,8 +95,9 @@ preflight strict
 # Ranking uses the shipping _version_key rather than `sort -V`, which disagrees
 # with semver on pre-releases (it ranks 1.0.0-beta.8 above 1.0.0). Borrowing the
 # shipping comparator means this check and the updater can never disagree.
-if TAGS="$(gh release list --limit 100 --json tagName -q '.[].tagName' 2>/dev/null)" \
-   && [ -n "$TAGS" ]; then
+TAGS="$(gh api --paginate "repos/{owner}/{repo}/releases" --jq '.[].tag_name')" \
+  || die "cannot enumerate releases; refusing to assume no versions are published"
+if [ -n "$TAGS" ]; then
   VERSION="$VERSION" TAGS="$TAGS" python3 - <<'PY' || exit 1
 import os, sys
 sys.path[:0] = ['app', 'engine']
