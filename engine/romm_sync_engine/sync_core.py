@@ -12484,10 +12484,11 @@ class RetroArchInterface:
             if stem.lower().endswith('.state.auto'):
                 stem = stem[:-len('.state.auto')]
             stem = re.sub(r'\.state\d*$', '', stem, flags=re.IGNORECASE)
-            existing = {p.name.casefold() if os.name == 'nt' else p.name
-                        for p in dest_dir.iterdir()} if dest_dir.is_dir() else set()
+            existing = {f.get('name', '').casefold() for f in local}
+            if dest_dir.is_dir():
+                existing.update(p.name.casefold() for p in dest_dir.iterdir())
             n = 1
-            while any((name.casefold() if os.name == 'nt' else name) in existing
+            while any(name.casefold() in existing
                       for name in (f"{stem}.state{n}", f"{stem}.state{n}.png")):
                 n += 1
             tgt_name = f"{stem}.state{n}"
@@ -12513,7 +12514,9 @@ class RetroArchInterface:
             else:
                 logging.info(msg)
         try:
-            writing = lambda: bool(emulator_saves.runtime_pids('retroarch'))
+            writing = lambda: self.emulator_process_running() or bool(emulator_saves.runtime_pids('retroarch'))
+            if self.emulator_process_running():
+                raise RuntimeError('Close RetroArch before restoring a save or state; then retry.')
             dest_dir, tgt_name = self.resolve_restore_dest(game, entry, save_type, as_copy,
                                                            local_name=local_name,
                                                            default_dir=default_dir)
@@ -12525,8 +12528,6 @@ class RetroArchInterface:
                 raise ValueError('Restore filename must be a single member')
             dest = Path(dest_dir) / tgt_name
             save_id = entry.get('id')
-            if self.emulator_process_running():
-                raise RuntimeError('Close RetroArch before restoring a save or state version.')
             import tempfile
             dest.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix='.ludo-download-', dir=dest.parent) as td:
@@ -12536,6 +12537,8 @@ class RetroArchInterface:
                 if not ok:
                     return {'success': False, 'dest': str(dest), 'tgt_name': tgt_name,
                             'error': f'Failed to restore {save_type} id={save_id}'}
+                if self.emulator_process_running():
+                    raise RuntimeError('RetroArch started during restore; close it and retry.')
                 artifacts = {dest: staged.read_bytes()}
                 if save_type == 'saves' and dest.exists():
                     local = dest.read_bytes()
@@ -12548,10 +12551,7 @@ class RetroArchInterface:
                     if entry.get('screenshot') and data is None:
                         raise RuntimeError(f'Failed to restore thumbnail for state id={save_id}')
                     artifacts[dest.with_name(dest.name + '.png')] = data
-                # Recheck after network I/O: RetroArch may have started meanwhile.
-                if self.emulator_process_running():
-                    raise RuntimeError('Close RetroArch before restoring a save or state version.')
-                retroarch_saves.replace_artifacts(artifacts, backup=not as_copy,
+                retroarch_saves.replace_artifacts(artifacts, backup=False,
                                                  overwrite=not as_copy, writing=writing)
             _log(f"✅ Restored {save_type[:-1]} → {dest.name}")
             return {'success': True, 'dest': str(dest), 'tgt_name': tgt_name, 'error': None}
@@ -17124,16 +17124,19 @@ class AutoSyncManager:
             data = sync.api.save_content(save['id'])
             if data is None:
                 return save_channels.ChannelOutcome('failed', reason='download failed')
-            import tempfile
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix='.ludo-convert-', dir=path.parent) as td:
-                staged = Path(td) / path.name
-                if path.exists():
-                    shutil.copy2(path, staged)
-                tmp = Path(td) / 'download.part'
-                tmp.write_bytes(data)
-                converted = self._convert_channel_save(tmp, staged, save, game)
-                artifacts[path] = staged.read_bytes() if converted else data
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryDirectory(prefix='.ludo-convert-', dir=path.parent) as td:
+                    staged = Path(td) / path.name
+                    if path.exists():
+                        shutil.copy2(path, staged)
+                    tmp = Path(td) / 'download.part'
+                    tmp.write_bytes(data)
+                    converted = self._convert_channel_save(tmp, staged, save, game)
+                    artifacts[path] = tmp.read_bytes() if converted else data
+            except (OSError, RuntimeError, ValueError) as error:
+                self.log(f"Channel save conversion failed for {path.name}: {error}")
+                return save_channels.ChannelOutcome('failed', reason=str(error))
         if states is not None and not self._write_channel_states(
                 sync, game, states, out.snapshot, overwrite=True, artifacts=artifacts):
             # States before the save is held: a save held without its states
@@ -17141,8 +17144,12 @@ class AutoSyncManager:
             return save_channels.ChannelOutcome('failed', reason='state download failed')
         if not save and states is None:
             return save_channels.ChannelOutcome('up_to_date', channel=out.channel)
-        retroarch_saves.replace_artifacts(artifacts, backup=out.backup or converted,
-                                         writing=self._save_restore_writing)
+        try:
+            retroarch_saves.replace_artifacts(artifacts, backup=out.backup or converted,
+                                             writing=self._save_restore_writing)
+        except (OSError, RuntimeError, ValueError) as error:
+            self.log(f"Channel restore failed for {path.name}: {error}")
+            return save_channels.ChannelOutcome('failed', reason=str(error))
         sync.finish_download(rom_file_id, out.channel, out.snapshot)
         if converted:
             # The snapshot's hashes are of the other client's unit, which
@@ -17163,7 +17170,7 @@ class AutoSyncManager:
 
     def _convert_channel_save(self, tmp, path, save, game):
         """Turn a channel save another client pushed (Argosy's N64 zip of
-        eeprom/pak/sram, a DuckStation card) into the core's file at ``path``.
+        eeprom/pak/sram, a DuckStation card) into bytes for the core at ``path``.
         True when ``tmp`` holds converted bytes; False leaves it for a raw write."""
         if game is None:
             return False
@@ -17177,14 +17184,18 @@ class AutoSyncManager:
                 platform in ('psx', 'ps1', 'ps') and path.exists()
                 and path.stat().st_size == 128 * 1024):
             return False
-        unit = tmp.with_name(tmp.name + (Path(save.get('file_name') or '').suffix or '.bin'))
-        os.replace(tmp, unit)
-        if save_convert.convert_into_core(unit, path, platform, core,
-                                          game.get('local_path'), self.log):
-            return True
-        os.replace(unit, tmp)
-        raise ValueError(f"Save conversion refused for {save.get('file_name')} ({core}); "
-                         "the local save was not replaced")
+        with tempfile.TemporaryDirectory(dir=path.parent, prefix='.convert-') as directory:
+            unit = Path(directory) / ('input' + (Path(save.get('file_name') or '').suffix or '.bin'))
+            os.replace(tmp, unit)
+            converted = Path(directory) / path.name
+            if path.exists():
+                shutil.copy2(path, converted)
+            if save_convert.convert_into_core(unit, converted, platform, core,
+                                              game.get('local_path'), self.log):
+                os.replace(converted, tmp)
+                return True
+            raise ValueError(f"Save conversion refused for {save.get('file_name')} ({core}); "
+                             "the local save was not replaced")
 
     def _channel_states(self, game, emulator):
         """This game's states on disk as save_channels.LocalStates, under the
@@ -17280,8 +17291,12 @@ class AutoSyncManager:
             artifacts.update({dest: data, dest.with_name(dest.name + '.png'): shot})
             written += 1
         if not deferred:
-            retroarch_saves.replace_artifacts(artifacts, backup=backup,
-                                             writing=self._save_restore_writing)
+            try:
+                retroarch_saves.replace_artifacts(artifacts, backup=backup,
+                                                 writing=self._save_restore_writing)
+            except (OSError, RuntimeError, ValueError) as error:
+                self.log(f"State restore failed: {error}")
+                return False
         if written and not deferred:
             self.log(f"⬇️ {written} state(s) for {game.get('name') or stem} "
                      f"← {states.core}")
