@@ -1,0 +1,66 @@
+name: Installation setup diagnostics
+
+on:
+  push:
+    branches: ['**']
+    tags-ignore: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Read-only setup (${{ matrix.os }}, Python ${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.11', '3.13']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Record runtime
+        run: python -c "import platform, sys; print(platform.platform()); print(sys.version)"
+      - name: Install
+        run: |
+          python -m pip install -e engine
+          python -m pip install -e "app[test]"
+      - name: Inventory, Unicode paths and failed-write recovery
+        run: python -m pytest -q app/tests/test_installation_setup.py
+
+  render:
+    name: Built setup UI (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Install
+        working-directory: desktop
+        run: npm ci
+      - name: Typecheck
+        working-directory: desktop
+        run: npm run typecheck
+      - name: Build shipping UI
+        working-directory: desktop
+        run: npm run build
+      - name: Install Chromium
+        working-directory: desktop
+        run: npx playwright install --with-deps chromium
+      # Unlike older render suites this one fails, never skips, without dist
+      # or Chromium. Synthetic pad events are not live controller evidence.
+      - name: Keyboard, gamepad, partial availability and recovery
+        working-directory: desktop
+        run: node --test tests/installation-setup.render.test.mjs tests/setup-back.render.test.mjs
