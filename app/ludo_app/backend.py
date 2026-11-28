@@ -6220,6 +6220,60 @@ class LudoBackend:
             logging.error(f"[UPDATE] apply_appimage_update error: {e}", exc_info=True)
             return {'success': False, 'message': str(e)}
 
+    async def inspect_es_de(self):
+        """Shared diagnostic seam; no shell-specific discovery or launch policy."""
+        from romm_sync_engine import es_de
+        try:
+            installation = await asyncio.to_thread(es_de.from_settings, self._settings)
+            if installation is None:
+                return {'success': True, 'configured': False}
+            systems = await asyncio.to_thread(installation.systems)
+            return {'success': True, 'configured': True,
+                    'executable': str(installation.executable), 'home': str(installation.home),
+                    'data': str(installation.data), 'roms': str(installation.roms),
+                    'media': str(installation.media), 'systems': sorted(systems),
+                    'evidence': 'automated-only', 'external_sync': 'not-configured'}
+        except (ValueError, OSError) as error:
+            logging.warning("ES-DE inspection failed: %s", error)
+            return {'success': False, 'message': str(error)}
+
+    async def export_es_de(self, system, source, games, token=None, frontend_closed=False):
+        """Preview first; commit only the same reviewed local-ROM snapshot.
+
+        The managed-export caller supplies RomM identity and mapped metadata.
+        This does not scrape, reverse-sync or install external event scripts.
+        """
+        from romm_sync_engine import es_de
+        def export():
+            installation = es_de.from_settings(self._settings)
+            if installation is None:
+                raise es_de.EsDeError('ES-DE is not configured')
+            plan = es_de.preview(installation, system, source, games)
+            written = (es_de.commit(plan, token, frontend_closed=frontend_closed)
+                       if token is not None else False)
+            return {'success': True, 'preview': token is None, 'token': plan.token,
+                    'changed': plan.changed, 'written': written,
+                    'conflicts': list(plan.conflicts), 'gamelist': str(plan.target)}
+        try:
+            return await asyncio.to_thread(export)
+        except (ValueError, OSError, KeyError, TypeError) as error:
+            logging.warning("ES-DE export failed: %s", error)
+            return {'success': False, 'message': str(error)}
+
+    async def rollback_es_de(self, system, frontend_closed=False):
+        from romm_sync_engine import es_de
+        def restore():
+            installation = es_de.from_settings(self._settings)
+            if installation is None:
+                raise es_de.EsDeError('ES-DE is not configured')
+            es_de.rollback(installation.gamelist(system), frontend_closed=frontend_closed)
+            return {'success': True}
+        try:
+            return await asyncio.to_thread(restore)
+        except (ValueError, OSError) as error:
+            logging.warning("ES-DE rollback failed: %s", error)
+            return {'success': False, 'message': str(error)}
+
     async def reset_all_settings(self):
         """Delete all downloaded ROMs from ALL collections, delete downloaded
         BIOS files, and reset sync state.  Credentials are preserved."""

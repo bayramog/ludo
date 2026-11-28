@@ -9557,6 +9557,20 @@ class RetroArchInterface:
 
         is_retrodeck = 'retrodeck' in self.retroarch_executable.lower()
 
+        if not core_name and self.settings.get('ES-DE', 'executable', ''):
+            from . import es_de
+            try:
+                core_name = self.get_core_override(platform_slug)
+                if not core_name:
+                    installation = es_de.from_settings(self.settings)
+                    system = installation.system_for_game(rom_path)
+                    core_name = (self.get_core_override(system)
+                                 or installation.core_for_game(
+                                     system, rom_path, self.get_available_cores()))
+            except (es_de.EsDeError, OSError) as error:
+                logging.warning("ES-DE launch resolution failed: %s", error)
+                return None, f"ES-DE launch resolution failed: {error}"
+
         # If no core specified, try to suggest one. Pass the ES-DE system slug
         # (derived from the ROM's roms/<slug>/ path) so RetroDECK's own per-system
         # core choice can win over our generic guesses.
