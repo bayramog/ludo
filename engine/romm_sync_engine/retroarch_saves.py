@@ -1,13 +1,14 @@
 """Read-only RetroArch directory resolution and recoverable artifact writes."""
 
+import os
 import re
 from pathlib import Path
 from .installations import Capability
-from .save_adapters import FileSaveAdapter, portable_member, replace_artifacts
+from .save_adapters import FileSaveAdapter, _is_link, portable_member, replace_artifacts
 
 
 # Source observations, not bundled binary/version or cross-OS support claims.
-# None means unknown/unsafe; () means no frontend battery file in the source.
+# None means unknown/unsafe; () means no evidenced frontend battery file.
 # Provenance and exceptions: docs/windows/status/CORE-*.md.
 CORE_SAVE_LAYOUTS = {
     'sameboy': (('gb', 'gb2players', 'gbc', 'gbc2players'), ('.srm', '.rtc')),
@@ -19,7 +20,7 @@ CORE_SAVE_LAYOUTS = {
     'supermodel': (('model3',), ('.srm',)),
     'swanstation': (('psx',), None),
     'tgbdual': (('gb', 'gb2players', 'gbc', 'gbc2players'), ('.srm', '.rtc')),
-    'theodore': (('thomson',), None),
+    'theodore': (('thomson',), ()),
     'uzem': (('uzebox',), ('.srm',)),
     'vecx': (('vectrex',), ()),
     'vice_x128': (('c128',), None),
@@ -31,16 +32,15 @@ CORE_SAVE_LAYOUTS = {
     'virtualjaguar': (('jaguar', 'jaguarcd'), ('.srm',)),
     'x1': (('x1',), None),
     'yabasanshiro': (('saturn',), None),
-    'ymir': (('saturn',), None),
+    'ymir': (('saturn',), ('.srm',)),
 }
 
 _SAVE_REFUSALS = {
-    'stella': 'SaveKey/AtariVox storage is not proven per-content; no shared EEPROM adapter.',
+    'stella': 'Shared CWD/nvram/savekey_eeprom.dat and CWD/nvram/atarivox_eeprom.dat need format-aware ownership; no whole-file adapter.',
     'swanstation': 'PS1 .mcd cards require game-aware merging; shared or serial/title cards are not whole-file saves.',
-    'theodore': 'Battery naming is unknown; writable floppy/tape containers have no format-aware adapter.',
+    'theodore': 'No frontend battery RAM in the inspected source; writable media and CWD/thomson-printer.txt need format-aware ownership.',
     'x1': 'No frontend battery RAM in the inspected source; writable disk containers need a format-aware adapter.',
     'yabasanshiro': 'yabasanshiro/backup.bin is shared Saturn storage; no format-aware merge adapter.',
-    'ymir': 'Bundled ymir/Emir backup layout and ownership are unknown; no whole-container fallback.',
 }
 
 
@@ -67,12 +67,11 @@ def core_artifact_capability(core, system, kind, core_options=None, subsystem=''
             return Capability(reason='Bundled Jaguar CD Memory Track/EEPROM layout needs version-specific evidence.')
         suffixes = layout[1]
         if suffixes is None:
-            if core in ('stella', 'theodore', 'ymir'):
-                return Capability(reason=_SAVE_REFUSALS[core])
             return Capability('unsupported', 'automated', _SAVE_REFUSALS[core])
         if not suffixes:
             return Capability('unsupported', 'automated',
-                              'Inspected core source exposes no frontend battery RAM; other native storage remains unvalidated.')
+                              _SAVE_REFUSALS.get(core,
+                                  'No evidenced frontend battery file at the cited revision; other native storage remains unvalidated.'))
     return Capability('available', 'automated',
                       'Per-content naming/byte fixtures only; installed versions and live Windows/Linux loads remain open.')
 
@@ -102,6 +101,8 @@ def core_artifact_adapter(profile, context, identity, config_file, writing, *,
         raise ValueError('RetroArch config/application directory must belong to the selected installation')
     content = Path(context.rom)
     member = portable_member(identity.member)
+    if member.parts[0] != context.system:
+        raise ValueError('Save member system does not match the selected launch')
     if not content.is_absolute() or not content.is_file():
         raise ValueError('An existing absolute launch content file is required')
     try:
@@ -144,6 +145,36 @@ def core_artifact_adapter(profile, context, identity, config_file, writing, *,
         raise ValueError(f'Effective RetroArch {directory} directory is unknown')
     path = roots[directory] / (content.stem + suffix)
     portable_member(path.name)
+    trusted = Path(profile.root)
+    for parent in (path, *path.parents):
+        if parent == trusted or parent in trusted.parents:
+            break
+        if _is_link(parent):
+            raise ValueError('Aliased save destination has no exclusive ownership')
+    system_root = Path(profile.roms) / context.system
+    # A shared custom root can also collide with another system's basename.
+    declared = Path(profile.saves if directory == 'saves' else profile.states) / context.system
+    scoped = path.parent.resolve().is_relative_to(declared.resolve())
+    search_root = system_root if scoped else Path(profile.roms)
+
+    def scan_error(error):
+        raise error
+
+    for folder, directories, files in os.walk(search_root, onerror=scan_error):
+        if any(_is_link(Path(folder) / name) for name in directories):
+            raise NotImplementedError('Aliased content directory prevents exclusive artifact attribution')
+        for name in files:
+            candidate = Path(folder) / name
+            if (candidate == Path(profile.roms).joinpath(*member.parts)
+                    or candidate.stem.casefold() != content.stem.casefold()):
+                continue
+            candidate_roots = effective_directories(
+                config, candidate, library_name, {}, application_dir, session,
+                working_dir=working_dir)
+            other_root = candidate_roots.get(directory)
+            if (other_root is not None
+                    and str(other_root.resolve()).casefold() == str(path.parent.resolve()).casefold()):
+                raise NotImplementedError('Multiple content members share this artifact basename; exclusive restore refused')
     return FileSaveAdapter(identity, path, writing, exclusive=True)
 
 

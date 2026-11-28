@@ -6,7 +6,14 @@
 document VIC-20 Mega-Cart `<content>.nvr`, shared effective-save-root
 `vice_work.d64/.d71/.d81`, `vice_work/`, `vice_printer.txt`, and M3U-generated
 `[M3U_FILE_NAME].save[DISK_INDEX].d64`. `.nvr` is not silently substituted with
-`.srm`; ownership/format-aware handling remains unimplemented.
+`.srm`; ownership/format-aware handling remains unimplemented. The second pass
+confirmed `CARTRIDGE_VIC20_MEGACART` constructs
+`<retro_save_directory>/<cartridge basename without extension>.nvr` and passes
+`-mcnvramfile` in the source below. For an M3U, the first memory-image entry may
+replace the playlist name before that calculation. A playlist-stem `.nvr`
+adapter would therefore be wrong. Cartridge-type/member attribution and native
+format validation remain open; an explicit `.nvr` request is tested as a
+no-write refusal alongside an unrelated work disk.
 [Source](https://github.com/libretro/vice-libretro/blob/1aee3768761e4dba73e794642d5bc71515618dee/libretro/libretro-core.c)
 implements snapshot serialization and
 [metadata](https://github.com/libretro/libretro-core-info/blob/eac3a2784d428444aa2bd472039b5c5540141af1/vice_xvic_libretro.info)

@@ -11,6 +11,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from romm_sync_engine import retroarch_saves as R
+from romm_sync_engine import save_adapters as S
 from romm_sync_engine.installations import InstallationProfile
 from romm_sync_engine.retrobat_launcher import LaunchContext
 from romm_sync_engine.save_adapters import SaveIdentity
@@ -31,6 +32,17 @@ LIBRARIES = {
     'yabasanshiro': 'YabaSanshiro', 'ymir': 'Emir',
 }
 OPTIONS = {'sameboy_dual': 'disabled', 'tgbdual_gblink_enable': 'disabled'}
+SAVE_PARTS = {
+    'sameboy': ('.srm', '.rtc'), 'snes9x': ('.srm',),
+    'snes9x2005': ('.srm',), 'supermodel': ('.srm',),
+    'tgbdual': ('.srm', '.rtc'), 'uzem': ('.srm',),
+    'virtualjaguar': ('.srm',), 'ymir': ('.srm',),
+}
+STATE_REFUSALS = {
+    ('sameboy', 'gb2players'), ('sameboy', 'gbc2players'),
+    ('tgbdual', 'gb2players'), ('tgbdual', 'gbc2players'),
+    ('stella2014', 'atari5200'),
+}
 
 
 class CoreFixtures(unittest.TestCase):
@@ -80,12 +92,18 @@ class CoreFixtures(unittest.TestCase):
             systems, suffixes = R.CORE_SAVE_LAYOUTS[core]
             variants = matrix['adapters']['CORE-' + core]
             self.assertEqual(set(variants), {f'{s}/libretro/{core}' for s in systems})
-            for system in systems:
+            for variant in variants:
+                system, emulator, manifest_core = variant.split('/')
+                self.assertEqual((emulator, manifest_core), ('libretro', core))
                 context, identity, saves, states = self.launch(core, system)
                 for kind in ('save', 'state'):
                     with self.subTest(core=core, system=system, kind=kind):
                         capability = R.core_artifact_capability(core, system, kind, OPTIONS)
-                        parts = suffixes if kind == 'save' and suffixes else ('.srm',)
+                        available = (core, system) not in STATE_REFUSALS
+                        if kind == 'save':
+                            available &= core in SAVE_PARTS and (core, system) != ('virtualjaguar', 'jaguarcd')
+                        self.assertEqual(capability.state == 'available', available)
+                        parts = SAVE_PARTS.get(core, ('.srm',)) if kind == 'save' else ()
                         if kind == 'state':
                             parts = ('.state', '.state42', '.state.auto')
                         for suffix in parts:
@@ -95,7 +113,7 @@ class CoreFixtures(unittest.TestCase):
                             artifact_id = replace(identity, kind=kind, slot=slot,
                                                   format='retroarch.state' if kind == 'state'
                                                   else 'retroarch' + suffix)
-                            if capability.state != 'available':
+                            if not available:
                                 before = sorted(str(p) for p in self.root.rglob('*'))
                                 with self.assertRaises(NotImplementedError):
                                     self.adapter(context, artifact_id)
@@ -156,7 +174,7 @@ class CoreFixtures(unittest.TestCase):
     def test_shared_containers_and_unknown_members_never_get_file_adapters(self):
         for core in ('swanstation', 'theodore', 'vice_x128', 'vice_x64',
                      'vice_x64sc', 'vice_xpet', 'vice_xplus4', 'vice_xvic',
-                     'x1', 'yabasanshiro', 'ymir', 'stella'):
+                     'x1', 'yabasanshiro', 'stella'):
             for system in R.CORE_SAVE_LAYOUTS[core][0]:
                 context, identity, saves, _ = self.launch(core, system)
                 saves.mkdir(parents=True, exist_ok=True)
@@ -172,9 +190,10 @@ class CoreFixtures(unittest.TestCase):
 
     def test_link_modes_subsystems_archives_and_identity_are_not_guessed(self):
         context, identity, _, _ = self.launch('sameboy', 'gb')
-        for options in ({}, {'sameboy_dual': 'enabled'}):
-            self.assertEqual(R.core_artifact_capability('sameboy', 'gb', 'save', options).state,
-                             'unknown')
+        for core, key in (('sameboy', 'sameboy_dual'), ('tgbdual', 'tgbdual_gblink_enable')):
+            for options in ({}, {key: 'enabled'}):
+                self.assertEqual(R.core_artifact_capability(core, 'gb', 'save', options).state,
+                                 'unknown')
         with self.assertRaises(NotImplementedError):
             self.adapter(context, identity, subsystem='gb_link_2p')
         with self.assertRaisesRegex(ValueError, 'member'):
@@ -220,6 +239,88 @@ class CoreFixtures(unittest.TestCase):
                     self.profile, context, identity, other_config, lambda: False,
                     library_name='Snes9x', application_dir=self.app)
 
+    def test_colliding_basenames_and_aliased_roots_refuse_without_writes(self):
+        context, identity, saves, states = self.launch('snes9x', 'snes')
+        for name in ('other/Game (USA).sfc', 'game (usa).smc'):
+            other = Path(self.profile.roms) / 'snes' / name
+            other.parent.mkdir(parents=True, exist_ok=True)
+            other.write_bytes(b'other game')
+            for kind in ('save', 'state'):
+                selected = replace(identity, kind=kind, slot='srm' if kind == 'save' else 'slot42',
+                                   format='retroarch.srm' if kind == 'save' else 'retroarch.state')
+                with self.assertRaisesRegex(NotImplementedError, 'basename'):
+                    self.adapter(context, selected)
+                self.assertFalse(saves.exists())
+                self.assertFalse(states.exists())
+            other.unlink()
+        other = Path(self.profile.roms) / 'gb' / 'Game (USA).gb'
+        other.parent.mkdir()
+        other.write_bytes(b'other system content')
+        self.session['savestate_directory'] = str(self.root / 'custom shared states')
+        with self.assertRaisesRegex(NotImplementedError, 'basename'):
+            self.adapter(context, identity)
+        self.assertFalse((self.root / 'custom shared states').exists())
+        other.unlink()
+        self.session['savestate_directory'] = str(states)
+        with self.assertRaisesRegex(ValueError, 'system'):
+            self.adapter(replace(context, system='satellaview'), identity)
+        states.mkdir(parents=True)
+        existing = states / 'Game (USA).state42'
+        existing.write_bytes(b'aliased native state')
+        with patch.object(R, '_is_link', side_effect=lambda path: Path(path) == states):
+            with self.assertRaisesRegex(ValueError, 'Aliased'):
+                self.adapter(context, identity)
+        self.assertEqual(existing.read_bytes(), b'aliased native state')
+        with patch.object(R.os, 'scandir', side_effect=PermissionError('unreadable content directory')):
+            with self.assertRaisesRegex(PermissionError, 'unreadable'):
+                self.adapter(context, identity)
+
+    def test_emir_backup_ram_does_not_include_shared_smpc_or_standalone_files(self):
+        context, identity, saves, _ = self.launch('ymir', 'saturn', 'Game.cue')
+        selected = replace(identity, kind='save', slot='srm', format='retroarch.srm')
+        adapter = self.adapter(context, selected)
+        saves.mkdir(parents=True)
+        adapter.path.write_bytes(b'synthetic per-content internal backup RAM')
+        shared = {name: b'unrelated Saturn settings'
+                  for name in ('smpc.bin', 'backup.bin', 'Other.srm')}
+        for name, data in shared.items():
+            (saves / name).write_bytes(data)
+        archive = self.root / 'emir.zip'
+        adapter.pack(archive)
+        adapter.path.write_bytes(b'old backup RAM')
+        adapter.restore(archive)
+        self.assertEqual(adapter.path.read_bytes(), b'synthetic per-content internal backup RAM')
+        self.assertEqual(shared, {name: (saves / name).read_bytes() for name in shared})
+        with self.assertRaisesRegex(ValueError, 'battery part'):
+            self.adapter(context, replace(selected, slot='smpc', format='retroarch.smpc'))
+
+    def test_core_managed_media_and_eeprom_have_no_whole_file_fallback(self):
+        cases = (
+            ('stella', 'atari2600', 'Game.a26', 'srm',
+             ('nvram/savekey_eeprom.dat', 'nvram/atarivox_eeprom.dat')),
+            ('theodore', 'thomson', 'Game.fd', 'srm',
+             ('thomson-printer.txt', 'roms/thomson/Other.k7')),
+            ('vice_xvic', 'c20', 'Mega Cart.prg', 'nvr',
+             ('saves/c20/Mega Cart.nvr', 'saves/c20/vice_work.d64')),
+        )
+        for core, system, filename, slot, names in cases:
+            with self.subTest(core=core):
+                context, identity, _, _ = self.launch(core, system, filename)
+                for name in names:
+                    path = self.root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(b'private native storage')
+                before = {p.relative_to(self.root): p.read_bytes()
+                          for p in self.root.rglob('*') if p.is_file()}
+                self.assertEqual(R.core_artifact_capability(core, system, 'save', OPTIONS).state,
+                                 'unsupported')
+                with self.assertRaises(NotImplementedError):
+                    self.adapter(context, replace(identity, kind='save', slot=slot,
+                                                  format='retroarch.' + slot),
+                                 working_dir=self.root)
+                self.assertEqual(before, {p.relative_to(self.root): p.read_bytes()
+                                          for p in self.root.rglob('*') if p.is_file()})
+
     def test_explicit_second_installation_retains_same_filename_provenance(self):
         context, identity, _, _ = self.launch('snes9x', 'snes')
         source = self.adapter(context, identity)
@@ -258,14 +359,14 @@ class CoreFixtures(unittest.TestCase):
         state.parent.mkdir(parents=True)
         state.write_bytes(b'old state')
         png.write_bytes(b'old picture')
-        original = R.os.replace
+        original = S.os.replace
 
         def fail_picture(source, destination):
             if Path(destination) == png:
                 raise OSError('fixture paired write failure')
             return original(source, destination)
 
-        with patch.object(R.os, 'replace', side_effect=fail_picture):
+        with patch.object(S.os, 'replace', side_effect=fail_picture):
             with self.assertRaisesRegex(OSError, 'paired'):
                 R.replace_artifacts({state: b'new state', png: b'new picture'}, backup=True)
         self.assertEqual(state.read_bytes(), b'old state')

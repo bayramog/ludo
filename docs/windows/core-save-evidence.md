@@ -64,10 +64,25 @@ before the adapter is called.
 ordinary battery parts and quick/42/auto states either round-trip through the
 versioned file adapter with backups and an unrelated neighbor, or are explicitly
 refused without writes. Generated roots and core/directory/game overrides are
-exercised for every admitted state variant. Shared cards, disk/printer files,
+exercised for every admitted state variant. Expected save parts and unsafe
+variants are independently asserted rather than deriving permission from the
+implementation's capability result. Library-name fixtures are independent
+source expectations, not a second runtime mapping.
+Shared cards, disk/printer files,
 bad members/archives/slots, unknown roots, core/runtime version changes,
 unproven cross-OS restores and running writers are refused. A paired PNG failure
-preserves both originals through the existing recovery writer.
+preserves both originals through the existing recovery writer, now patched at
+its integration-owned `save_adapters` implementation.
+
+Different ROM members with the same case-insensitive stem and effective
+artifact root refuse exclusive restoration. This includes nested directories
+and custom roots shared across systems; ordinary declared per-system roots
+remain independent. A mismatched member/system, aliased destination/content
+directory, or unreadable ownership scan fails explicitly before writes.
+Reparse-point detection is simulated portably without requiring Windows
+symlink privileges. This is a launch-time ownership check, not a filesystem
+snapshot: the caller must exclude content/config/path changes and independent
+launches during transfer. No live multi-process ownership evidence is claimed.
 
 Retained `<file>.backup-<unique-id>` or `.local-*` files are the rollback source.
 Close the emulator and Ludo, preserve current data, and restore the selected
@@ -85,20 +100,23 @@ These sources describe their revisions, **not installed Windows core versions**.
 Source/doc contradictions are recorded in the per-issue documents. No
 authoritative RomM platform ID was available; frontend/database labels are not
 used as RomM metadata. All such mappings and Windows/Linux playable transfers
-remain open. The supplied `integration.result.md` was absent; the checked-out
-integration merge is `7c098769c2dc011be76e6011bee74c65ae197a2c`.
+remain open. The first pass used integration `7c09876`; the second pass merged
+reviewed integration `1dddcd499ccdaca13fd20c63c0a273b09cdebaff` in `f1754e8`.
+The integration report is now available and the shared paired writer and
+owner-documented native exclusions are retained.
 
 The integrated runner initially refused all tests because nine pre-existing
 engine scripts were absent from `scripts/test-platforms.json`. They and the
-new batch script are now classified as portable, without new exclusions or
-suppression. Remaining baseline/integration failures are reported separately;
-the advertised six macOS exceptions are not assumed to be the actual result.
+new batch script were classified as portable. Merge reconciliation removes
+duplicate entries and retains integration's two explicit #8 native-library
+exclusions; the batch adds only its own script. Remaining inherited failures
+are reported separately, not converted to passes.
 
 ## Verified outcomes
 
 Host: macOS/Darwin 27.2 arm64, CPython 3.13.16. No Windows device, core DLL,
 RetroArch binary or live RomM transfer was used. All **34 manifest variants**
-are covered by the eight new fixture tests, including explicit refusals and
+are covered by eleven fixture tests, including explicit refusals and
 an explicitly selected second installation with the same filename.
 The seven scoped implementation commits are `ce9bae4`, `4b3ee97`, `122ba74`,
 `ea56151`, `0ebd2fb`, `56a1c33`, `2f4a7e5`; their bodies reference every issue
@@ -108,14 +126,13 @@ in the batch. Final fixture/documentation commit is recorded in
 | Exact command | Result |
 | --- | --- |
 | `python3.13 -m venv .venv && .venv/bin/pip install -q -e engine && .venv/bin/pip install -q -e 'app[test]'` | Passed; requested editable environment created. |
-| `cd app && ../.venv/bin/pytest -q` | Failed: 622 passed, 29 failed, 3 skipped in 152.19s. Isolated HOME/app-data/XDG/TMPDIR supplied. |
-| `cd engine && PATH=$PWD/../.venv/bin:$PATH tests/run.sh` | Failed: 102 files, 87 passed, 15 failed groups, zero exclusions. Full rerun covered seven new cases; the added second-installation case passed in the final focused run. |
-| `cd engine && PATH=$PWD/../.venv/bin:$PATH tests/run.sh retrobat_core_saves` | Passed: one script, eight tests, zero failures/skips/exclusions. |
-| `.venv/bin/python -m unittest discover -s scripts/tests -q` | Passed: 47 tests; the printed zero-test marker is a runner negative fixture, not the suite result. |
+| `cd app && ../.venv/bin/pytest -q` | Passed: 718 tests, no failures/skips; 135.20s. |
+| `cd engine && PATH=$PWD/../.venv/bin:$PATH tests/run.sh` | Exit 1: 100 selected files, 94 passed, six inherited macOS failed groups; two explicit integration-owned #8 exclusions. Batch script: eleven cases passed, zero skips. |
+| `.venv/bin/python -m unittest discover -s scripts/tests -q` | Passed: 53 tests; the printed `NO TESTS RAN` is an intentionally failing runner fixture, not the enclosing suite result. |
 | `git diff --check` | Passed. |
-| Desktop/Decky typecheck/build/test | Not run: no desktop, UI or Decky files changed. |
+| Desktop/Decky typecheck/build/test | Not rerun: no authored desktop, UI or Decky changes; reviewed integration imports its separately verified shell changes. |
 
-The final engine failure groups are:
+The first-pass engine failure groups were:
 `test_bios_readiness_sigil.py`, `test_dreamcast_sync.py`,
 `test_emulator_saves_process.py`, `test_frontend_sync_safety.py`,
 `test_play_sessions_linux_boot.py`, `test_retroarch_process_detect.py`,
@@ -123,7 +140,7 @@ The final engine failure groups are:
 `test_save_adapters.py`, `test_save_convert.py`, `test_server_delete.py`,
 `test_sigil_saves.py`, `test_switch_content_sigil.py`,
 `test_title_ids_sigil.py`, `test_windows_lifecycle.py`.
-This includes integration fixture/API mismatches and runner-rejected skips,
+These included integration fixture/API mismatches and runner-rejected skips,
 not just the six originally advertised macOS failures.
 
 All 15 groups were executed against a read-only Git archive of unchanged
@@ -134,12 +151,39 @@ and three skips (an additional install-lock fixture failure). A focused
 baseline run with explicit archive-bound engine/backend import paths reran
 all 29 current failing backend nodes: **all 29 reproduced**, in 20.58s.
 No inherited failing test was altered, suppressed or declared passing.
-The new table/identity/restore fixtures pass independently; inherited F3-02
-and F3-01 scripts do not pass on this integrated base, despite historical
-phase reports. Native acceptance and production routing remain open.
+Those results describe only the old base, not the reviewed integration.
+The second-pass shared F3-01/F3-02 fixtures pass after that merge. Native
+acceptance and production routing remain open.
 
 Ignored verification logs retain command output and bounded baseline
 comparisons in `.venv/core-b5-*.log` and
 `.venv/core-b5-baseline-results.json`. Temporary baseline source/config copies
 are removed after validation. No network writes, pushes or issue operations
 were performed.
+
+## Second-pass source findings
+
+#144 is now source-backed **implemented-automated**: pinned Emir exposes a
+fresh internal backup RAM buffer for per-content `.srm`, while shared
+`smpc.bin` remains excluded. #132 has source-backed absence of frontend battery
+RAM, in-place writable media and a fixed CWD printer file. #127 has exact
+shared CWD/nvram EEPROM paths, not speculative per-game SRAM. #140's `.nvr`
+basename comes from the selected Mega-Cart image, possibly the first playlist
+member, not necessarily the launched playlist stem; unsupported attribution
+remains explicit. Each status document links the inspected source revision
+and preserves the unknown bundled-version/live-acceptance boundary.
+
+The final six failed groups are `test_bios_readiness_sigil.py`,
+`test_dreamcast_sync.py`, `test_emulator_saves_process.py`,
+`test_play_sessions_linux_boot.py`, `test_switch_content_sigil.py`, and
+`test_title_ids_sigil.py`. All six were rerun against the integration worktree
+with the batch interpreter and bytecode writes disabled:
+
+`cd ../integration-20261128/engine && PYTHONDONTWRITEBYTECODE=1 ../../core-b5/.venv/bin/python -B tests/run.py --native bios_readiness_sigil dreamcast_sync emulator_saves_process play_sessions_linux_boot switch_content_sigil title_ids_sigil`
+
+Result: six selected files, all six failed, zero exclusions. Only the output
+log was written in this batch's ignored `.venv/`; the integration source,
+branch, installation and working tree were not changed. The post-merge batch
+failure was solely the old paired-writer patch target; it is fixed. Final
+verification has zero own failed groups. Updated evidence is in
+`.venv/core-b5-second-*-final.log` and `.venv/core-b5-second-inherited.log`.

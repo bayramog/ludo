@@ -9,7 +9,8 @@ document frontend states, shared save-root `vice_printer.txt`,
 [Source](https://github.com/libretro/vice-libretro/blob/1aee3768761e4dba73e794642d5bc71515618dee/libretro/libretro-core.c)
 implements snapshot serialization; the actual
 [library name](https://github.com/libretro/libretro-core-info/blob/eac3a2784d428444aa2bd472039b5c5540141af1/vice_x64_libretro.info)
-is `VICE x64`. It is distinct from `VICE x64sc`; states are never relabelled
+is recorded as `VICE x64`; the installed DLL name remains unverified.
+It is distinct from `VICE x64sc`; states are never relabelled
 between those cores.
 
 | Acceptance item | Status | Evidence / remaining work |
