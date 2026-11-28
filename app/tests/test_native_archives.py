@@ -389,3 +389,18 @@ def test_7z_preserves_runtime_import_paths_without_relaunching_frozen_host(tmp_p
     assert archives.extract(archive, tmp_path / 'output')
     assert (tmp_path / 'output/nested/fixture.bin').read_bytes() == b'fixture'
     assert not list(tmp_path.glob('.ludo-extract-*'))
+
+
+def test_7z_worker_uses_the_same_engine_package_as_its_parent(tmp_path, monkeypatch):
+    shadow = tmp_path / 'shadow/romm_sync_engine'
+    shadow.mkdir(parents=True)
+    (shadow / '__init__.py').write_text('', encoding='utf-8')
+    (shadow / 'archives.py').write_text(
+        'raise RuntimeError("foreign engine package")', encoding='utf-8')
+    monkeypatch.syspath_prepend(str(shadow.parent))
+    archive = tmp_path / 'fixture.7z'
+    with py7zr.SevenZipFile(archive, 'w') as z:
+        z.writestr(b'fixture', 'file')
+    assert archives.extract(archive, tmp_path / 'output')
+    assert (tmp_path / 'output/file').read_bytes() == b'fixture'
+    assert not list(tmp_path.glob('.ludo-extract-*'))

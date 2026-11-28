@@ -109,7 +109,8 @@ def _run_7z(archive, stage, total, sevenzip, emit, errors):
                     'import sys; from romm_sync_engine.archives import _python_7z; '
                     '_python_7z(*sys.argv[1:])', str(archive), str(stage), str(error_path)])
         env = os.environ.copy()
-        env['PYTHONPATH'] = os.pathsep.join(sys.path)
+        env['PYTHONPATH'] = os.pathsep.join(
+            [str(Path(__file__).resolve().parent.parent), *sys.path])
         proc = subprocess.Popen(
             command, env=env, stdout=subprocess.DEVNULL, stderr=errors,
             start_new_session=os.name == 'posix')
