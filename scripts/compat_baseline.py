@@ -21,6 +21,14 @@ CONTRACTS = (
     "test_process_lock.py",
     "test_switch_mods_import.py",
 )
+COLLECTOR_WINDOWS_EXCLUSIONS = {
+    "test_test_runner.RunnerTests.test_bash_reuses_existing_venv_offline_when_path_python_lacks_deps":
+        "POSIX Bash bootstrap only; Windows installs deps explicitly (#11)",
+    "test_test_runner.RunnerTests.test_bash_invalid_explicit_interpreter_does_not_install_or_fall_back":
+        "POSIX Bash bootstrap only; Windows invokes its selected Python (#11)",
+    "test_test_runner.RunnerTests.test_bash_explicit_python_and_filter_work_without_dependency_install":
+        "POSIX Bash adapter only; Windows uses run.py (F1-06/#11)",
+}
 
 
 def commands(suite):
@@ -105,7 +113,27 @@ def counts(output):
     return result
 
 
-def result_status(returncode, output, measured, test_command):
+def collector_exclusions(suite, output):
+    """Account only for exact, declared skips in Windows collector output."""
+    if suite != "collector" or sys.platform != "win32":
+        return {}
+    excluded = {}
+    for method, test_id, reason in re.findall(
+            r"^(\w+) \(([\w.]+)\) \.\.\. skipped (.+)$",
+            plain_output(output), re.MULTILINE):
+        declared = COLLECTOR_WINDOWS_EXCLUSIONS.get(test_id)
+        if (declared is not None and method == test_id.rsplit(".", 1)[-1]
+                and reason == repr(declared)):
+            if test_id in excluded:
+                return {}
+            excluded[test_id] = {
+                "reason": declared, "platform": "win32", "issue": "bayramog/ludo#11",
+            }
+    return excluded
+
+
+def result_status(returncode, output, measured, test_command, excluded_unittest=None):
+    allowed_skips = len(excluded_unittest or {})
     output = plain_output(output)
     if "unittest_cases" in measured and "\nRan " in output:
         output = output[output.rfind("\nRan "):]
@@ -117,7 +145,7 @@ def result_status(returncode, output, measured, test_command):
     )):
         return "failed"
     if (measured.get("pytest_skipped", 0) or measured.get("node_skipped", 0)
-            or measured.get("unittest_skipped", 0)
+            or measured.get("unittest_skipped", 0) != allowed_skips
             or measured.get("pytest_xfailed", 0) or measured.get("pytest_xpassed", 0)
             or measured.get("node_cancelled", 0) or measured.get("node_todo", 0)
             or "unexpected successes=" in output
@@ -128,7 +156,11 @@ def result_status(returncode, output, measured, test_command):
             and measured["node_tests"] != measured.get("node_pass", 0)):
         return "incomplete"
     if "unittest_cases" in measured:
-        if not re.search(r"^OK\s*$", output, re.MULTILINE):
+        if measured["unittest_cases"] <= allowed_skips:
+            return "incomplete"
+        completion = (rf"^OK \(skipped={allowed_skips}\)\s*$"
+                      if allowed_skips else r"^OK\s*$")
+        if not re.search(completion, output, re.MULTILINE):
             return "incomplete"
     if test_command and not any(measured.get(key, 0) for key in (
         "pytest_passed", "node_pass", "engine_files_passed", "custom_checks_passed",
@@ -227,9 +259,9 @@ def collect(suites, destination):
         output = log.read_text(encoding="utf-8", errors="replace")
         measured = counts(output)
         test_command = suite in ("app", "engine", "windows-contracts", "collector") or name == "desktop-test"
-        status = result_status(returncode, output, measured, test_command)
+        excluded = collector_exclusions(suite, output)
+        status = result_status(returncode, output, measured, test_command, excluded)
         files = []
-        excluded = {}
         if suite == "engine":
             structural = destination / "engine-files" / "summary.json"
             if structural.is_file():
@@ -257,6 +289,7 @@ def collect(suites, destination):
             "counts": measured, "log": log.name,
             "boundary": "fixture/browser automation; not live shell, emulator or device acceptance",
             **({"files": files, "excluded": excluded} if suite == "engine" else {}),
+            **({"excluded": excluded} if suite == "collector" else {}),
         })
         print(f"{name}: {status} {measured}", flush=True)
         (destination / "summary.json").write_text(

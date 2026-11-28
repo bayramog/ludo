@@ -14,6 +14,102 @@ spec.loader.exec_module(baseline)
 
 
 class BaselineTests(unittest.TestCase):
+    def windows_collector_output(self):
+        cases = (
+            ("test_bash_reuses_existing_venv_offline_when_path_python_lacks_deps",
+             "POSIX Bash bootstrap only; Windows installs deps explicitly (#11)"),
+            ("test_bash_invalid_explicit_interpreter_does_not_install_or_fall_back",
+             "POSIX Bash bootstrap only; Windows invokes its selected Python (#11)"),
+            ("test_bash_explicit_python_and_filter_work_without_dependency_install",
+             "POSIX Bash adapter only; Windows uses run.py (F1-06/#11)"),
+        )
+        return "".join(
+            f"{method} (test_test_runner.RunnerTests.{method}) ... skipped {reason!r}\n"
+            for method, reason in cases
+        ) + "\nRan 62 tests in 1.0s\n\nOK (skipped=3)\n"
+
+    def test_declared_collector_skips_are_windows_only_and_suite_scoped(self):
+        output = self.windows_collector_output()
+        for platform, suite, expected in (
+                ("win32", "collector", "automated-only"),
+                ("darwin", "collector", "incomplete"),
+                ("linux", "collector", "incomplete"),
+                ("win32", "app", "incomplete"),
+                ("win32", "windows-contracts", "incomplete")):
+            with self.subTest(platform=platform, suite=suite), \
+                    patch.object(baseline.sys, "platform", platform):
+                excluded = baseline.collector_exclusions(suite, output)
+                self.assertEqual(
+                    baseline.result_status(0, output, baseline.counts(output), True, excluded),
+                    expected,
+                )
+
+    def test_declared_skips_cannot_hide_unexpected_or_unverifiable_skips(self):
+        output = self.windows_collector_output()
+        unexpected = "test_other (test_other.Tests.test_other) ... skipped 'fixture'\n"
+        first_line = output.splitlines(keepends=True)[0]
+        variants = (
+            unexpected + output.replace("skipped=3", "skipped=4"),
+            output.replace("test_test_runner.RunnerTests.", "test_other.RunnerTests.", 1),
+            output.replace("Windows installs deps explicitly", "different reason", 1),
+            output.replace(first_line, ""),
+            first_line + output,
+            "\nRan 62 tests in 1.0s\n\nOK (skipped=3)\n",
+            output.replace("Ran 62 tests", "Ran 3 tests"),
+            output.replace("OK (skipped=3)", "OK (skipped=4)"),
+        )
+        with patch.object(baseline.sys, "platform", "win32"):
+            for changed in variants:
+                with self.subTest(output=changed):
+                    excluded = baseline.collector_exclusions("collector", changed)
+                    self.assertEqual(
+                        baseline.result_status(
+                            0, changed, baseline.counts(changed), True, excluded),
+                        "incomplete",
+                    )
+
+    def test_declared_skips_do_not_override_failures(self):
+        output = self.windows_collector_output()
+        with patch.object(baseline.sys, "platform", "win32"):
+            excluded = baseline.collector_exclusions("collector", output)
+            self.assertEqual(
+                baseline.result_status(1, output, baseline.counts(output), True, excluded),
+                "failed",
+            )
+            output = output.replace("OK (skipped=3)", "FAILED (failures=1, skipped=3)")
+            self.assertEqual(
+                baseline.result_status(0, output, baseline.counts(output), True, excluded),
+                "failed",
+            )
+
+    def test_collect_retains_exact_exclusion_evidence_and_unexpected_skips_fail(self):
+        output = self.windows_collector_output()
+        unexpected = "test_other (test_other.Tests.test_other) ... skipped 'fixture'\n"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            selected = [
+                ("declared", root, [sys.executable, "-c", f"print({output!r})"]),
+                ("unexpected", root, [sys.executable, "-c",
+                 f"print({(unexpected + output.replace('skipped=3', 'skipped=4'))!r})"]),
+            ]
+            with patch.object(baseline, "inventory", return_value={}), \
+                    patch.object(baseline, "commands", return_value=selected), \
+                    patch.object(baseline, "ROOT", root), \
+                    patch.object(baseline.sys, "platform", "win32"):
+                destination = root / "evidence"
+                self.assertEqual(baseline.collect(["collector"], destination), 1)
+            results = json.loads((destination / "summary.json").read_text())["results"]
+            self.assertEqual([r["status"] for r in results], ["automated-only", "incomplete"])
+            self.assertEqual(results[0]["counts"], {"unittest_cases": 62, "unittest_skipped": 3})
+            self.assertEqual(results[1]["counts"]["unittest_skipped"], 4)
+            self.assertEqual(results[0]["excluded"], results[1]["excluded"])
+            self.assertEqual(len(results[0]["excluded"]), 3)
+            for test_id, evidence in results[0]["excluded"].items():
+                self.assertIn(f"({test_id}) ... skipped {evidence['reason']!r}", output)
+                self.assertEqual(evidence["platform"], "win32")
+                self.assertEqual(evidence["issue"], "bayramog/ludo#11")
+            self.assertIn(unexpected, (destination / "unexpected.log").read_text())
+
     def test_individual_engine_failures_override_misleading_exit_zero(self):
         output = "test_paths.py PASS\ntest_title_ids.py FAIL\n    ok check in failed file\n"
         measured = baseline.counts(output)
