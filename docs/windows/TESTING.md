@@ -140,6 +140,12 @@ negative/execution and fixture contracts are selected on both OSes. The current
 39-contract suite passed on macOS; native Windows execution of the new job-object
 cleanup remains unverified. Tracking: [F1-06](https://github.com/bayramog/ludo/issues/11).
 
+The compatibility baseline collector accepts only these three declared Windows
+skips, matched by exact unittest IDs and reasons. Its `summary.json` retains the
+total case/skip counts and records each observed exclusion's ID, reason, platform
+and issue; excluded cases are not counted as executed passes. Other skips, changed
+reasons, and these same skips on macOS/Linux remain incomplete and exit nonzero.
+
 ## Isolation and failure evidence
 
 Every engine child gets a fresh HOME/USERPROFILE, APPDATA/LOCALAPPDATA,
