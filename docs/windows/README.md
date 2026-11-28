@@ -18,9 +18,12 @@ remain unknown until versioned sources and individual runtime evidence establish
 them. Freezing and validating that inventory belongs to #5 (F0-04); the earlier
 `feat/windows-baseline` inventory is not imported as a support claim here.
 
-Background lifetime is deliberately undecided in #4 (F0-03). Do not add a tray,
-service, startup registration or persistent session policy before the user
-decision. Source/process preparation does not authorize that decision.
+The user decided #4 (F0-03): Windows defaults to tray residency for the user
+session, with a live **Keep running in tray when window is closed** setting.
+When on, window close leaves the backend running; when off, close quits and
+stops it. Explicit Quit/session end always stops it.
+Login startup is independent, opt-in and off by default, with no service or scheduled
+task. See [F0-03 evidence and remaining device checks](status/F0-03.md).
 
 ## Tracking and evidence
 

@@ -14,6 +14,8 @@ import assert from "node:assert/strict";
 import { build } from "esbuild";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
+import fs from "node:fs";
+import vm from "node:vm";
 
 let cacheBust = 0;
 
@@ -82,6 +84,70 @@ async function loadShell(entry, { deckyUi } = {}) {
 
 const DESKTOP = "desktop/src/host/shell.ts";
 const DECKY = "decky_plugin/src/host/shell.ts";
+
+test("tray residency is capability-gated per shell and forwards live get/set failures", async () => {
+  let enabled = true;
+  globalThis.window = { __rommDesktop: {
+    trayResidency: true,
+    getKeepRunningInTray: async () => enabled,
+    setKeepRunningInTray: async value => { enabled = value; return value; },
+  } };
+  const { host } = await loadShell(DESKTOP);
+  assert.equal(host.capabilities.trayResidency, true);
+  assert.equal(await host.app.getKeepRunningInTray(), true);
+  assert.equal(await host.app.setKeepRunningInTray(false), false);
+  assert.equal(await host.app.getKeepRunningInTray(), false);
+  window.__rommDesktop.setKeepRunningInTray = async () => { throw new Error("disk denied"); };
+  await assert.rejects(host.app.setKeepRunningInTray(true), /disk denied/);
+  globalThis.window = { __rommDesktop: { trayResidency: false } };
+  assert.equal(host.capabilities.trayResidency, false);
+  await assert.rejects(host.app.getKeepRunningInTray(), /unavailable/);
+  await assert.rejects(host.app.setKeepRunningInTray(true), /unavailable/);
+  const decky = (await loadShell(DECKY, { deckyUi: true })).host;
+  assert.equal(decky.capabilities.trayResidency, false);
+  await assert.rejects(decky.app.getKeepRunningInTray(), /unavailable/);
+  await assert.rejects(decky.app.setKeepRunningInTray(true), /unavailable/);
+});
+
+for (const platform of ["win32", "linux"]) {
+  test(`${platform} preload advertises tray residency only on Windows`, async () => {
+    const calls = [];
+    const window = { addEventListener() {} };
+    const ipcRenderer = {
+      on() {}, invoke: async (...args) => { calls.push(args); return false; },
+    };
+    vm.runInNewContext(fs.readFileSync(resolve(REPO, "desktop/electron/preload.cjs"), "utf8"), {
+      require: () => ({ ipcRenderer }), window, process: { platform, env: {}, argv: [] },
+      document: { readyState: "loading", addEventListener() {} },
+    });
+    assert.equal(window.__rommDesktop.trayResidency, platform === "win32");
+    assert.equal(await window.__rommDesktop.getKeepRunningInTray(), false);
+    await window.__rommDesktop.setKeepRunningInTray(false);
+    assert.deepEqual(calls.map(args => Array.from(args)), [
+      ["romm:get-keep-running-in-tray"], ["romm:set-keep-running-in-tray", false],
+    ]);
+  });
+}
+
+test("login startup is capability-gated, forwards persistence and rejects unavailable hosts", async () => {
+  let enabled = false;
+  globalThis.window = { __rommDesktop: {
+    loginAutostart: true,
+    getOpenAtLogin: async () => enabled,
+    setOpenAtLogin: async value => { enabled = value; return value; },
+  } };
+  const { host } = await loadShell(DESKTOP);
+  assert.equal(host.capabilities.loginAutostart, true);
+  assert.equal(await host.app.getOpenAtLogin(), false);
+  assert.equal(await host.app.setOpenAtLogin(true), true);
+  assert.equal(await host.app.getOpenAtLogin(), true);
+  globalThis.window = {};
+  assert.equal(host.capabilities.loginAutostart, false);
+  await assert.rejects(host.app.getOpenAtLogin(), /unavailable/);
+  const decky = (await loadShell(DECKY, { deckyUi: true })).host;
+  assert.equal(decky.capabilities.loginAutostart, false);
+  await assert.rejects(decky.app.setOpenAtLogin(true), /unavailable/);
+});
 
 for (const failure of [false, true]) {
   test(`decky: loader ${failure ? "rejection" : "completion"} releases listeners without duplicate installs`, async () => {

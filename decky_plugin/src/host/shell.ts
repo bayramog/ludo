@@ -109,6 +109,10 @@ const keyboard: HostKeyboard = {
 // We are a plugin inside someone else's application: quitting and relaunching
 // are not ours to do, and Decky Loader reloads updated plugins in place.
 const app: HostApp = {
+  async getKeepRunningInTray() { throw new Error("Tray residency is unavailable"); },
+  async setKeepRunningInTray() { throw new Error("Tray residency is unavailable"); },
+  async getOpenAtLogin() { throw new Error("Login startup is unavailable"); },
+  async setOpenAtLogin() { throw new Error("Login startup is unavailable"); },
   quit() {},
   restart() {},
   reloadBackend() {},
@@ -118,6 +122,8 @@ const app: HostApp = {
 };
 
 const capabilities: HostCapabilities = {
+  trayResidency: false,
+  loginAutostart: false,
   // Decky Loader unpacks the new plugin and reloads it; no restart, no
   // executable to swap.
   selfUpdate: false,

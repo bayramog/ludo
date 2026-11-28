@@ -129,7 +129,7 @@ for (const mode of ["development", "repository venv", "packaged layout", "occupi
     assert.equal(children[0].exitCode, 0, "old backend exited gracefully before rebinding");
     assert.equal((await rpc("get_profiles")).current, created.id);
     const quit = next(events, "quit");
-    app.emit("window-all-closed");
+    app.quit();
     await quit;
     assert.equal(children[1].exitCode, 0);
   });
