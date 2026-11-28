@@ -64,6 +64,16 @@ CORE_EVIDENCE = {
         'save_formats': {'nds': {'battery': 'dsv'}},
     },
     'desmume2015': {'systems': ('nds',), 'savestate': 'true', 'libretro_saves': 'true'},
+    'dice': {'systems': ('dice',), 'savestate': 'false', 'libretro_saves': None},
+    'dolphin': {
+        'systems': ('gamecube', 'triforce', 'wii'), 'unmanifested': ('triforce',),
+        'savestate': 'true', 'libretro_saves': 'true',
+    },
+    'dosbox_pure': {'systems': ('dos',), 'savestate': 'true', 'libretro_saves': 'true'},
+    'emuscv': {'systems': ('scv',), 'savestate': 'true', 'libretro_saves': 'false'},
+    'ep128emu_core': {
+        'systems': ('enterprise',), 'savestate': 'true', 'libretro_saves': 'true',
+    },
 }
 
 
