@@ -8,6 +8,15 @@ See [shared evidence](core-b4-evidence.md) for reused contracts, verification an
 library `Mesen-S`, `<content>.srm` cartridge saves and frontend states.
 These filename rules do not establish Satellaview clock/flash persistence,
 SGB subsystem member identity or MSU1 multi-file ownership.
+Second-pass [pinned wrapper](https://github.com/libretro/Mesen-S/blob/9e4fdeb9b336470bc96beb8765b2e79c86a2da1e/Libretro/libretro.cpp)
+confirms GB/SGB cartridge RAM and SNES save RAM use frontend save memory.
+[BaseCartridge](https://github.com/libretro/Mesen-S/blob/9e4fdeb9b336470bc96beb8765b2e79c86a2da1e/Core/BaseCartridge.cpp)
+constructs Satellaview memory packs with `persistFlash = false`, including
+direct `.bs` loading; its BIOS setup changes the native battery base to
+`BsxBios`. [BsxMemoryPack](https://github.com/libretro/Mesen-S/blob/9e4fdeb9b336470bc96beb8765b2e79c86a2da1e/Core/BsxMemoryPack.cpp)
+only writes `.bs` when persistence is enabled. Therefore no per-title `.bs`
+flash save or shared `BsxBios` artifact is invented for this source revision.
+Frontend `.srm` candidates remain separate from those native machine artifacts.
 
 | Acceptance item | Status | Evidence / remaining reason |
 | --- | --- | --- |

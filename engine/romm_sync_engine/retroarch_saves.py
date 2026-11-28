@@ -19,20 +19,36 @@ CORE_LAYOUTS = {
     'np2kai': ('Neko Project II kai', ('pc98',), None, True),
     'o2em': ('O2EM', ('odyssey2',), (), True),
     'opera': ('Opera', ('3do',), ('.srm',), True),
-    'parallel_n64': ('ParaLLEl N64', ('n64', 'n64dd'), None, True),
+    'parallel_n64': ('ParaLLEl N64', ('n64', 'n64dd'), ('.srm',), True),
     'pcsx2': ('pcsx2', ('ps2',), None, True),
     'pcsx_rearmed': ('PCSX-ReARMed', ('psx',), None, True),
     'pd777': ('PD777', ('cassettevision',), (), False),
     'picodrive': ('PicoDrive', ('gamegear', 'mastersystem', 'megacd', 'megadrive', 'sega32x'), ('.srm',), True),
     'pokemini': ('PokeMini', ('pokemini',), ('.eep',), True),
-    'potator': ('Potator', ('supervision',), None, True),
+    'potator': ('Potator', ('supervision',), (), True),
     'ppsspp': ('PPSSPP', ('psp',), None, True),
     'prosystem': ('ProSystem', ('atari7800',), (), True),
     'puae': ('PUAE', ('amiga1200', 'amiga4000', 'amiga500', 'amigacd32', 'amigacdtv'), None, True),
-    'px68k': ('PX68K', ('x68000',), None, False),
+    'px68k': ('PX68K', ('x68000',), None, True),
     'quasi88': ('QUASI88', ('pc88',), None, True),
     'race': ('RACE', ('ngp', 'ngpc'), ('.ngf',), True),
-    'same_cdi': ('SAME_CDI', ('cdi',), None, False),
+    'same_cdi': ('SAME_CDI', ('cdi',), None, True),
+}
+
+# Per-system exceptions and option-dependent ownership stay in one shared table.
+CORE_SAVE_RULES = {
+    ('mesen', 'fds'): (None, ('.ips',)),
+    ('mgba', 'sgb'): (None, ('.srm', '.rtc')),
+    ('mupen64plus_next', 'n64dd'): None,
+    ('parallel_n64', 'n64dd'): None,
+    ('picodrive', 'megacd'): None,
+    ('nestopia', 'fds'): ('nestopia_fds_savefile_format', {
+        'sav_ups': ('.sav',), 'ups': ('.ups',), 'ips': ('.ips',)}),
+    ('opera', '3do'): ('opera_nvram_storage', {'per game': ('.srm',)}),
+    ('neocd', 'neogeocd'): ('neocd_per_content_saves', {'On': ('.srm',)}),
+    ('puae', 'amigacd32'): ('puae_shared_nvram', {'disabled': ('.nvr',)}),
+    ('puae', 'amigacdtv'): ('puae_shared_nvram', {'disabled': ('.nvr',)}),
+    ('quasi88', 'pc88'): ('q88_save_to_disk_image', {'disabled': ('.srm',)}),
 }
 
 
@@ -66,21 +82,23 @@ def core_artifact_names(core, system, member, kind, slot='quicksave', options=No
         return (stem + suffix, stem + suffix + '.png')
     if kind != 'save':
         raise ValueError(f'Invalid artifact kind: {kind}')
-    if core == 'nestopia' and system == 'fds':
-        formats = {'sav_ups': ('.sav', '.ups'), 'ups': ('.ups',), 'ips': ('.ips',)}
-        mode = options.get('nestopia_fds_savefile_format')
-        if mode not in formats:
-            raise NotImplementedError('Read the effective Nestopia FDS savefile format; do not guess')
-        suffixes = formats[mode]
-    elif core == 'opera':
-        if options.get('opera_nvram_storage') != 'per game':
-            raise NotImplementedError('Shared or unresolved Opera NVRAM requires a format-aware adapter')
-    elif core == 'puae' and system in ('amigacd32', 'amigacdtv'):
-        suffixes = ('.nvr',)
-    elif ((core == 'mesen' and system == 'fds')
-          or (core == 'mupen64plus_next' and system == 'n64dd')
-          or (core == 'picodrive' and system == 'megacd')):
-        raise NotImplementedError(f'{core}/{system}: disk save layout is not established')
+    if core == 'quasi88' and member.suffix.lower() not in ('.d88', '.u88'):
+        raise NotImplementedError(
+            'QUASI88 saves are per disk, not per playlist/subsystem; exact disk identity is required')
+    if (core, system) in CORE_SAVE_RULES:
+        rule = CORE_SAVE_RULES[core, system]
+        if rule is None:
+            suffixes = None
+        else:
+            option, modes = rule
+            if option is None:
+                suffixes = modes
+            else:
+                mode = options.get(option)
+                if mode not in modes:
+                    raise NotImplementedError(
+                        f'{core}/{system}: effective {option} is shared or unresolved; no whole-file fallback')
+                suffixes = modes[mode]
     if suffixes is None:
         raise NotImplementedError(f'{core}/{system}: shared storage or unverified save layout; no whole-file fallback')
     if not suffixes:
@@ -92,6 +110,9 @@ def core_artifact_paths(profile, identity, system, content_path, config_file,
                         *, working_dir, application_dir=None, session=None, options=None):
     """Resolve selected-installation artifacts using actual generated config.
 
+    Candidates are read-only, not an assertion of exclusive file ownership.
+    Before writing, F3's adapter must establish ownership (including collisions
+    between equal content stems) and exclude the running emulator.
     The caller supplies F2/F3's exact member/version identity and launch config.
     No RetroBat defaults are synthesized from the shipped template: its empty
     state directory and generated launcher settings are not effective roots.
@@ -105,7 +126,7 @@ def core_artifact_paths(profile, identity, system, content_path, config_file,
     if not all(Path(path).is_absolute() for path in (content, config_file, working_dir)):
         raise ValueError('Core artifacts require absolute content, config and launch working directory')
     expected = Path(profile.roms).joinpath(*portable_member(identity.member).parts)
-    if (content.resolve() != expected.resolve()
+    if (content != expected or content.resolve() != expected.resolve()
             or not expected.resolve().is_relative_to(Path(profile.roms).resolve())):
         raise ValueError('Resolved launch content does not match the exact RomM member')
     names = core_artifact_names(identity.core, system, identity.member,

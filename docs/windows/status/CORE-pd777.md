@@ -1,12 +1,17 @@
 # CORE-pd777 / #112
 
-Status: **unknown, safely refused**. Variant: `cassettevision`.
+Status: **implemented-automated, source-backed refusal**. Variant: `cassettevision`.
 Dependencies: #5, #13. See [shared evidence](core-b4-evidence.md).
 
 [PD777 docs](https://docs.libretro.com/library/pd777/) report both Saves and
 States absent and directories `None`. No fictitious battery or state path is
 returned. This documentation is native-feature evidence, but the installed
 RetroBat binary/version has not been pinned or executed.
+Second-pass [pinned libretro source](https://github.com/mittonk/PD777/blob/13910d1cf8b139b7560fc61f7a2e0f6c95e407e5/source/libretro/libretro.cpp)
+identifies `PD777` version `1.01.01`, returns zero serialization size, false
+serialize/unserialize, NULL memory data and zero memory sizes. Thus frontend
+saves/states are absent in this source revision, rather than merely unknown.
+The existing fixture refuses both; installed-version N/A closure remains open.
 
 | Acceptance item | Status | Evidence / remaining reason |
 | --- | --- | --- |

@@ -3,13 +3,14 @@
 Recorded 2026-11-28 on macOS arm64, Python 3.13.16. **Partial, not Windows
 support or issue closure.** No Windows or Linux emulator was executed.
 Shared implementation and fixtures: `9fc33a8fb1d4815576fa7917d5d2d2af49301c86`.
-The supplied `_logs/integration.result.md` was absent; the existing phase
-status files and adapters were inspected instead.
+At the first pass the supplied `_logs/integration.result.md` was absent;
+the existing phase status files and adapters were inspected instead. The second
+pass below supersedes its verification and unresolved layout findings.
 
 ## Shared implementation
 
-`retroarch_saves.core_artifact_names` contains one data-driven, manifest-keyed
-table; `core_artifact_paths` uses the existing `InstallationProfile`,
+`retroarch_saves.core_artifact_names` contains data-driven manifest and
+per-system/option rule tables; `core_artifact_paths` uses the existing `InstallationProfile`,
 `SaveIdentity` and `effective_directories` contracts. Callers must supply the
 selected installation, exact RomM file/member identity, runtime/core versions,
 actual launch content/working directory, actual generated config and effective
@@ -27,6 +28,11 @@ File candidates are exact content stems, preserving region text. States use
 thumbnail exists. Raw/gzip/RZIP bytes continue through the existing F3-02
 adapter unchanged. Writable disks, shared NVRAM, cards and emulator-wide
 userdata are never swept up by a directory glob or a whole-file fallback.
+Optional RTC/PNG candidates do not require or manufacture a native sidecar.
+Candidates alone do not prove exclusive ownership: equal content stems can
+collide in an unsorted root. F3 callers must prove that the exact candidate is
+owned, reject shared/ambiguous files, assign its exact format/member identity
+and exclude the owner before restoring. Automatic writable routing remains open.
 Unsupported here means **refused by this adapter**, not native N/A.
 
 `CoreLayoutTests` in `engine/tests/test_retroarch_roundtrips.py` exercises all
@@ -91,7 +97,7 @@ Windows/Linux transfers in both directions, another game's preserved data,
 failed-write recovery and migration/rollback evidence. Docs saying no battery
 save or no states do not close an installed-version acceptance item as N/A.
 
-## Automated verification
+## First-pass automated verification (historical)
 
 Base Ludo commit: `7c098769c2dc011be76e6011bee74c65ae197a2c`. No desktop/UI files
 changed, so desktop npm checks were not required.
@@ -124,3 +130,49 @@ The unclassified files are `test_emudeck_windows.py`, `test_es_de.py`,
 `test_retrobat_inventory.py`, `test_save_adapters.py`, and
 `test_windows_lifecycle.py`. Exact commit lists and final verification are
 recorded in `_logs/core-b4.result.md` outside the repository.
+
+## Second pass
+
+Merged actual integration tip `d475caa2363eaca645fdc79abdf3bbd79fc07a2a`
+in merge `bedeb1126d997f689814d5ba2113157e8239d554`. The supplied integration
+report describes earlier `1dddcd4`; the additional base commits explain its
+717 backend tests versus this checkout's 718. The one conflict retained both
+the batch resolver and integration's `save_adapters.replace_artifacts`;
+no duplicate replacement implementation remains.
+
+Pinned public sources in the child status documents now establish Mesen FDS
+IPS patches, mGBA SGB optional RTC, NeoCD per-game/shared backup-RAM separation,
+ParaLLEl N64 frontend SRAM, QUASI88 per-disk differences, PX68K and Mono-I
+SAME_CDI frontend serialization, and PD777/Potator absent frontend battery
+memory. Mesen-S flash persistence is explicitly disabled in the inspected
+constructor; no shared BIOS battery or fictional per-game flash file is added.
+These pins are research versions, **not the cores installed by RetroBat 8.3.1**.
+
+Adversarial review corrected Nestopia `sav_ups` to one `.sav` with UPS encoding,
+not `.sav` plus `.ups`; PUAE CD32/CDTV now require explicitly disabled shared
+NVRAM. NeoCD requires effective startup `On`. QUASI88 requires effective
+`q88_save_to_disk_image = disabled` and one exact `.d88`/`.u88` disk, not a
+playlist/subsystem stem. Paths that merely resolve to the same ROM through
+another region/name alias no longer pass exact-member validation.
+Runtime option capture includes restart-effective/sticky modes; values copied
+from an edited config are not proof of the mode used by a running session.
+
+The production exceptions/options use one shared rule table. Test expectations
+remain an independent fixture oracle, deliberately not generated from the
+production suffix table. Manifest comparison now requires equality, not a
+subset: all 43 variants are exercised. All returned synthetic files, including
+RTC/PNG sidecars, individually pack/restore; active-owner restores are refused
+and another game's file remains intact. Separate fixtures preserve shared
+machine storage on refusal and reject playlist/direct-image QUASI88 saves.
+These are adapter fixtures, not emulator loading or native codec evidence.
+
+Fresh verification: required backend command passed **718 tests**; required
+engine command selected **99 files**, with **93 passing, six inherited macOS
+failure groups and two documented native-library exclusions**. Focused
+`tests/run.sh retroarch_roundtrips save_adapters` passed **35 + 26 cases**
+without skips/exclusions. All six failing scripts are byte-identical to the
+merged integration base and match its documented failure groups. There are no
+batch-caused failures. Final counts and commit identities are in the appended
+second-pass external batch report; native Windows/Linux transfers, exact
+installed core pins, effective generated launch-config capture and migration
+remain open. No shell/UI/backend-routing or lifetime-policy changes were made.

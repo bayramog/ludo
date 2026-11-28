@@ -29,18 +29,18 @@ from romm_sync_engine.save_adapters import FileSaveAdapter, SaveIdentity
 class CoreLayoutTests(unittest.TestCase):
     # Independent manifest fixtures include every variant in #98 through #122.
     cases = (
-        ('mesen', 'Mesen', ('fds', 'nes'), (None, ('.srm',)), True),
+        ('mesen', 'Mesen', ('fds', 'nes'), (('.ips',), ('.srm',)), True),
         ('mesen-s', 'Mesen-S', ('gb', 'satellaview', 'sgb', 'snes', 'snes-msu1'), (('.srm',),) * 5, True),
-        ('mgba', 'mGBA', ('gba', 'sgb'), (('.srm',),) * 2, True),
+        ('mgba', 'mGBA', ('gba', 'sgb'), (('.srm',), ('.srm', '.rtc')), True),
         ('mupen64plus_next', 'Mupen64Plus-Next', ('n64', 'n64dd'), (('.srm',), None), True),
         ('nekop2', 'Neko Project II', ('pc98',), (None,), True),
-        ('neocd', 'NeoCD', ('neogeocd',), (None,), True),
-        ('nestopia', 'Nestopia', ('fds', 'nes'), (('.sav', '.ups'), ('.srm',)), True),
+        ('neocd', 'NeoCD', ('neogeocd',), (('.srm',),), True),
+        ('nestopia', 'Nestopia', ('fds', 'nes'), (('.sav',), ('.srm',)), True),
         ('noods', 'NooDS', ('nds',), (('.sav',),), True),
         ('np2kai', 'Neko Project II kai', ('pc98',), (None,), True),
         ('o2em', 'O2EM', ('odyssey2',), (None,), True),
         ('opera', 'Opera', ('3do',), (('.srm',),), True),
-        ('parallel_n64', 'ParaLLEl N64', ('n64', 'n64dd'), (None, None), True),
+        ('parallel_n64', 'ParaLLEl N64', ('n64', 'n64dd'), (('.srm',), None), True),
         ('pcsx2', 'pcsx2', ('ps2',), (None,), True),
         ('pcsx_rearmed', 'PCSX-ReARMed', ('psx',), (None,), True),
         ('pd777', 'PD777', ('cassettevision',), (None,), False),
@@ -52,10 +52,10 @@ class CoreLayoutTests(unittest.TestCase):
         ('prosystem', 'ProSystem', ('atari7800',), (None,), True),
         ('puae', 'PUAE', ('amiga1200', 'amiga4000', 'amiga500', 'amigacd32', 'amigacdtv'),
          (None, None, None, ('.nvr',), ('.nvr',)), True),
-        ('px68k', 'PX68K', ('x68000',), (None,), False),
-        ('quasi88', 'QUASI88', ('pc88',), (None,), True),
+        ('px68k', 'PX68K', ('x68000',), (None,), True),
+        ('quasi88', 'QUASI88', ('pc88',), (('.srm',),), True),
         ('race', 'RACE', ('ngp', 'ngpc'), (('.ngf',),) * 2, True),
-        ('same_cdi', 'SAME_CDI', ('cdi',), (None,), False),
+        ('same_cdi', 'SAME_CDI', ('cdi',), (None,), True),
     )
 
     def setUp(self):
@@ -77,11 +77,15 @@ class CoreLayoutTests(unittest.TestCase):
 
     def test_every_manifest_variant_resolves_and_roundtrips_or_refuses(self):
         options = {'nestopia_fds_savefile_format': 'sav_ups',
-                   'opera_nvram_storage': 'per game'}
+                   'opera_nvram_storage': 'per game',
+                   'neocd_per_content_saves': 'On',
+                   'puae_shared_nvram': 'disabled',
+                   'q88_save_to_disk_image': 'disabled'}
         for core, library, systems, suffixes, states in self.cases:
             for system, extensions in zip(systems, suffixes, strict=True):
                 with self.subTest(core=core, system=system):
-                    member = f'{system}/Game (USA).rom'
+                    extension = 'd88' if core == 'quasi88' else 'rom'
+                    member = f'{system}/Game (USA).{extension}'
                     content = Path(self.profile.roms) / member
                     content.parent.mkdir(parents=True, exist_ok=True)
                     content.write_bytes(b'synthetic content')
@@ -112,20 +116,29 @@ class CoreLayoutTests(unittest.TestCase):
                         self.assertEqual(paths, tuple(root / ('Game (USA)' + s) for s in expected))
                         self.assertFalse(any(path.exists() for path in paths))
                         payloads = {path: b'synthetic artifact ' + path.name.encode() for path in paths}
+                        other = root / 'Other game.srm'
+                        other.parent.mkdir(parents=True, exist_ok=True)
+                        other.write_bytes(b'another game must survive')
                         retroarch_saves.replace_artifacts(payloads)
-                        adapter = FileSaveAdapter(identity, paths[0], lambda: False, exclusive=True)
-                        archive = self.root / 'artifact.zip'
-                        adapter.pack(archive)
-                        paths[0].write_bytes(b'changed locally')
-                        adapter.restore(archive)
-                        self.assertEqual(paths[0].read_bytes(), payloads[paths[0]])
-                        self.assertTrue(list(root.glob(paths[0].name + '.backup-*')))
+                        for path in paths:
+                            adapter = FileSaveAdapter(identity, path, lambda: False, exclusive=True)
+                            archive = self.root / 'artifact.zip'
+                            adapter.pack(archive)
+                            path.write_bytes(b'changed locally')
+                            with self.assertRaisesRegex(RuntimeError, 'Owning emulator'):
+                                FileSaveAdapter(identity, path, lambda: True,
+                                                exclusive=True).restore(archive)
+                            self.assertEqual(path.read_bytes(), b'changed locally')
+                            adapter.restore(archive)
+                            self.assertEqual(path.read_bytes(), payloads[path])
+                            self.assertTrue(list(root.glob(path.name + '.backup-*')))
                         for path in paths:
                             path.write_bytes(b'changed pair')
                         retroarch_saves.replace_artifacts(payloads, backup=True)
                         for path in paths:
                             self.assertEqual(path.read_bytes(), payloads[path])
                             self.assertTrue(list(root.glob(path.name + '.local-*')))
+                        self.assertEqual(other.read_bytes(), b'another game must survive')
                         for path in paths:
                             path.unlink()
                         for backup in (*root.glob('*.backup-*'), *root.glob('*.local-*')):
@@ -138,11 +151,11 @@ class CoreLayoutTests(unittest.TestCase):
                       if any(node.text == core for node in system.findall(
                           "./emulators/emulator[@name='libretro']/cores/core"))}
             with self.subTest(core=core):
-                self.assertTrue(set(systems) <= listed, (systems, listed))
+                self.assertEqual(set(systems), listed)
 
     def test_fds_formats_and_shared_or_unknown_options_are_not_guessed(self):
         names = retroarch_saves.core_artifact_names
-        for mode, suffix in (('ups', '.ups'), ('ips', '.ips')):
+        for mode, suffix in (('sav_ups', '.sav'), ('ups', '.ups'), ('ips', '.ips')):
             self.assertEqual(names('nestopia', 'fds', 'Game.fds', 'save',
                                    options={'nestopia_fds_savefile_format': mode}),
                              ('Game' + suffix,))
@@ -151,7 +164,11 @@ class CoreLayoutTests(unittest.TestCase):
             ('opera', '3do', {}), ('opera', '3do', {'opera_nvram_storage': 'shared'}),
             ('pcsx_rearmed', 'psx', {'pcsx_rearmed_memcard2': 'enabled'}),
             ('ppsspp', 'psp', {}), ('puae', 'amiga500', {}),
-            ('neocd', 'neogeocd', {'neocd_per_content_saves': 'On'}),
+            ('neocd', 'neogeocd', {}),
+            ('neocd', 'neogeocd', {'neocd_per_content_saves': 'Off'}),
+            ('puae', 'amigacd32', {}), ('puae', 'amigacdtv', {}),
+            ('puae', 'amigacd32', {'puae_shared_nvram': 'enabled'}),
+            ('puae', 'amigacdtv', {'puae_shared_nvram': 'enabled'}),
         ):
             with self.subTest(core=core, options=options):
                 with self.assertRaises(NotImplementedError):
@@ -173,15 +190,57 @@ class CoreLayoutTests(unittest.TestCase):
             self.profile, identity, 'gba', path, config, working_dir=self.root)
         with self.assertRaisesRegex(ValueError, 'exact RomM member'):
             resolve(content.with_name('Game (USA).gba'))
+        alias = content.with_name('Game (USA).gba')
+        content.parent.mkdir(parents=True)
+        content.write_bytes(b'content')
+        alias.symlink_to(content)
+        with self.assertRaisesRegex(ValueError, 'exact RomM member'):
+            resolve(alias)
         self.cfg.write_text('savefile_directory = "default"\n', encoding='utf-8')
         with self.assertRaisesRegex(NotImplementedError, 'unknown'):
             resolve(content)
-        content.parent.mkdir(parents=True)
         external = self.root / 'external.gba'
         external.write_bytes(b'content')
+        content.unlink()
         content.symlink_to(external)
         with self.assertRaisesRegex(ValueError, 'exact RomM member'):
             resolve(content)
+
+    def test_quasi88_differences_require_one_disk_and_explicit_mode(self):
+        names = retroarch_saves.core_artifact_names
+        options = {'q88_save_to_disk_image': 'disabled'}
+        for member in ('Disk.d88', 'Disk.U88'):
+            self.assertEqual(names('quasi88', 'pc88', member, 'save', options=options),
+                             ('Disk.srm',))
+        for member, settings in (
+            ('Game.m3u', options), ('Disk.d88', {}),
+            ('Disk.d88', {'q88_save_to_disk_image': 'enabled'}),
+        ):
+            with self.subTest(member=member, settings=settings):
+                with self.assertRaises(NotImplementedError):
+                    names('quasi88', 'pc88', member, 'save', options=settings)
+
+    def test_shared_nvram_refusal_preserves_machine_and_other_game_files(self):
+        for core, system, shared_name, options in (
+            ('neocd', 'neogeocd', 'neocd.srm', {'neocd_per_content_saves': 'Off'}),
+            ('puae', 'amigacd32', 'puae.nvr', {'puae_shared_nvram': 'enabled'}),
+            ('puae', 'amigacdtv', 'puae_cdtv.nvr', {'puae_shared_nvram': 'enabled'}),
+            ('opera', '3do', '3DO.nvram', {'opera_nvram_storage': 'shared'}),
+        ):
+            with self.subTest(core=core, system=system):
+                shared = Path(self.profile.saves) / shared_name
+                shared.parent.mkdir(parents=True, exist_ok=True)
+                shared.write_bytes(b'machine storage')
+                other = shared.parent / 'Other game.srm'
+                other.write_bytes(b'other game')
+                member = f'{system}/Game.rom'
+                with self.assertRaises(NotImplementedError):
+                    retroarch_saves.core_artifact_paths(
+                        self.profile, self.identity(core, member, 'save'), system,
+                        Path(self.profile.roms) / member, self.cfg,
+                        working_dir=self.root, options=options)
+                self.assertEqual(shared.read_bytes(), b'machine storage')
+                self.assertEqual(other.read_bytes(), b'other game')
 
     def test_launch_working_directory_and_session_override(self):
         member = 'gba/Game.gba'
