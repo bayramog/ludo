@@ -12455,10 +12455,10 @@ class RetroArchInterface:
             stem = tgt_name
             if stem.lower().endswith('.state.auto'):
                 stem = stem[:-len('.state.auto')]
-            stem = re.sub(r'\.state\d*$', '', stem)
-            existing = {f.get('name') for f in local}
+            stem = re.sub(r'\.state\d*$', '', stem, flags=re.IGNORECASE)
+            existing = {f.get('name', '').casefold() for f in local}
             tgt_name = next(f"{stem}.state{n}" for n in range(1, len(existing) + 2)
-                            if f"{stem}.state{n}" not in existing)
+                            if f"{stem}.state{n}".casefold() not in existing)
         return dest_dir, tgt_name
 
     def restore_save_version(self, romm_client, game, entry, save_type,
@@ -13808,6 +13808,16 @@ class AutoSyncManager:
                 return 'org.libretro.RetroArch' in result.stdout
             except:
                 return False
+
+    def _save_restore_writing(self):
+        return bool(emulator_saves.runtime_pids('retroarch')) or self.is_retroarch_running()
+
+    def _incoming_save_path(self):
+        directory = cache_dir() / 'incoming_saves'
+        directory.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(dir=directory, prefix='restore-', suffix='.zip')
+        os.close(fd)
+        return Path(name)
 
     def is_retroarch_network_active(self):
         """Check if RetroArch has content loaded via network commands.
@@ -15485,7 +15495,7 @@ class AutoSyncManager:
         """Put a whole PS2 card from the server in place of the game's card.
 
         Same rules as _restore_ps2_save: deferred while RetroArch runs, and the
-        previous card is kept as "<card>.backup".
+        previous card is kept in a unique backup.
         """
         file_name = op.get('file_name') or ''
         if self.is_retroarch_running():
@@ -15496,32 +15506,37 @@ class AutoSyncManager:
         if not card_path:
             self.log(f"⚠️ Save-sync: no memory card location for {file_name}")
             return False
-        staged = cache_dir() / 'incoming_saves' / file_name
-        staged.parent.mkdir(parents=True, exist_ok=True)
-        if not self.romm_client.download_save_by_id(
-                op.get('save_id'), 'saves', staged,
-                device_id=device_id, session_id=session_id):
-            return False
+        staged = self._incoming_save_path()
         try:
-            incoming = ps2_memcard.Card.open(staged)
-            if card_path.is_file():
-                existing = ps2_memcard.Card.open(card_path)
-                own_id = (self._rom_save_id(op.get('rom_id'), 'ps2')
-                          or ps2_memcard.card_save_id(existing))
-                if not own_id:
-                    raise ps2_memcard.CardError('No exact game identity for whole-card restore')
-                incoming_files = {f.name: {e.name: data for e, data in incoming.files(f)}
-                                  for f in incoming.folders()}
-                for folder in existing.folders():
-                    if not ps2_memcard.folder_matches(folder.name, own_id):
-                        current = {e.name: data for e, data in existing.files(folder)}
-                        if incoming_files.get(folder.name) != current:
-                            raise ps2_memcard.CardError(
-                                'Whole-card restore would overwrite another game; use a per-game pack')
+            if not self.romm_client.download_save_by_id(
+                    op.get('save_id'), 'saves', staged,
+                    device_id=device_id, session_id=session_id):
+                return False
             server_hash = RomMClient.compute_content_hash(staged)
-            with staged_file(card_path, self.is_retroarch_running) as target:
+            with staged_file(card_path, self._save_restore_writing) as target:
+                incoming = ps2_memcard.Card.open(staged)
+                if card_path.is_file():
+                    existing = ps2_memcard.Card.open(card_path)
+                    own_id = (self._rom_save_id(op.get('rom_id'), 'ps2')
+                              or ps2_memcard.card_save_id(existing))
+                    if not own_id:
+                        raise ps2_memcard.CardError('No exact game identity for whole-card restore')
+                    incoming_files = {
+                        f.name: (f.mode, f.created, f.modified,
+                                 {e.name: (e.mode, e.created, e.modified, data)
+                                  for e, data in incoming.files(f)})
+                        for f in incoming.folders()}
+                    for folder in existing.folders():
+                        if not ps2_memcard.folder_matches(folder.name, own_id):
+                            current = (
+                                folder.mode, folder.created, folder.modified,
+                                {e.name: (e.mode, e.created, e.modified, data)
+                                 for e, data in existing.files(folder)})
+                            if incoming_files.get(folder.name) != current:
+                                raise ps2_memcard.CardError(
+                                    'Whole-card restore would overwrite another game; use a per-game pack')
                 shutil.copyfile(staged, target)
-        except (ps2_memcard.CardError, OSError) as e:
+        except (ps2_memcard.CardError, OSError, RuntimeError, ValueError) as e:
             self.log(f"⚠️ Save-sync: could not restore {file_name}: {e}")
             return False
         finally:
@@ -15594,13 +15609,12 @@ class AutoSyncManager:
             self.log(f"⚠️ Save-sync: no memory card location for {file_name}")
             return False
 
-        staged = cache_dir() / 'incoming_saves' / file_name
-        staged.parent.mkdir(parents=True, exist_ok=True)
-        if not self.romm_client.download_save_by_id(
-                op.get('save_id'), 'saves', staged,
-                device_id=device_id, session_id=session_id):
-            return False
+        staged = self._incoming_save_path()
         try:
+            if not self.romm_client.download_save_by_id(
+                    op.get('save_id'), 'saves', staged,
+                    device_id=device_id, session_id=session_id):
+                return False
             data = staged.read_bytes()
             ids = ps2_memcard.zip_save_ids(data)
             if len(ids) != 1:
@@ -15608,9 +15622,14 @@ class AutoSyncManager:
                          f"{'no' if not ids else 'several'} PS2 game saves; "
                          f"not restoring it")
                 return False
-            card_path.parent.mkdir(parents=True, exist_ok=True)
-            folders = ps2_memcard.restore_zip(str(card_path), data, ids.pop())
-        except (ps2_memcard.CardError, _zipfile.BadZipFile, OSError) as e:
+            with staged_file(card_path, self._save_restore_writing) as target:
+                with tempfile.TemporaryDirectory(dir=card_path.parent, prefix='.ps2-') as directory:
+                    working = Path(directory) / 'card.ps2'
+                    if card_path.exists():
+                        shutil.copyfile(card_path, working)
+                    folders = ps2_memcard.restore_zip(str(working), data, ids.pop())
+                    shutil.copyfile(working, target)
+        except (ps2_memcard.CardError, _zipfile.BadZipFile, OSError, RuntimeError, ValueError) as e:
             self.log(f"⚠️ Save-sync: could not restore {file_name}: {e}")
             return False
         finally:
@@ -15787,14 +15806,13 @@ class AutoSyncManager:
         rom_id = op.get('rom_id')
         platform = _platform_of(self._game_for_rom(rom_id))
         file_name = Path(op.get('file_name') or 'save.zip').name
-        staged = cache_dir() / 'incoming_saves' / file_name
-        staged.parent.mkdir(parents=True, exist_ok=True)
-        if not self.romm_client.download_save_by_id(
-                op.get('save_id'), 'saves', staged,
-                device_id=device_id, session_id=session_id):
-            return False
+        staged = self._incoming_save_path()
         backups = cache_dir() / 'save_backups'
         try:
+            if not self.romm_client.download_save_by_id(
+                    op.get('save_id'), 'saves', staged,
+                    device_id=device_id, session_id=session_id):
+                return False
             if not _zipfile.is_zipfile(staged):
                 raise ValueError('not a zip')
             if platform == 'psp':
@@ -15804,7 +15822,7 @@ class AutoSyncManager:
                 if not savedata:
                     raise ValueError('no serial or save folder for it')
                 restored = folder_saves.psp_restore(staged, savedata, serial, backups,
-                                                   writing=self.is_retroarch_running)
+                                                   writing=self._save_restore_writing)
                 what = f"{len(restored)} PSP save folder(s) for {serial}"
             else:
                 tid = self._rom_save_id(rom_id, '3ds')
@@ -15812,9 +15830,9 @@ class AutoSyncManager:
                 if not unit:
                     raise ValueError('no title id for it')
                 restored = folder_saves.n3ds_restore(staged, unit, backups,
-                                                    writing=self.is_retroarch_running)
+                                                    writing=self._save_restore_writing)
                 what = f"3DS {' + '.join(restored)} for {self._title_id_key(tid)}"
-        except (ValueError, OSError, _zipfile.BadZipFile) as e:
+        except (ValueError, OSError, RuntimeError, _zipfile.BadZipFile) as e:
             self.log(f"⚠️ Save-sync: could not restore {file_name!r}: {e}")
             return False
         finally:
@@ -16048,15 +16066,14 @@ class AutoSyncManager:
         if not target:
             return False
         inst, pid = target
-        staged = cache_dir() / 'incoming_saves' / file_name
-        staged.parent.mkdir(parents=True, exist_ok=True)
+        staged = self._incoming_save_path()
         # No device_id: RomM would record this device as synced before the
         # restore below has worked. Confirmed afterwards instead.
-        if not self.romm_client.download_save_by_id(
-                op.get('save_id'), 'saves', staged,
-                device_id=None, session_id=session_id):
-            return False
         try:
+            if not self.romm_client.download_save_by_id(
+                    op.get('save_id'), 'saves', staged,
+                    device_id=None, session_id=session_id):
+                return False
             if not _zipfile.is_zipfile(staged):
                 raise ValueError('not a zip')
             title_id = self._wiiu_title_id(rom_id)
@@ -16070,8 +16087,8 @@ class AutoSyncManager:
             pack_hash = RomMClient.compute_content_hash(staged)
             parts = cemu_saves.restore(staged, inst.mlc, title_id, pid,
                                        cemu_saves.backup_dir_for(cache_dir()),
-                                       writing=emulator_saves.cemu_is_running)
-        except (ValueError, OSError, _zipfile.BadZipFile) as e:
+                                       writing=lambda: bool(emulator_saves.runtime_pids('cemu')))
+        except (ValueError, OSError, RuntimeError, _zipfile.BadZipFile) as e:
             self.log(f"⚠️ Save-sync: could not restore {file_name!r}: {e}")
             return False
         finally:
@@ -17057,7 +17074,7 @@ class AutoSyncManager:
             sync.finish_download(rom_file_id, out.channel, out.snapshot)
             return save_channels.ChannelOutcome('downloaded', snapshot=out.snapshot,
                                                 channel=out.channel)
-        with staged_file(path, self.is_retroarch_running,
+        with staged_file(path, self._save_restore_writing,
                          backup_prefix='.local-' if out.backup else '.backup-') as tmp:
             tmp.write_bytes(data)
             converted = self._convert_channel_save(tmp, path, save, game)
@@ -17082,7 +17099,7 @@ class AutoSyncManager:
     def _convert_channel_save(self, tmp, path, save, game):
         """Turn a channel save another client pushed (Argosy's N64 zip of
         eeprom/pak/sram, a DuckStation card) into the core's file at ``path``.
-        True when ``path`` now holds it; False leaves ``tmp`` for a raw write."""
+        True when ``tmp`` holds converted bytes; False leaves it for a raw write."""
         if game is None:
             return False
         platform = _platform_of(game)
@@ -17093,15 +17110,15 @@ class AutoSyncManager:
         if not save_convert.needs_conversion(save.get('file_name'), save.get('emulator'),
                                              platform, core):
             return False
-        unit = tmp.with_suffix(Path(save.get('file_name') or '').suffix or '.bin')
-        os.replace(tmp, unit)
         with tempfile.TemporaryDirectory(dir=path.parent, prefix='.convert-') as directory:
+            unit = Path(directory) / ('input' + (Path(save.get('file_name') or '').suffix or '.bin'))
+            os.replace(tmp, unit)
             converted = Path(directory) / path.name
             if save_convert.convert_into_core(unit, converted, platform, core,
                                               game.get('local_path'), self.log):
                 os.replace(converted, tmp)
                 return True
-        os.replace(unit, tmp)
+            os.replace(unit, tmp)
         return False
 
     def _channel_states(self, game, emulator):
@@ -17179,7 +17196,7 @@ class AutoSyncManager:
             if data is None:
                 self.log(f"❌ Could not download state slot {slot} of {dest.name}")
                 return False
-            with staged_file(dest, self.is_retroarch_running,
+            with staged_file(dest, self._save_restore_writing,
                              backup_prefix='.local-' if backup else '.backup-',
                              replace_existing=overwrite) as tmp:
                 tmp.write_bytes(data)

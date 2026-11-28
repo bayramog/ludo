@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from romm_sync_engine import ps2_memcard as M  # noqa: E402
 from romm_sync_engine import sync_core  # noqa: E402
+from romm_sync_engine.save_adapters import staged_file  # noqa: E402
 from romm_sync_engine.sync_core import AutoSyncManager  # noqa: E402
 
 FAILURES = []
@@ -166,8 +167,14 @@ def main():
         check('a slot the server added is there too', 'BASCUS-97490LV5RG_01' in got, True)
         check('the card and its packed save are recorded as synced', m.synced,
               [str(card), str(tmp / 'cache' / 'ps2_saves' / '7' / 'BASCUS-97490.zip')])
-        check('the old card is kept as .backup',
-              Path(str(card) + '.backup').is_file(), True)
+        check('the old card is kept as a unique backup',
+              any(card.parent.glob(card.name + '.backup-*')), True)
+        before = card.read_bytes()
+        with staged_file(card) as held:
+            held.write_bytes(before)
+            check('per-game restore refuses a competing restore',
+                  m._restore_ps2_save(zip_op, 'dev', 1), False)
+        check('contention leaves the card untouched', card.read_bytes() == before, True)
 
         for mode, want in [('flat', tmp / 'saves' / 'Rogue Galaxy (USA).ps2'),
                            ('core', tmp / 'saves' / 'LRPS2' / 'Rogue Galaxy (USA).ps2'),
@@ -210,6 +217,17 @@ def main():
         check('whole card cannot overwrite another game',
               m._restore_ps2_card(whole_op, 'dev', 1), False)
         check('shared card is untouched', card.read_bytes() == before, True)
+        incoming = card_with(tmp / 'incoming-metadata.ps2', shared, 'BASLUS-20152')
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, 'w') as z:
+            z.writestr(zipfile.ZipInfo('BASLUS-20152SYS/icon.sys', (2025, 1, 1, 0, 0, 0)),
+                       b'other game')
+        M.restore_zip(str(incoming), stream.getvalue(), 'BASLUS-20152')
+        m = manager(tmp, games, [card], server=incoming.read_bytes())
+        m._rom_save_id = lambda *args: 'BASCUS-97490'
+        check('whole card cannot overwrite unrelated save metadata',
+              m._restore_ps2_card(whole_op, 'dev', 1), False)
+        check('metadata refusal leaves shared card intact', card.read_bytes() == before, True)
 
     print('\nall passed' if not FAILURES else f'\n{len(FAILURES)} FAILED')
     return 1 if FAILURES else 0

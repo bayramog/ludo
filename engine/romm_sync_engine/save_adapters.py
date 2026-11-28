@@ -13,12 +13,18 @@ import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import shutil
+import stat
 import tempfile
 from typing import Callable
 import uuid
 import zipfile
 
 from .process_lock import ProcessLock
+
+
+_RESERVED_NAMES = {'CON', 'PRN', 'AUX', 'NUL', 'CONIN$', 'CONOUT$'} | {
+    prefix + digit for prefix in ('COM', 'LPT') for digit in '123456789\u00b9\u00b2\u00b3'
+}
 
 
 def portable_member(name):
@@ -29,7 +35,7 @@ def portable_member(name):
     if (not name or '\\' in name or PureWindowsPath(name).drive
             or any(p in ('', '.', '..') or p.endswith((' ', '.'))
                    or any(c in p for c in '<>:"|?*') or any(ord(c) < 32 for c in p)
-                   or PureWindowsPath(p).is_reserved() for p in parts)):
+                   or p.split('.')[0].rstrip(' ').upper() in _RESERVED_NAMES for p in parts)):
         raise ValueError(f'unsafe save member: {name!r}')
     return PurePosixPath(*parts)
 
@@ -39,25 +45,49 @@ def require_idle(writing):
         raise RuntimeError('Owning emulator is running; close it before restoring')
 
 
+def _path_key(path):
+    return os.path.normcase(str(Path(path).resolve()))
+
+
+def _restore_lock(destination):
+    key = hashlib.sha256(os.fsencode(_path_key(destination))).hexdigest()
+    return ProcessLock(Path(destination).parent / f'.ludo-restore-{key}.lock')
+
+
+def _auxiliary_name(path):
+    name = Path(path).name
+    return name if len(os.fsencode(name)) <= 160 else hashlib.sha256(os.fsencode(name)).hexdigest()
+
+
+def _is_link(path):
+    if path.is_symlink():
+        return True
+    try:
+        attributes = getattr(path.lstat(), 'st_file_attributes', 0)
+    except FileNotFoundError:
+        return False
+    return bool(attributes & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0))
+
+
 @contextlib.contextmanager
 def staged_file(destination, writing=lambda: False, backup_prefix='.backup-',
                 replace_existing=True):
     """Stage a file, retain a unique backup, then atomically replace its name.
 
-    The caller raises if downloading/validation fails. Errors leave the original
-    in place. Recheck ownership after the potentially long transfer.
+    The caller raises if downloading/validation fails. Transfer and backup
+    errors leave the original in place. Recheck ownership after the transfer.
     """
     destination = Path(destination)
     require_idle(writing)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    lock = ProcessLock(destination.with_name(destination.name + '.restore.lock'))
+    lock = _restore_lock(destination)
     if not lock.acquire():
         raise RuntimeError(f'Another restore owns {destination}')
     temporary = None
     try:
-        if destination.is_symlink():
+        if _is_link(destination):
             raise ValueError(f'refusing symlink restore destination: {destination}')
-        fd, name = tempfile.mkstemp(prefix=f'.{destination.name}-',
+        fd, name = tempfile.mkstemp(prefix='.ludo-save-',
                                     suffix='.part', dir=destination.parent)
         os.close(fd)
         temporary = Path(name)
@@ -65,31 +95,40 @@ def staged_file(destination, writing=lambda: False, backup_prefix='.backup-',
         with temporary.open('rb+') as source:
             os.fsync(source.fileno())
         require_idle(writing)
+        if _is_link(destination):
+            raise ValueError(f'refusing symlink restore destination: {destination}')
         if destination.exists():
             if not replace_existing:
                 raise FileExistsError(f'Restore copy destination is occupied: {destination}')
-            backup = destination.with_name(destination.name + backup_prefix + uuid.uuid4().hex)
+            backup = destination.with_name(_auxiliary_name(destination) + backup_prefix + uuid.uuid4().hex)
             shutil.copy2(destination, backup)
             with backup.open('rb+') as source:
                 os.fsync(source.fileno())
         require_idle(writing)
-        os.replace(temporary, destination)
+        if replace_existing:
+            os.replace(temporary, destination)
+        else:
+            # Unlike replace, link fails atomically if another writer took the slot.
+            os.link(temporary, destination)
     finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
-        lock.release()
+        try:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        finally:
+            lock.release()
 
 
 def restore_roots(archive, destinations, backup_dir=None, writing=lambda: False,
                   removals=(), selected_only=False):
     """Validate/stage ALL owned subtrees before changing any live directory.
 
-    Backups are kept even when backup_dir is omitted. On a failed swap all
-    earlier swaps are rolled back. Multi-directory restore is recoverable, not
+    Backups are kept even when backup_dir is omitted. A failed swap attempts
+    rollback of every earlier swap and reports recovery failures. This is not
     a filesystem-wide atomic operation; callers must exclude emulator launches.
     """
     require_idle(writing)
     files = []
+    directories = []
     seen = set()
     spellings = {}
     for info in archive.infolist():
@@ -109,35 +148,48 @@ def restore_roots(archive, destinations, backup_dir=None, writing=lambda: False,
                      if info.filename.startswith(r + '/')), None)
         if root is None:
             if info.is_dir() and info.filename.rstrip('/') in destinations:
+                directories.append((info.filename.rstrip('/'), ''))
                 continue
             if selected_only:
                 continue
             raise ValueError(f'unowned save member: {info.filename}')
-        if not info.is_dir():
+        if info.is_dir():
+            directories.append((root, info.filename[len(root) + 1:].rstrip('/')))
+        else:
             files.append((root, info.filename[len(root) + 1:], info))
     if not files:
         raise ValueError('archive contained no save files')
     destinations = {r: Path(p) for r, p in destinations.items()}
     targets = list(destinations.values()) + [Path(p) for p in removals]
-    resolved = [p.resolve() for p in targets]
+    resolved = [Path(_path_key(p)) for p in targets]
     if (len(set(resolved)) != len(targets)
             or any(a in b.parents for a in resolved for b in resolved if a != b)):
         raise ValueError('overlapping save destinations')
+    represented = {root for root, _, _ in files} | {root for root, _ in directories}
+    if set(destinations) - represented:
+        raise ValueError('archive missing an owned save root')
+    if backup_dir is not None:
+        backup_path = Path(_path_key(backup_dir))
+        if any(p == backup_path or p in backup_path.parents for p in resolved):
+            raise ValueError('backup directory overlaps a save destination')
     staged, backups, applied = {}, {}, []
-    locks = []
+    locks = contextlib.ExitStack()
     try:
         for target in sorted(targets):
             target.parent.mkdir(parents=True, exist_ok=True)
-            key = hashlib.sha256(os.fsencode(target.resolve())).hexdigest()
-            lock = ProcessLock(target.parent.parent / f'.ludo-restore-{key}.lock')
+            lock = _restore_lock(target)
             if not lock.acquire():
                 raise RuntimeError(f'Another restore owns {target}')
-            locks.append(lock)
-            if target.is_symlink():
+            locks.callback(lock.release)
+            if _is_link(target):
                 raise ValueError(f'refusing symlink restore destination: {target}')
         for root, target in destinations.items():
-            staged[root] = Path(tempfile.mkdtemp(prefix=f'.{target.name}-',
+            staged[root] = Path(tempfile.mkdtemp(prefix='.ludo-save-',
                                                 dir=target.parent))
+        for root, relative in directories:
+            if relative:
+                staged[root].joinpath(*portable_member(relative).parts).mkdir(
+                    parents=True, exist_ok=True)
         for root, relative, info in files:
             out = staged[root].joinpath(*portable_member(relative).parts)
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -150,37 +202,52 @@ def restore_roots(archive, destinations, backup_dir=None, writing=lambda: False,
             if target.exists():
                 parent = Path(backup_dir) if backup_dir else target.parent
                 parent.mkdir(parents=True, exist_ok=True)
-                name = target.name if backup_dir else f'.{target.name}'
+                name = _auxiliary_name(target) if backup_dir else f'.{_auxiliary_name(target)}'
                 backup = parent / f'{name}.backup-{uuid.uuid4().hex}'
                 shutil.copytree(target, backup, symlinks=True)
+                for file in backup.rglob('*'):
+                    if file.is_file() and not _is_link(file):
+                        with file.open('rb') as source:
+                            os.fsync(source.fileno())
                 backups[target] = backup
         require_idle(writing)
         for target in targets:
             require_idle(writing)
-            retired = target.with_name(target.name + f'.previous-{uuid.uuid4().hex}')
+            if _is_link(target):
+                raise ValueError(f'refusing symlink restore destination: {target}')
+            retired = target.with_name(f'.{_auxiliary_name(target)}.previous-{uuid.uuid4().hex}')
             if target.exists():
                 os.replace(target, retired)
             applied.append((target, retired))
             root = next((r for r, p in destinations.items() if p == target), None)
             if root is not None:
                 os.replace(staged[root], target)
-    except BaseException:
+    except BaseException as error:
+        rollback_errors = []
         for target, retired in reversed(applied):
-            if target.exists():
-                shutil.rmtree(target)
-            if retired.exists():
-                os.replace(retired, target)
+            try:
+                if target.exists():
+                    shutil.rmtree(target)
+                if retired.exists():
+                    os.replace(retired, target)
+            except OSError as rollback_error:
+                rollback_error.add_note(f'Original save retained at {retired}')
+                rollback_errors.append(rollback_error)
+        if rollback_errors:
+            raise BaseExceptionGroup('Save restore and rollback failed',
+                                     [error, *rollback_errors])
         raise
     else:
         for _, retired in applied:
             if retired.exists():
                 shutil.rmtree(retired)
     finally:
-        for folder in staged.values():
-            if folder.exists():
-                shutil.rmtree(folder)
-        for lock in reversed(locks):
-            lock.release()
+        try:
+            for folder in staged.values():
+                if folder.exists():
+                    shutil.rmtree(folder)
+        finally:
+            locks.close()
     return backups
 
 
@@ -248,7 +315,7 @@ class FileSaveAdapter:
         return artifact
 
     def _payload(self):
-        if self.path.is_symlink():
+        if _is_link(self.path):
             raise ValueError(f'symlink in owned save path: {self.path}')
         return self.path.read_bytes()
 
@@ -294,12 +361,12 @@ class DirectorySaveAdapter(FileSaveAdapter):
         return self.identity if self.path.is_dir() else None
 
     def _payload(self):
-        if self.path.is_symlink() or not self.path.is_dir():
+        if _is_link(self.path) or not self.path.is_dir():
             raise ValueError(f'not an owned save directory: {self.path}')
         stream = io.BytesIO()
         with zipfile.ZipFile(stream, 'w') as archive:
             for path in sorted(self.path.rglob('*')):
-                if path.is_symlink():
+                if _is_link(path):
                     raise ValueError(f'symlink in owned save directory: {path}')
                 relative = path.relative_to(self.path).as_posix()
                 portable_member(relative)

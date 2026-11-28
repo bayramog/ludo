@@ -175,10 +175,12 @@ def psp_restore(zip_path, savedata, serial, backup_dir=None, writing=lambda: Fal
         raise ValueError(f'not a save of {serial}: {sorted(roots)}')
     savedata = Path(savedata)
     savedata.mkdir(parents=True, exist_ok=True)
+    existing = {p.name.casefold(): p for p in savedata.iterdir() if p.is_dir()}
+    root_keys = {r.casefold() for r in roots}
     with zipfile.ZipFile(zip_path) as z:
-        restore_roots(z, {r: savedata / r for r in sorted(roots)}, backup_dir,
+        restore_roots(z, {r: existing.get(r.casefold(), savedata / r) for r in sorted(roots)}, backup_dir,
                       writing, removals=[old for old in psp_folders(savedata, serial)
-                                         if old.name not in roots])
+                                         if old.name.casefold() not in root_keys])
     return psp_folders(savedata, serial)
 
 

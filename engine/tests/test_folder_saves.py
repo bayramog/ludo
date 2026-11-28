@@ -205,7 +205,7 @@ def main():
         fresh.mkdir()
         run_download(manager(fresh, mode='flat'), 1, argosy_zip(tmp / 'f1.zip', PSP_FILES))
         check('fresh PSP lands in <saves>/PSP/SAVEDATA',
-              sorted(p.name for p in (fresh / 'PSP' / 'SAVEDATA').iterdir()),
+              sorted(p.name for p in (fresh / 'PSP' / 'SAVEDATA').iterdir() if p.is_dir()),
               ['ULUS10064DATA00', 'ULUS10064SETTINGS'])
         run_download(manager(fresh, mode='core'), 2, argosy_zip(tmp / 'f2.zip', N3DS_FILES))
         fid1 = fresh / 'Citra' / 'Citra' / 'sdmc' / 'Nintendo 3DS' / F.N3DS_ID / F.N3DS_ID

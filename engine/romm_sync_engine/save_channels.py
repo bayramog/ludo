@@ -331,7 +331,7 @@ def state_slot(suffix):
         return '0'
     if s == '.state.auto':
         return AUTO_SLOT
-    if s.startswith('.state') and s[6:].isdigit():
+    if s.startswith('.state') and s[6:].isascii() and s[6:].isdigit():
         return str(int(s[6:]))
     return None
 
@@ -340,7 +340,7 @@ def state_suffix(slot):
     """The file suffix RetroArch writes a bank slot under, or None."""
     if slot == AUTO_SLOT:
         return '.state.auto'
-    if isinstance(slot, str) and slot.isdigit():
+    if isinstance(slot, str) and slot.isascii() and slot.isdigit():
         return '.state' if int(slot) == 0 else f'.state{int(slot)}'
     return None
 

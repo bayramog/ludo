@@ -1,7 +1,9 @@
 """Portable adapter and restore failure evidence; no emulator or RomM required."""
 import io
+import json
 from dataclasses import replace
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -12,7 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from romm_sync_engine import emulator_saves, folder_saves, save_adapters as A
 from romm_sync_engine.save_channels import rom_file_for_save
-from romm_sync_engine.sync_core import RetroArchInterface, SaveFileHandler
+from romm_sync_engine import sync_core
+from romm_sync_engine.sync_core import AutoSyncManager, RetroArchInterface, SaveFileHandler
 
 
 def identity(**changes):
@@ -94,6 +97,14 @@ class AdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'hash mismatch'):
             self.adapter.restore(second)
         self.assertEqual(self.source.read_bytes(), b'progress')
+        unknown = json.loads(manifest)
+        unknown['schema'] = 2
+        with zipfile.ZipFile(second, 'w') as z:
+            z.writestr('identity.json', json.dumps(unknown))
+            z.writestr('payload', b'progress')
+        with self.assertRaisesRegex(ValueError, 'Unsupported'):
+            self.adapter.restore(second)
+        self.assertEqual(self.source.read_bytes(), b'progress')
 
     def test_shared_cards_disks_and_containers_have_no_whole_file_fallback(self):
         for format in ('memory-card', 'hdd', 'userdata', 'container'):
@@ -145,7 +156,8 @@ class AdapterTests(unittest.TestCase):
         self.adapter.restore(self.pack)
         self.assertEqual({p.read_bytes() for p in self.source.parent.glob('*.backup-*')},
                          {b'progress', b'second'})
-        with A.staged_file(self.source):
+        with A.staged_file(self.source) as staged:
+            staged.write_bytes(self.source.read_bytes())
             with self.assertRaisesRegex(RuntimeError, 'Another restore'):
                 self.adapter.restore(self.pack)
 
@@ -154,7 +166,9 @@ class AdapterTests(unittest.TestCase):
         destination.mkdir()
         (destination / 'slot').write_bytes(b'old')
         for bad in ('../escape', '/absolute', 'C:/escape', 'save/../escape',
-                    'save\\escape', 'save/CON', 'save/name.', 'save/name:stream'):
+                    'save\\escape', 'save/CON', 'save/name.', 'save/name:stream',
+                    '//server/share/file', '//?/C:/file', 'C:relative',
+                    'save/COM\u00b9.dat', 'save/name\r\n'):
             with self.subTest(bad=bad), archive({'save/slot': b'new', bad: b'bad'}) as z:
                 with self.assertRaises(ValueError):
                     A.restore_roots(z, {'save': destination})
@@ -171,7 +185,8 @@ class AdapterTests(unittest.TestCase):
         real_replace = A.os.replace
 
         def fail_second(source, destination):
-            if Path(destination) == two and Path(source).name.startswith('.two-'):
+            if Path(destination) == two and Path(source).is_dir() and (
+                    Path(source) / 'slot').read_bytes() == b'new':
                 raise OSError('failed second commit')
             return real_replace(source, destination)
 
@@ -182,6 +197,216 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual((one / 'slot').read_bytes(), b'one')
         self.assertEqual((two / 'slot').read_bytes(), b'two')
         self.assertEqual(len(list(self.root.glob('.*.backup-*'))), 2)
+
+    def test_empty_subdirectories_survive_and_missing_roots_do_not_erase_saves(self):
+        target = self.root / 'save'
+        target.mkdir()
+        (target / 'slot').write_bytes(b'old')
+        other = self.root / 'other'
+        other.mkdir()
+        (other / 'slot').write_bytes(b'keep')
+        with archive({'save/slot': b'new', 'save/empty/': b''}) as z:
+            with self.assertRaisesRegex(ValueError, 'missing'):
+                A.restore_roots(z, {'save': target, 'other': other})
+        self.assertEqual((target / 'slot').read_bytes(), b'old')
+        self.assertEqual((other / 'slot').read_bytes(), b'keep')
+        with archive({'save/slot': b'new', 'save/empty/': b''}) as z:
+            A.restore_roots(z, {'save': target})
+        self.assertTrue((target / 'empty').is_dir())
+
+    def test_psp_case_only_root_reuses_existing_folder(self):
+        savedata = self.root / 'SAVEDATA'
+        old = savedata / 'ULUS10064SLOT'
+        old.mkdir(parents=True)
+        (old / 'slot').write_bytes(b'old')
+        packed = self.root / 'psp.zip'
+        with zipfile.ZipFile(packed, 'w') as z:
+            z.writestr('ulus10064slot/slot', b'new')
+        restored = folder_saves.psp_restore(packed, savedata, 'ULUS10064')
+        self.assertEqual(restored, [old])
+        self.assertEqual((old / 'slot').read_bytes(), b'new')
+        self.assertTrue(any((p / 'slot').read_bytes() == b'old'
+                            for p in savedata.glob('.*.backup-*')))
+
+    def test_copy_slot_created_during_transfer_is_not_overwritten(self):
+        target = self.root / 'raced.state'
+        real_link = A.os.link
+
+        def competing_link(source, destination):
+            target.write_bytes(b'local')
+            return real_link(source, destination)
+
+        with patch.object(A.os, 'link', side_effect=competing_link):
+            with self.assertRaises(FileExistsError):
+                with A.staged_file(target, replace_existing=False) as staged:
+                    staged.write_bytes(b'remote')
+        self.assertEqual(target.read_bytes(), b'local')
+
+    def test_cleanup_failure_releases_file_and_directory_locks(self):
+        original_unlink = Path.unlink
+
+        def fail_part(path, *args, **kwargs):
+            if path.suffix == '.part':
+                raise PermissionError('sharing violation')
+            return original_unlink(path, *args, **kwargs)
+
+        with patch.object(Path, 'unlink', fail_part):
+            with self.assertRaisesRegex(PermissionError, 'sharing'):
+                with A.staged_file(self.source) as staged:
+                    staged.write_bytes(b'new')
+        with A.staged_file(self.source) as staged:
+            staged.write_bytes(b'retry')
+        target = self.root / 'directory'
+        target.mkdir()
+        (target / 'slot').write_bytes(b'old')
+        with archive({'save/slot': b'new'}) as z:
+            with patch.object(A.shutil, 'rmtree', side_effect=PermissionError('sharing violation')):
+                with self.assertRaises(PermissionError):
+                    A.restore_roots(z, {'save': target})
+        with archive({'save/slot': b'retry'}) as z:
+            A.restore_roots(z, {'save': target})
+        self.assertEqual((target / 'slot').read_bytes(), b'retry')
+
+    def test_failed_rollback_reports_retained_originals_and_releases_all_locks(self):
+        one, two = self.root / 'one', self.root / 'two'
+        for target in (one, two):
+            target.mkdir()
+            (target / 'slot').write_bytes(target.name.encode())
+        real_replace = A.os.replace
+
+        def fail_commit_and_rollback(source, destination):
+            if Path(destination) == two:
+                raise PermissionError('sharing violation')
+            return real_replace(source, destination)
+
+        with archive({'one/slot': b'new', 'two/slot': b'new'}) as z:
+            with patch.object(A.os, 'replace', side_effect=fail_commit_and_rollback):
+                with self.assertRaises(BaseExceptionGroup) as failure:
+                    A.restore_roots(z, {'one': one, 'two': two})
+        self.assertIn('rollback failed', str(failure.exception))
+        self.assertEqual((one / 'slot').read_bytes(), b'one')
+        retired = next(self.root.glob('.two.previous-*'))
+        self.assertEqual((retired / 'slot').read_bytes(), b'two')
+        with archive({'one/slot': b'retry', 'two/slot': b'retry'}) as z:
+            A.restore_roots(z, {'one': one, 'two': two})
+        self.assertEqual((two / 'slot').read_bytes(), b'retry')
+
+    def test_process_crash_retains_recoverable_save_and_releases_native_lock(self):
+        target = self.root / 'save'
+        target.mkdir()
+        (target / 'slot').write_bytes(b'old')
+        packed = self.root / 'replacement.zip'
+        with zipfile.ZipFile(packed, 'w') as z:
+            z.writestr('save/slot', b'new')
+        program = """
+import os, sys, zipfile
+from pathlib import Path
+from romm_sync_engine import save_adapters as A
+target, packed = map(Path, sys.argv[1:])
+replace = A.os.replace
+def crash_after_retiring(source, destination):
+    replace(source, destination)
+    if Path(source) == target:
+        os._exit(23)
+A.os.replace = crash_after_retiring
+with zipfile.ZipFile(packed) as z:
+    A.restore_roots(z, {'save': target})
+"""
+        result = subprocess.run([sys.executable, '-c', program, str(target), str(packed)],
+                                cwd=Path(__file__).resolve().parents[1],
+                                capture_output=True, timeout=20)
+        self.assertEqual(result.returncode, 23, result.stderr.decode())
+        self.assertFalse(target.exists())
+        backup = next(self.root.glob('.save.backup-*'))
+        self.assertEqual((backup / 'slot').read_bytes(), b'old')
+        retired = next(self.root.glob('.save.previous-*'))
+        retired.rename(target)
+        self.assertEqual((target / 'slot').read_bytes(), b'old')
+        with zipfile.ZipFile(packed) as z:
+            A.restore_roots(z, {'save': target})
+        self.assertEqual((target / 'slot').read_bytes(), b'new')
+
+    def test_file_and_directory_restores_share_destination_lock(self):
+        target = self.root / 'save'
+        target.mkdir()
+        (target / 'slot').write_bytes(b'old')
+        with self.assertRaisesRegex(RuntimeError, 'abort'):
+            with A.staged_file(target):
+                with archive({'save/slot': b'new'}) as z:
+                    with self.assertRaisesRegex(RuntimeError, 'Another restore'):
+                        A.restore_roots(z, {'save': target})
+                raise RuntimeError('abort')
+        self.assertEqual((target / 'slot').read_bytes(), b'old')
+
+    def test_long_unicode_filename_restore_preserves_bytes_and_backup(self):
+        target = self.root / ('\u6e38' * 70 + '.state10')
+        target.write_bytes(b'old\r\n')
+        with A.staged_file(target) as staged:
+            staged.write_bytes(b'new\r\n')
+        self.assertEqual(target.read_bytes(), b'new\r\n')
+        self.assertTrue(any(p.read_bytes() == b'old\r\n'
+                            for p in self.root.glob('*.backup-*')))
+
+    def test_channel_conversion_failure_cleans_input_and_keeps_original(self):
+        manager = AutoSyncManager.__new__(AutoSyncManager)
+        manager._core_for_game = lambda game: 'core'
+        manager.log = lambda message: None
+        for result in (True, False, OSError('conversion failed')):
+            with self.subTest(result=result):
+                def convert(unit, output, *args):
+                    if isinstance(result, Exception):
+                        raise result
+                    if result:
+                        Path(output).write_bytes(b'converted')
+                    return result
+
+                with patch.object(sync_core.save_convert, 'needs_conversion', return_value=True), \
+                        patch.object(sync_core.save_convert, 'convert_into_core', side_effect=convert):
+                    if isinstance(result, Exception):
+                        with self.assertRaises(OSError):
+                            with A.staged_file(self.source) as staged:
+                                staged.write_bytes(b'raw')
+                                manager._convert_channel_save(staged, self.source,
+                                                              {'file_name': 'remote.zip'}, {})
+                    else:
+                        with A.staged_file(self.source) as staged:
+                            staged.write_bytes(b'raw')
+                            manager._convert_channel_save(staged, self.source,
+                                                          {'file_name': 'remote.zip'}, {})
+                self.assertEqual(list(self.source.parent.glob('.convert-*')), [])
+                self.assertEqual(list(self.source.parent.glob('*.zip')), [])
+                if not isinstance(result, Exception):
+                    self.assertEqual(self.source.read_bytes(), b'converted' if result else b'raw')
+        self.assertEqual(self.source.read_bytes(), b'raw')
+
+    def test_overlapping_downloads_with_same_remote_name_are_isolated_and_cleaned(self):
+        manager = AutoSyncManager.__new__(AutoSyncManager)
+        manager.is_retroarch_running = lambda: False
+        manager._ps2_card_path = lambda *args: self.source
+        manager.retroarch = type('Retro', (), {'save_dirs': {}})()
+        manager.log = lambda *args: None
+        op = {'rom_id': 1, 'save_id': 2, 'file_name': '../escape.ps2'}
+        downloading = False
+        paths = []
+
+        def download(save_id, kind, target, **kwargs):
+            nonlocal downloading
+            paths.append(Path(target))
+            if downloading:
+                Path(target).write_bytes(b'inner partial')
+                return False
+            downloading = True
+            Path(target).write_bytes(b'outer partial')
+            self.assertFalse(manager._restore_ps2_card(op, 'dev', 1))
+            self.assertEqual(Path(target).read_bytes(), b'outer partial')
+            return False
+
+        manager.romm_client = type('Client', (), {'download_save_by_id': staticmethod(download)})()
+        with patch.object(sync_core, 'cache_dir', return_value=self.root / 'cache'):
+            self.assertFalse(manager._restore_ps2_card(op, 'dev', 1))
+        self.assertFalse(any(path.exists() for path in paths))
+        self.assertFalse((self.root / 'cache' / 'escape.ps2').exists())
+        self.assertEqual(self.source.read_bytes(), b'progress')
 
     def test_psp_malformed_pack_cannot_delete_existing_slot(self):
         savedata = self.root / 'PSP' / 'SAVEDATA'
@@ -208,6 +433,14 @@ class AdapterTests(unittest.TestCase):
                           side_effect=emulator_saves.psutil.AccessDenied()):
             with self.assertRaises(emulator_saves.psutil.AccessDenied):
                 emulator_saves.runtime_pids('retroarch')
+        manager = AutoSyncManager.__new__(AutoSyncManager)
+        manager.is_retroarch_running = lambda: False
+        with patch.object(emulator_saves, 'runtime_pids',
+                          side_effect=RuntimeError('ownership unknown')):
+            with self.assertRaisesRegex(RuntimeError, 'ownership unknown'):
+                with A.staged_file(self.source, manager._save_restore_writing):
+                    self.fail('must not transfer when the scan failed')
+        self.assertEqual(self.source.read_bytes(), b'progress')
 
     def test_manual_restore_failed_download_keeps_live_file_and_success_backs_up(self):
         ra = RetroArchInterface.__new__(RetroArchInterface)
@@ -240,6 +473,7 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(rom_file_for_save(files[:1], 'Disc 1'), files[0])
 
     def test_discovery_and_copy_preserve_slots_above_nine(self):
+        self.source.with_name('Game.state\u00b2').write_bytes(b'not a numbered slot')
         ra = RetroArchInterface.__new__(RetroArchInterface)
         ra.save_dirs = {'states': self.source.parent}
         ra.get_save_subdir_mode = lambda kind: 'flat'
@@ -255,6 +489,10 @@ class AdapterTests(unittest.TestCase):
                                               'states', as_copy=True)
         self.assertEqual(folder, self.source.parent)
         self.assertEqual(name, 'Game.state11')
+        self.source.with_name('GAME.STATE11').write_bytes(b'keep')
+        folder, name = ra.resolve_restore_dest({}, {'file_name': 'Game.state'},
+                                              'states', as_copy=True)
+        self.assertEqual(name, 'Game.state12')
         with self.assertRaises(FileExistsError):
             with A.staged_file(self.source, replace_existing=False) as staged:
                 staged.write_bytes(b'must not replace existing slot')

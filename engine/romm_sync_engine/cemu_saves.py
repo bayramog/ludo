@@ -449,8 +449,8 @@ def restore(zip_path, mlc, title_id, pid, backup_dir=None, writing=lambda: False
     """Replace this account's save for ``title_id`` with the pack's.
 
     Each part the pack carries replaces the local one; the others, and every
-    other account's folder, are left alone. Whatever is replaced is moved to
-    ``backup_dir`` first. Returns the parts restored.
+    other account's folder, are left alone. Whatever is replaced is copied to
+    a unique backup first. Returns the parts restored.
     """
     from .save_adapters import restore_roots
     u = unit(mlc, title_id, pid)
