@@ -608,6 +608,8 @@ def test_desktop_startup_error_is_reported_without_waiting_for_timeout(monkeypat
     root = Path(__file__).resolve().parents[2]
     server = load_module("ludo_startup_test_desktop", root / "desktop/backend/server.py")
 
+    unloaded = threading.Event()
+
     class BrokenBackend:
         def __init__(self, **kwargs):
             pass
@@ -615,14 +617,41 @@ def test_desktop_startup_error_is_reported_without_waiting_for_timeout(monkeypat
         async def _main(self):
             raise ValueError("fixture startup failure")
 
+        async def _unload(self):
+            unloaded.set()
+
     monkeypatch.setattr(server, "LudoBackend", BrokenBackend)
     engine = server.Engine()
     with pytest.raises(RuntimeError, match="engine startup failed") as error:
         engine.start()
     assert isinstance(error.value.__cause__, ValueError)
-    engine._thread.join(2)
-    assert not engine._thread.is_alive()
-    assert engine.loop.is_closed()
+    assert unloaded.is_set(), "partial startup must release backend resources"
+
+
+def test_desktop_startup_timeout_cancels_initialization_and_unloads(monkeypatch):
+    root = Path(__file__).resolve().parents[2]
+    server = load_module("ludo_timeout_test_desktop", root / "desktop/backend/server.py")
+    cancelled = threading.Event()
+    unloaded = threading.Event()
+
+    class StuckBackend:
+        def __init__(self, **kwargs):
+            pass
+
+        async def _main(self):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        async def _unload(self):
+            unloaded.set()
+
+    monkeypatch.setattr(server, "LudoBackend", StuckBackend)
+    with pytest.raises(RuntimeError, match="did not complete in time"):
+        server.Engine().start(timeout=.1)
+    assert cancelled.is_set()
+    assert unloaded.is_set()
 
 
 def test_desktop_occupied_port_does_not_start_engine(monkeypatch):

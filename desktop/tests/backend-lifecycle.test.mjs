@@ -13,6 +13,7 @@ const settings = { resources, desktop, paths: path.win32, env: { ROMM_PORT: "872
 for (const [mode, packaged, expected] of [
   ["packaged", true, path.win32.join(resources, "python", "python.exe")],
   ["development", false, path.win32.join(desktop, ".venv", "Scripts", "python.exe")],
+  ["repository venv", false, path.win32.join(path.win32.dirname(desktop), ".venv", "Scripts", "python.exe")],
 ]) {
   test(mode + " Windows shell launches Python from a spaced Unicode path", async () => {
     let spawnArgs;
@@ -29,6 +30,44 @@ for (const [mode, packaged, expected] of [
     assert.match(message, /fixture launch failed/);
   });
 }
+
+for (const resources of [
+  String.raw`\\server\Oyun Alanı\東京\resources`,
+  String.raw`\\?\C:\Oyun Alanı\東京\resources`,
+  String.raw`\\?\UNC\server\Oyun Alanı\東京\resources`,
+]) {
+  test("packaged interpreter keeps the Windows path intact: " + resources, async () => {
+    const expected = path.win32.join(resources, "python", "python.exe");
+    const { events } = bootShell({
+      ...settings, resources, packaged: true, existsSync: p => p === expected,
+      spawn(exe, args) {
+        assert.equal(exe, expected);
+        assert.equal(args[0], path.win32.join(resources, "app-src", "desktop", "backend", "server.py"));
+        throw new Error("fixture launch failed");
+      },
+    });
+    assert.match((await once(events, "dialog"))[0], /fixture launch failed/);
+  });
+}
+
+test("readiness buffered after process exit cannot open a dead backend", async () => {
+  const child = Object.assign(new EventEmitter(), {
+    stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(),
+    pid: 1703, exitCode: null, signalCode: null,
+  });
+  const { events } = bootShell({ ...settings, packaged: false, spawn: () => child });
+  let loaded = false;
+  events.on("load", () => { loaded = true; });
+  const dialog = once(events, "dialog");
+  await new Promise(resolve => setImmediate(resolve));
+  child.exitCode = 1;
+  child.emit("exit", 1);
+  child.stdout.write("[server] listening on http://127.0.0.1:8723\n");
+  child.stderr.write("fixture crashed during startup");
+  child.emit("close", 1);
+  assert.match((await dialog)[0], /fixture crashed during startup/);
+  assert.equal(loaded, false);
+});
 
 test("split readiness, profile switch, PID reuse and close during restart", async () => {
   const children = [];
@@ -135,4 +174,30 @@ test("startup timeout surfaces and forces only the still-owned child", async () 
   [...timers.values()].find(t => t.ms === 11000).fn();
   await quit;
   assert.ok(![...timers.values()].some(t => t.ms === 13000));
+});
+
+test("force-stop errors remain bounded and never escape the timer callback", async () => {
+  const timers = new Map();
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+    pid: 1704, exitCode: null, signalCode: null,
+    kill() { throw new Error("fixture permission denied"); },
+  });
+  const { app, events } = bootShell({
+    ...settings, packaged: false, existsSync: () => true, spawn: () => child,
+    timers: {
+      setTimeout(fn, ms) { const handle = {}; timers.set(handle, { fn, ms }); return handle; },
+      clearTimeout(handle) { timers.delete(handle); },
+    },
+  });
+  const loaded = once(events, "load");
+  await new Promise(resolve => setImmediate(resolve));
+  child.stdout.write("[server] listening on http://127.0.0.1:8723\n");
+  await loaded;
+  const quit = once(events, "quit");
+  app.emit("window-all-closed");
+  assert.doesNotThrow(() => [...timers.values()].find(t => t.ms === 11000).fn());
+  [...timers.values()].find(t => t.ms === 13000).fn();
+  await quit;
+  assert.ok(![...timers.values()].some(t => t.ms === 11000 || t.ms === 13000));
 });

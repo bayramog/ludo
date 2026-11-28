@@ -1,5 +1,5 @@
-// Ludo — Electron desktop shell. Linux is what ships; the code below keeps
-// Windows backend has a native CI gate; release packaging is Linux-only.
+// Ludo — Electron desktop shell. Release packaging is Linux-only.
+// Windows backend lifecycle has native CI fixtures, not device acceptance.
 //
 // Replaces an earlier GTK3/WebKit2GTK shell. Same lifecycle: spawn the
 // existing Python backend (backend/server.py) on a free localhost port at launch,
@@ -207,10 +207,12 @@ function pythonExe() {
       `Bundled Python runtime missing at ${bundled}. The build is incomplete.`);
   }
 
-  const venv = windows
-    ? path.join(DESKTOP_DIR, ".venv", "Scripts", "python.exe")
-    : path.join(DESKTOP_DIR, ".venv", "bin", "python");
-  if (fs.existsSync(venv)) return venv;
+  for (const root of [DESKTOP_DIR, path.dirname(DESKTOP_DIR)]) {
+    const venv = windows
+      ? path.join(root, ".venv", "Scripts", "python.exe")
+      : path.join(root, ".venv", "bin", "python");
+    if (fs.existsSync(venv)) return venv;
+  }
   return windows ? "python" : "python3";
 }
 
@@ -233,7 +235,7 @@ for (const stream of [process.stdout, process.stderr]) {
 }
 
 // Start backend/server.py on `host:port` and resolve once it announces it's
-// listening. server.serve() binds the socket only after the engine is ready, so
+// listening. server.serve() announces readiness only after the engine is ready, so
 // the "[server] listening" line means the URL is loadable.
 function startBackend(host, port) {
   const windows = process.platform === "win32";
@@ -249,15 +251,20 @@ function startBackend(host, port) {
 
   return new Promise((resolve, reject) => {
     let ready = false;
+    let exited = false;
+    let failed = false;
     let tail = "";
     let line = "";
     const banner = `[server] listening on http://${host}:${port}`;
-    const timeout = setTimeout(() => reject(new Error(`Backend startup timed out at ${host}:${port}.\n${tail}`)), 75000);
+    const timeout = setTimeout(() => {
+      failed = true;
+      reject(new Error(`Backend startup timed out at ${host}:${port}.\n${tail}`));
+    }, 75000);
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", text => {
       mirror(process.stdout, text);
-      if (ready) return;
+      if (ready || exited || failed || backend !== child) return;
       const lines = (line + text).split("\n");
       line = lines.pop().slice(-banner.length - 1);
       if (lines.some(s => s.trimEnd() === banner)) {
@@ -268,16 +275,18 @@ function startBackend(host, port) {
     });
     child.stderr.on("data", text => {
       mirror(process.stderr, text);
-      if (!ready) tail = (tail + text).slice(-4096);
+      tail = (tail + text).slice(-4096);
     });
     child.once("error", err => {
       clearTimeout(timeout);
+      failed = true;
       reject(err);
     });
-    child.once("exit", () => {
+    child.once("exit", (code, signal) => {
+      exited = true;
       if (backend !== child) return;
       backend = null;
-      if (ready && win) app.quit();
+      if (ready) backendFailure(new Error(`Backend exited unexpectedly (${signal ?? code}).\n${tail.trim()}`));
     });
     // close follows the last stderr bytes, including Python's bind/import error.
     child.once("close", (code, signal) => {
@@ -297,15 +306,34 @@ function stopBackend() {
   stopping = new Promise((resolve, reject) => {
     if (!child.pid || child.exitCode !== null || child.signalCode !== null) return resolve();
     const grace = windows ? 11000 : 3000;
-    const force = setTimeout(() => child.kill("SIGKILL"), grace);
-    const deadline = setTimeout(() => reject(new Error("Backend did not exit after forced stop")), grace + 2000);
-    child.once("exit", () => {
+    let force;
+    let deadline;
+    const finish = error => {
       clearTimeout(force);
       clearTimeout(deadline);
-      resolve();
-    });
-    if (windows) child.stdin.end("Q");
-    else child.kill("SIGINT");
+      child.removeListener("exit", onExit);
+      child.removeListener("error", onError);
+      if (error) reject(error);
+      else resolve();
+    };
+    const onExit = () => finish();
+    const onError = error => console.error("[backend] stop:", error);
+    child.once("exit", onExit);
+    child.once("error", onError);
+    force = setTimeout(() => {
+      try {
+        if (!child.kill("SIGKILL")) console.error("[backend] forced stop signal was not delivered");
+      } catch (err) {
+        console.error("[backend] forced stop:", err);
+      }
+    }, grace);
+    deadline = setTimeout(() => finish(new Error("Backend did not exit after forced stop")), grace + 2000);
+    try {
+      if (windows) child.stdin.end("Q");
+      else child.kill("SIGINT");
+    } catch (err) {
+      console.error("[backend] graceful stop:", err);
+    }
   }).finally(() => { stopping = null; });
   return stopping;
 }

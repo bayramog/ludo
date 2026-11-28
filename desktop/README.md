@@ -73,7 +73,8 @@ npm run electron:dev   # launch against the Vite dev server (hot reload)
 ```
 
 The interpreter is `desktop/.venv/bin/python` (or `.venv/Scripts/python.exe` on
-Windows) if present, else `python3`/`python`; override with `ROMM_PYTHON`.
+Windows) if present, then the repository-root `.venv` from CONTRIBUTING.md,
+else `python3`/`python`; override with `ROMM_PYTHON`.
 Packaged Windows launches always use `resources/python/python.exe`, without
 that override or a system-Python fallback. The Windows child is hidden, receives
 an isolated Python startup environment, and joins a kill-on-close Job Object
@@ -97,6 +98,8 @@ With Python dependencies installed and `python` on PATH,
 `node --test tests/backend.native.mjs` exercises real POSIX subprocesses and,
 on Windows, requires `LUDO_TEST_EMBEDDED_PYTHON` pointing to a staged embedded
 CPython with the engine/backend dependencies in its `._pth` search path.
+It covers both dev venv locations, packaged layout, occupied ports, native
+import errors and sustained Unicode output on both child pipes.
 The [lifecycle workflow](../.github/workflows/backend-lifecycle.yml) stages that
 fixture and additionally runs `python desktop/tests/windows_process_tree.py`
 from the repository root on Windows. It does not build a release package.

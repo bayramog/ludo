@@ -71,6 +71,48 @@ class WindowsLifecycle(unittest.TestCase):
             with self.assertLogs(level='WARNING'):
                 self.assertIsNone(sessions.boot_id())
 
+    def test_session_recovery_subtracts_windows_sleep_and_rejects_another_boot(self):
+        now = [1000]
+        total, awake = [500_000_000], [400_000_000]
+        identity = [uuid.UUID('01234567-89ab-cdef-0123-456789abcdef')]
+
+        def read_total(pointer):
+            pointer._obj.value = total[0]
+
+        def read_awake(pointer):
+            pointer._obj.value = awake[0]
+            return 1
+
+        def query(_kind, pointer, _size, _length):
+            pointer._obj.guid[:] = identity[0].bytes_le
+            return 0
+
+        native = SimpleNamespace(QueryInterruptTime=Mock(side_effect=read_total),
+                                 QueryUnbiasedInterruptTime=Mock(side_effect=read_awake),
+                                 NtQuerySystemInformation=Mock(side_effect=query))
+        with patch.object(sessions, 'os', SimpleNamespace(name='nt')), \
+                patch.object(ctypes, 'WinDLL', return_value=native, create=True):
+            tracker = sessions.SessionTracker(lambda: now[0])
+            tracker.launched(7)
+            self.assertIsNone(tracker.observe(False))
+            self.assertEqual(tracker.observe(True), ('start', 7))
+            now[0] += 60
+            total[0] += 600_000_000
+            awake[0] += 600_000_000
+            tracker.observe(True)
+            saved = tracker.live_state()
+            now[0] += 300
+            total[0] += 3_000_000_000
+            resumed = sessions.SessionTracker(lambda: now[0])
+            self.assertIsNone(resumed.resume(saved, True))
+            now[0] += 20
+            total[0] += 200_000_000
+            awake[0] += 200_000_000
+            self.assertEqual(resumed.observe(False), ('end', (7, 1000, 1380, 80000)))
+            identity[0] = uuid.UUID('fedcba98-7654-3210-fedc-ba9876543210')
+            rebooted = sessions.SessionTracker(lambda: now[0])
+            self.assertEqual(rebooted.resume(saved, True), (7, 1000, 1060, 60000))
+
 
 if __name__ == '__main__':
     unittest.main()
