@@ -1,4 +1,4 @@
-"""Nonblocking, per-user process locks on a persistent local file.
+"""Per-user process locks on a persistent local file.
 
 The file is never unlinked or replaced. Its contents are diagnostic only;
 ownership comes from the OS, including after a crash. Old clients which unlink
@@ -32,14 +32,14 @@ if os.name == 'nt':
                             wintypes.DWORD, ctypes.POINTER(_Overlapped)]
     _unlock_file.restype = wintypes.BOOL
 
-    def _try_lock(fd):
-        # Synchronous handle, exclusive + fail immediately, byte [0, 1).
+    def _try_lock(fd, blocking=False):
+        # Synchronous handle, exclusive, byte [0, 1).
         # LockFileEx permits locking beyond EOF, so no pre-lock write is needed.
-        if _lock_file(msvcrt.get_osfhandle(fd), 3, 0, 1, 0,
+        if _lock_file(msvcrt.get_osfhandle(fd), 2 if blocking else 3, 0, 1, 0,
                       ctypes.byref(_Overlapped())):
             return True
         error = ctypes.get_last_error()
-        if error == 33:  # ERROR_LOCK_VIOLATION, not ERROR_ACCESS_DENIED (5)
+        if error == 33 and not blocking:  # ERROR_LOCK_VIOLATION, not access denial
             return False
         raise ctypes.WinError(error)
 
@@ -50,12 +50,12 @@ if os.name == 'nt':
 else:
     import fcntl
 
-    def _try_lock(fd):
+    def _try_lock(fd, blocking=False):
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
             return True
         except OSError as error:
-            if error.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+            if not blocking and error.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
                 return False
             raise
 
@@ -68,14 +68,15 @@ class ProcessLock:
 
     False means actual native lock contention. Opening, writing, unlocking and
     other OS errors propagate. Use independent instances in independent
-    processes; do not pass an acquired instance through fork.
+    processes; do not pass an acquired instance through fork. Acquisition is
+    nonblocking by default; blocking=True waits for ownership.
     """
     def __init__(self, path):
         self.path = Path(path)
         self._fd = None
         self._guard = threading.Lock()
 
-    def acquire(self, metadata=None):
+    def acquire(self, metadata=None, *, blocking=False):
         with self._guard:
             if self._fd is not None:
                 return True
@@ -83,7 +84,7 @@ class ProcessLock:
             fd = os.open(self.path, os.O_RDWR | os.O_CREAT |
                          getattr(os, 'O_BINARY', 0), 0o600)
             try:
-                if not _try_lock(fd):
+                if not _try_lock(fd, blocking):
                     return False
                 if metadata is not None:
                     data = memoryview(metadata)

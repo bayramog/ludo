@@ -1,8 +1,9 @@
 # Sync and install ownership
 
 `romm_sync_engine.process_lock.ProcessLock` is shared by `AutoSyncLock` and
-`LudoBackend._take_install_lock`. It uses nonblocking exclusive `flock` on
-POSIX and synchronous `LockFileEx(EXCLUSIVE_LOCK | FAIL_IMMEDIATELY)` on Windows
+`LudoBackend._take_install_lock` and Switch mod transactions. By default it uses
+nonblocking exclusive `flock` on POSIX and synchronous
+`LockFileEx(EXCLUSIVE_LOCK | FAIL_IMMEDIATELY)` on Windows
 (byte range [0, 1)). No third-party lock dependency is required.
 
 The existing per-user `autosync.lock` and `installs.lock` paths remain separate.
@@ -36,12 +37,14 @@ Stopping the request loop/watcher is not proof the download worker has stopped.
 Frontend-initiated downloads, collection sync, play tracking and BIOS workers
 retain their existing behavior; these two locks do not serialize those workers.
 
-The backend also imports Switch mod helpers. Their separate, blocking POSIX
-transaction lock imports `fcntl` only when a transaction starts, so it does not
-prevent the backend from loading on Windows. That lock's behavior is unchanged:
-mod install/remove/recovery still requires POSIX `flock`, and fails before
-touching transaction state if it is unavailable. This is not a Windows mod
-package port.
+Switch mod install/remove/recovery uses `ProcessLock.acquire(blocking=True)`
+on its separate, persistent `switch-mod-packages/lock` file, alongside the
+existing in-process mutex. POSIX retains blocking exclusive `flock`; Windows
+uses synchronous `LockFileEx(EXCLUSIVE_LOCK)` without FAIL_IMMEDIATELY.
+Both wait for another transaction to finish, and release ownership on errors
+or process exit. The shared backend can import mod helpers without `fcntl`;
+Windows transactions do not import it either. Destination link checks also
+reject Windows junctions, which need no symlink privilege.
 
 ## Upgrade and rollback
 
@@ -78,8 +81,13 @@ applications and Windows desktop acceptance require separate verification.
 - `engine/tests/run.sh` is the standalone engine runner; engine scripts are not
   pytest tests. Some existing scripts depend on Linux-specific facilities.
 - `python engine/tests/test_switch_mods_import.py` makes `fcntl` unavailable in
-  a fresh interpreter and verifies import succeeds but transactions refuse to
-  run or create state. It supplies no replacement lock implementation.
+  a fresh interpreter and verifies import succeeds, then installs/removes a
+  synthetic package using native locking. Windows keeps `fcntl` unavailable
+  throughout; POSIX restores its native module after checking import.
+- `python engine/tests/test_switch_mods.py` exercises install/update/remove,
+  rollback/recovery, native blocking process handoff, persistent lock identity,
+  crash release, visible lock errors and destination symlink/junction rejection.
+  Process probes report the worker PID, not the Windows venv launcher PID.
 - `.github/workflows/process-locks.yml` runs only these lock/ownership checks on
   native Windows/Linux and Python 3.11/3.13. The test entry points isolate HOME,
   USERPROFILE, APPDATA and LOCALAPPDATA before imports. Each matrix job retains

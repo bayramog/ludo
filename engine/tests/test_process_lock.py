@@ -71,7 +71,7 @@ class ProcessLockTests(unittest.TestCase):
         self.assertFalse(third.acquired)
         owner.command('release')
         metadata = self.path.read_bytes()
-        self.assertIn(f'{owner.process.pid}:process-test:'.encode(), metadata)
+        self.assertIn(f'{owner.pid}:process-test:'.encode(), metadata)
         self.assertTrue(third.command('acquire')['acquired'])
 
     def test_shell_wrappers_duplicate_acquire_release_and_handoff(self):
@@ -396,6 +396,16 @@ class WindowsApiTests(unittest.TestCase):
                 lock.release()
                 kernel.UnlockFileEx.return_value = 1
                 self.assertTrue(lock.acquire())
+                lock.release()
+                self.assertTrue(lock.acquire(blocking=True))
+                self.assertEqual(kernel.LockFileEx.call_args.args[1:5], (2, 0, 1, 0))
+                lock.release()
+                kernel.LockFileEx.return_value = 0
+                last_error.return_value = 33
+                with self.assertRaises(OSError) as caught:
+                    lock.acquire(blocking=True)
+                self.assertEqual(caught.exception.winerror, 33)
+                assert_descriptors_closed()
             finally:
                 lock.release()
 
