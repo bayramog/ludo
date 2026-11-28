@@ -14,6 +14,11 @@ missing/ambiguous directories and accepts only direct `.nds` members.
 Arbitrary file states (`States`/`.dst`), slot-2 devices, archive members and
 backup/import files are not inferred.
 
+The second pass adds BOM-marked UTF-16 INI fixtures and rejects Python-only
+DEFAULT inheritance, linked launch content/ancestors, changed runtime inputs
+and configuration changed even during selection. Each operation rechecks the
+selected inputs and destination before accessing state/battery storage.
+
 Comparison launcher source redirects battery data to
 `<saves>/nds/DeSmuME` and legacy slots to `stateslots` there; with frontend state
 monitoring, native slots instead live in the executable's `StateSlots`.

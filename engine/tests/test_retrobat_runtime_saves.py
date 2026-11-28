@@ -1,5 +1,6 @@
 """Evidence fixtures, not emulator execution or a Windows support declaration."""
 from dataclasses import replace
+import gzip
 from pathlib import Path
 import sys
 import tempfile
@@ -28,10 +29,12 @@ class RuntimeTests(unittest.TestCase):
         self.config = self.exe.parent / 'effective.cfg'
 
     def adapter(self, system, emulator, *, kind='state', slot='9', format=None,
-                member='Game.nds', members=None, writing=lambda: False, **changes):
+                member='Game.nds', members=None, writing=lambda: False,
+                owned_state_paths=None, **changes):
         content = self.root / 'roms' / member
         content.parent.mkdir(parents=True, exist_ok=True)
-        content.write_bytes(b'fixture content')
+        if not content.exists():
+            content.write_bytes(b'fixture content')
         identity = SaveIdentity(12, member, self.profile.id, emulator,
                                 '0.9.13' if emulator == 'desmume' else '0.11.2',
                                 emulator, 'exact-fixture-build', kind, slot,
@@ -40,7 +43,8 @@ class RuntimeTests(unittest.TestCase):
         return R.artifact_adapter(self.profile, system, emulator, None,
                                   replace(identity, **changes), executable=self.exe,
                                   effective_config=self.config, working_dir=self.exe.parent,
-                                  owned_members=members or (member,), writing=writing)
+                                  owned_members=members or (member,), writing=writing,
+                                  owned_state_paths=owned_state_paths)
 
     def test_every_brief_variant_matches_pinned_manifest_and_refuses_unknowns(self):
         source = Path(__file__).resolve().parents[2] / 'docs/windows/sources/es_systems-8.3.1.cfg'
@@ -54,7 +58,8 @@ class RuntimeTests(unittest.TestCase):
                 for kind in ('save', 'state'):
                     with self.subTest(emulator=emulator, system=system, core=core, kind=kind):
                         capability = R.artifact_capability(system, emulator, core, kind)
-                        if emulator not in ('desmume', 'jgenesis'):
+                        if emulator not in ('desmume', 'jgenesis') and not (
+                                emulator == 'hatari' and kind == 'state'):
                             self.assertEqual(capability.state, 'unknown')
                             identity = SaveIdentity(1, 'Game.zip', self.profile.id, emulator,
                                                     'unknown', core or emulator, 'unknown',
@@ -64,6 +69,13 @@ class RuntimeTests(unittest.TestCase):
                                                    executable=self.exe, effective_config=self.config,
                                                    working_dir=self.exe.parent,
                                                    owned_members=('Game.zip',), writing=lambda: False)
+                        elif emulator == 'hatari':
+                            self.assertEqual(capability.state, 'available')
+                            self.config.write_text('[Memory]\nszMemoryCaptureFileName=Game.sav\n'
+                                                   'szAutoSaveFileName=Game.auto.sav\n')
+                            with self.assertRaisesRegex(ValueError, 'ownership'):
+                                self.adapter('atarist', 'hatari', member='Game.st', slot='manual',
+                                             format='hatari-snapshot', runtime_version='2.5.0')
         with self.assertRaises(ValueError):
             R.artifact_capability('dos', 'libretro', 'dosbox_pure', 'state')
 
@@ -135,6 +147,149 @@ class RuntimeTests(unittest.TestCase):
         self.config.write_text(f'[PathSettings]\nStateSlots={blocked}\n')
         with self.assertRaisesRegex(ValueError, 'not a directory'):
             self.adapter('nds', 'desmume')
+
+    def test_jgenesis_every_accepted_extension_path_mode_and_slot(self):
+        for mode in ('EmulatorFolder', 'RomFolder', 'Custom'):
+            self.config.write_text(
+                f'[common]\nstate_path="{mode}"\nsave_path="{mode}"\n'
+                'custom_state_path="../../override"\ncustom_save_path="../../override"\n')
+            for system, extensions in R._JGENESIS_EXTENSIONS.items():
+                for extension in extensions:
+                    namespace = 'scd' if system == 'megacd' else extension
+                    directory = {
+                        'EmulatorFolder': self.exe.parent / 'states' / namespace,
+                        'RomFolder': self.root / 'roms' / system,
+                        'Custom': self.root / 'override' / namespace,
+                    }[mode]
+                    for slot in range(10):
+                        with self.subTest(mode=mode, system=system, extension=extension, slot=slot):
+                            adapter = self.adapter(system, 'jgenesis',
+                                                   member=f'{system}/Game.v1.{extension.upper()}',
+                                                   slot=str(slot))
+                            self.assertEqual(adapter.path, directory / f'Game.v1_{slot}.jst')
+                    if system in R._SINGLE_SAVE_SYSTEMS:
+                        save = self.adapter(system, 'jgenesis',
+                                            member=f'{system}/Game.v1.{extension}',
+                                            kind='save', slot='battery', format='jgenesis-sav')
+                        save_directory = (self.exe.parent / 'saves' / namespace
+                                          if mode == 'EmulatorFolder' else directory)
+                        self.assertEqual(save.path, save_directory / 'Game.v1.sav')
+
+    def test_retargeted_parents_and_changed_runtime_refuse_without_touching_shared_data(self):
+        self.config.write_text('[PathSettings]\nStateSlots=states\n')
+        adapter = self.adapter('nds', 'desmume')
+        adapter.path.parent.mkdir()
+        adapter.path.write_bytes(b'original')
+        pack = self.root / 'artifact.zip'
+        adapter.pack(pack)
+        shared = self.root / 'shared'
+        shared.mkdir()
+        sentinel = shared / adapter.path.name
+        sentinel.write_bytes(b'unrelated shared state')
+        retired = adapter.path.parent.with_name('retired')
+        adapter.path.parent.rename(retired)
+        adapter.path.parent.symlink_to(shared, target_is_directory=True)
+        for operation in (adapter.discover, lambda: adapter.pack(pack), lambda: adapter.restore(pack)):
+            with self.assertRaisesRegex(ValueError, 'Linked'):
+                operation()
+            self.assertEqual(sentinel.read_bytes(), b'unrelated shared state')
+        adapter.path.parent.unlink()
+        retired.rename(adapter.path.parent)
+        self.config.write_text('[PathSettings]\nStateSlots=shared\n')
+        with self.assertRaisesRegex(ValueError, 'changed'):
+            adapter.restore(pack)
+        self.assertEqual(sentinel.read_bytes(), b'unrelated shared state')
+
+    def test_linked_launch_content_and_emulator_unsupported_ini_inheritance_refuse(self):
+        self.config.write_text('[PathSettings]\nStateSlots=states\n')
+        content = self.root / 'roms' / 'Game.nds'
+        content.parent.mkdir()
+        other = content.with_name('Other.nds')
+        other.write_bytes(b'other game')
+        content.symlink_to(other)
+        with self.assertRaisesRegex(ValueError, 'Linked'):
+            self.adapter('nds', 'desmume')
+        content.unlink()
+        self.config.write_text('[DEFAULT]\nStateSlots=states\n[PathSettings]\n')
+        with self.assertRaisesRegex(ValueError, 'DEFAULT'):
+            self.adapter('nds', 'desmume')
+        self.config.write_text('[PathSettings]\nStateSlots=states\n', encoding='utf-16')
+        self.assertEqual(self.adapter('nds', 'desmume').path,
+                         self.exe.parent / 'states' / 'Game.ds9')
+
+    def test_hatari_configured_manual_and_auto_snapshots_preserve_opaque_bytes(self):
+        paths = {('Game.st', 'manual'): self.root / 'snapshots' / 'Game.sav',
+                 ('Game.st', 'auto'): self.root / 'snapshots' / 'Game.auto.sav'}
+        self.config.write_text('[Memory]\nbAutoSave=TRUE\n'
+                               'szMemoryCaptureFileName=../../snapshots/Game.sav\n'
+                               f'szAutoSaveFileName={paths["Game.st", "auto"]}\n')
+        for slot, payload in (('manual', b'2.5.0\0\1opaque fixture'),
+                              ('auto', gzip.compress(b'2.5.0\0\1opaque fixture'))):
+            adapter = self.adapter('atarist', 'hatari', member='Game.st', slot=slot,
+                                   format='hatari-snapshot', runtime_version='2.5.0',
+                                   owned_state_paths=paths)
+            self.assertEqual(adapter.path, paths['Game.st', slot])
+            adapter.path.parent.mkdir(exist_ok=True)
+            unrelated = adapter.path.parent / 'Other.sav'
+            unrelated.write_bytes(b'keep unrelated title')
+            adapter.path.write_bytes(payload)
+            pack = self.root / f'{slot}.zip'
+            adapter.pack(pack)
+            adapter.path.write_bytes(b'local progress')
+            adapter.restore(pack)
+            self.assertEqual(adapter.path.read_bytes(), payload)
+            self.assertEqual(unrelated.read_bytes(), b'keep unrelated title')
+            self.assertEqual(next(adapter.path.parent.glob(adapter.path.name + '.backup-*')).read_bytes(),
+                             b'local progress')
+
+    def test_hatari_missing_disabled_global_or_colliding_snapshots_refuse(self):
+        self.config.write_text('[Memory]\nbAutoSave=FALSE\n'
+                               'szMemoryCaptureFileName=Game.sav\nszAutoSaveFileName=Game.auto.sav\n')
+        paths = {('Game.st', 'manual'): self.exe.parent / 'Game.sav',
+                 ('Game.st', 'auto'): self.exe.parent / 'Game.auto.sav'}
+
+        def select(**changes):
+            return self.adapter('atarist', 'hatari', member='Game.st',
+                                format='hatari-snapshot', runtime_version='2.5.0',
+                                owned_state_paths=paths, **changes)
+
+        with self.assertRaisesRegex(NotImplementedError, 'disabled'):
+            select(slot='auto')
+        with self.assertRaisesRegex(ValueError, 'numbered'):
+            select(slot='0')
+        paths['Other.st', 'manual'] = paths['Game.st', 'manual']
+        paths['Other.st', 'auto'] = self.exe.parent / 'Other.auto.sav'
+        with self.assertRaisesRegex(ValueError, 'collides'):
+            select(slot='manual', members=('Game.st', 'Other.st'))
+        del paths['Other.st', 'manual']
+        del paths['Other.st', 'auto']
+        paths['Game.st', 'manual'] = self.exe.parent / 'hatari.sav'
+        with self.assertRaisesRegex(ValueError, 'differs'):
+            select(slot='manual')
+        self.config.write_text('[Memory]\nszMemoryCaptureFileName=hatari.sav\n'
+                               'szAutoSaveFileName=Game.auto.sav\n')
+        with self.assertRaisesRegex(ValueError, 'Global'):
+            select(slot='manual')
+        self.config.write_text('[Memory]\nszMemoryCaptureFileName=\nszAutoSaveFileName=\n')
+        with self.assertRaises(ValueError):
+            select(slot='manual')
+        self.config.write_text('[Memory]\nszMemoryCaptureFileName=shared.img\n'
+                               'szAutoSaveFileName=Game.auto.sav\n')
+        with self.assertRaisesRegex(ValueError, 'disk or directory'):
+            select(slot='manual')
+
+    def test_runtime_change_during_selection_is_rejected(self):
+        self.config.write_text('[PathSettings]\nStateSlots=states\n')
+        original = R._ini
+
+        def changed(path, data):
+            parsed = original(path, data)
+            path.write_text('[PathSettings]\nStateSlots=shared\n')
+            return parsed
+
+        with patch.object(R, '_ini', side_effect=changed):
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                self.adapter('nds', 'desmume')
 
     def test_missing_config_bad_versions_slots_formats_and_archives_refuse(self):
         self.config.write_text('[PathSettings]\nStateSlots=states\n')

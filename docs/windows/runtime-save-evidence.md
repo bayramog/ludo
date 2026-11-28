@@ -37,6 +37,16 @@ playlists, alternate boot members and title-ID/serial heuristics are not guessed
 The direct-content resolver cannot prove arbitrary user-imported files contain
 only one game's data. Runtime-generated sidecars require an owned-set adapter.
 
+The second pass adds operation-time checks before discovery, packing and
+restore: executable/config/content revisions must match selection, and
+destination and input ancestors must remain unlinked (including Windows
+reparse points). Changed configuration or retargeted directories fail before
+publication. This is a bounded recheck, not an OS-level guarantee against a
+concurrent malicious filesystem race. INI decoding reuses the discovery
+UTF-8/BOM-marked UTF-16 helper; Python-only DEFAULT inheritance is rejected.
+Hatari's configured snapshots additionally require complete per-title,
+per-slot path ownership; no whole guest disk/mount is selected.
+
 ## Source provenance
 
 The inventory pin is RetroBat **8.3.1**, commit
@@ -59,18 +69,22 @@ Hatari's recently generated per-game snapshots and frontend state mirroring.
 
 `engine/tests/test_retrobat_runtime_saves.py` exercises all **37** manifest
 variants, including unknown save/state refusals; DeSmuME's ten slots;
-jgenesis's ten system variants, path modes and single-file save subset;
+jgenesis's ten system variants, every accepted extension, all three path modes,
+all ten slots and single-file save subset;
 basename collisions; configuration/version/slot/format refusal; exact-byte
 pack/restore; unrelated-file retention; unique backup; failed-backup recovery;
 active-writer refusal and incompatible envelope-version refusal.
+Second-pass fixtures also cover Hatari's configured manual/auto snapshots,
+opaque raw/gzip round trips, disabled/global/shared/empty-path refusal and
+retargeted-parent/config-change protection.
 The fixture executable/content are synthetic, not real emulators or ROMs.
 The manifest test verifies selection and refusals, not native save layouts.
 
 Exact verification results and commit IDs are recorded in the batch handoff
-`_logs/emu-b2.result.md` outside the repository. The first full engine run
-was blocked by nine pre-existing unclassified integration tests; this batch
-registers those portable fixtures and the new test in the existing runner
-manifest so the required complete suite actually executes.
+`_logs/emu-b2.result.md` outside the repository. First-pass results below are
+historical; the integration merge corrected those shared-contract failures.
+The merged runner retains its canonical native exclusions/classifications and
+registers this batch's portable resolver test once.
 
 | Command | Result on macOS arm64 / Python 3.13.16 |
 | --- | --- |
@@ -80,13 +94,12 @@ manifest so the required complete suite actually executes.
 | `cd engine && PATH=$PWD/../.venv/bin:$PATH tests/run.sh` | Failed: 102 files, 87 passed, 15 failed groups; same result on repeat after final fixture changes. |
 | `git diff --check` | Passed. |
 
-The integrated checkout does **not** reproduce the brief's historical
-six-failure baseline: initial runner classification fails, and the complete
-registered suite exposes additional unchanged integration failures.
-Failure traces reference existing host/update APIs, process mocks, native
-Sigil absence, adapter contracts and skip accounting, not the new resolver.
-No existing engine/backend implementation or tests were modified to hide them.
-Desktop/UI were untouched, so their commands were not required.
+After merging the reviewed integration branch, the application suite passes
+all 717 tests. The engine again has exactly six inherited macOS failure groups
+and two documented native-library exclusions. The same six test scripts fail
+against the integration worktree read-only. No batch-owned failure remains.
+The batch's own changes do not touch desktop/UI or lifetime policy; imported
+integration changes are not additional emulator support evidence.
 
 ## Live evidence still required
 

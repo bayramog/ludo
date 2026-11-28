@@ -43,7 +43,7 @@ code sets custom saves per system. Neither replaces effective configuration.
 | Discover, upload and restore saves without unrelated storage | automated-only | Five single-file save variants select existing F3 adapter; four auxiliary-file variants and Sega CD saves explicitly refused. Native round trips and application RPC wiring open. |
 | State slots, compression, version compatibility or native N/A | automated-only | Every listed variant gets native state path fixtures; slots 0-9 accepted, others refused. Exact envelope versions required. Native zstd/header/load validation open; no N/A claim. |
 | Windows round trips, active process, offline recovery, Linux transfer | open | Existing F3 recovery/ownership callbacks reused, not a live Windows/Linux test. Cross-OS restore remains refused. |
-| Fixtures and live evidence for every variant | automated-only | All ten variant layouts plus path modes, collisions and refusal fixtures retained. Live Windows evidence open for every row. |
+| Fixtures and live evidence for every variant | automated-only | All ten variants, all 21 accepted system/extension pairs, all three path modes and all ten slots covered (630 state-path selections), plus saves, collisions and changed-config/link refusals. Live Windows evidence open for every row. |
 
 ## Authoritative sources
 

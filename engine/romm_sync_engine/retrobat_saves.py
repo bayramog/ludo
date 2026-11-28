@@ -9,9 +9,9 @@ import configparser
 from pathlib import Path, PureWindowsPath
 import tomllib
 
-from .frontend_installations import checked_path
+from .frontend_installations import checked_path, decode_text
 from .installations import Capability
-from .save_adapters import FileSaveAdapter, portable_member
+from .save_adapters import FileSaveAdapter, _is_link, portable_member
 
 
 VARIANTS = {
@@ -68,6 +68,7 @@ _JGENESIS_EXTENSIONS = {
     'sega32x': ('32x', 'bin'), 'snes': ('sfc', 'smc'),
 }
 _SINGLE_SAVE_SYSTEMS = {'gamegear', 'mastersystem', 'megadrive', 'nes', 'sega32x'}
+_HATARI_SLOTS = {'manual': 'szMemoryCaptureFileName', 'auto': 'szAutoSaveFileName'}
 
 
 def artifact_capability(system, emulator, core, kind):
@@ -75,6 +76,9 @@ def artifact_capability(system, emulator, core, kind):
         raise ValueError('Unknown RetroBat runtime variant')
     if kind not in ('save', 'state'):
         raise ValueError('Invalid artifact kind')
+    if emulator == 'hatari' and kind == 'state':
+        return Capability('available', 'automated',
+                          'Hatari 2.5.0 effective snapshot filenames and complete per-title path ownership required.')
     if emulator in _UNRESOLVED:
         return Capability('unknown', 'automated', _UNRESOLVED[emulator])
     if emulator == 'jgenesis' and kind == 'save' and system not in _SINGLE_SAVE_SYSTEMS:
@@ -93,21 +97,60 @@ def _directory(value, relative_to):
         raise ValueError('Ambiguous Windows artifact directory')
     path = checked_path(value)
     path = path if path.is_absolute() else relative_to / path
-    if any(parent.is_symlink() for parent in (path, *path.parents)):
-        raise ValueError('Linked artifact directory is not supported')
+    _unlinked(path)
     if path.exists() and not path.is_dir():
         raise ValueError('Artifact root is not a directory')
     return path.resolve()
 
 
-def _ini(path):
+def _ini(path, data):
     config = configparser.ConfigParser(interpolation=None, strict=True)
-    config.read_string(path.read_text(encoding='utf-8-sig'))
+    config.read_string(decode_text(data, path))
+    if config.defaults():
+        raise ValueError('INI DEFAULT inheritance is not an emulator configuration feature')
     return config
 
 
+def _unlinked(path):
+    if any(_is_link(parent) for parent in (path, *path.parents)):
+        raise ValueError('Linked runtime/artifact path is not supported')
+
+
+def _snapshot_path(value, working_dir):
+    path = checked_path(value)
+    portable_member(path.name)
+    path = _directory(str(path.parent), working_dir) / path.name
+    _unlinked(path)
+    if path.suffix.lower() != '.sav' or path.exists() and not path.is_file():
+        raise ValueError('Expected a snapshot SAV file, not a disk or directory')
+    return path
+
+
+def _guarded_adapter(identity, target, writing, executable, config, content, config_bytes):
+    paths = (executable, config, content)
+    if target in paths:
+        raise ValueError('Artifact destination overlaps runtime inputs')
+
+    def revision():
+        stats = (path.stat() for path in paths)
+        return tuple((s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_dev, s.st_ino) for s in stats)
+
+    initial_revision = revision()
+
+    def guarded_writing():
+        for path in (target, *paths):
+            _unlinked(path)
+        if revision() != initial_revision or config.read_bytes() != config_bytes:
+            raise ValueError('Runtime configuration/content changed; resolve the launch again')
+        return writing()
+
+    guarded_writing()
+    return FileSaveAdapter(identity, target, guarded_writing, exclusive=True)
+
+
 def artifact_adapter(profile, system, emulator, core, identity, *,
-                     executable, effective_config, working_dir, owned_members, writing):
+                     executable, effective_config, working_dir, owned_members, writing,
+                     owned_state_paths=None):
     """Select one evidenced file using F2 identity and F3's existing adapter.
 
     No discovery scan, config generation, archive-member guess, cross-OS
@@ -124,10 +167,12 @@ def artifact_adapter(profile, system, emulator, core, identity, *,
     root = Path(profile.root).resolve()
     executable, effective_config = Path(executable), Path(effective_config)
     for path in (executable, effective_config):
+        _unlinked(path)
         if (not path.is_absolute() or not path.is_file()
                 or not path.resolve().is_relative_to(root) or path.is_symlink()):
             raise ValueError('Executable and effective config must belong to the selected installation')
     application = executable.resolve().parent
+    config_bytes = effective_config.read_bytes()
     working_dir = Path(working_dir)
     if not working_dir.is_absolute() or not working_dir.is_dir():
         raise ValueError('Exact runtime working directory is required')
@@ -139,15 +184,44 @@ def artifact_adapter(profile, system, emulator, core, identity, *,
         portable_member(member)
     roms = Path(profile.roms).resolve()
     content = roms.joinpath(*portable_member(identity.member).parts)
+    _unlinked(content)
     if not content.is_file() or not content.resolve().is_relative_to(roms):
         raise ValueError('Resolved launch member is missing or outside the installation ROM root')
+
+    if emulator == 'hatari':
+        if identity.runtime_version != '2.5.0':
+            raise NotImplementedError('Only Hatari 2.5.0 snapshot source layout has been reviewed')
+        if identity.format != 'hatari-snapshot' or identity.slot not in _HATARI_SLOTS:
+            raise ValueError('Expected Hatari manual/auto snapshot identity, not numbered slots')
+        config = _ini(effective_config, config_bytes)
+        if identity.slot == 'auto' and not config.getboolean('Memory', 'bAutoSave'):
+            raise NotImplementedError('Hatari automatic snapshots are disabled')
+        configured = {slot: _snapshot_path(config.get('Memory', key), working_dir)
+                      for slot, key in _HATARI_SLOTS.items()}
+        expected = {(member, slot) for member in members for slot in _HATARI_SLOTS}
+        if owned_state_paths is None or set(owned_state_paths) != expected:
+            raise ValueError('Complete manual/auto snapshot path ownership inventory is required')
+        ownership = {key: _snapshot_path(str(value), working_dir)
+                     for key, value in owned_state_paths.items()}
+        for slot, path in configured.items():
+            if ownership[identity.member, slot] != path:
+                raise ValueError('Snapshot ownership differs from effective Hatari configuration')
+        if len({str(path).casefold() for path in ownership.values()}) != len(ownership):
+            raise ValueError('Snapshot path collides with another title or slot')
+        target = configured[identity.slot]
+        if target.name.casefold() in ('hatari.sav', 'auto.sav'):
+            raise ValueError('Global Hatari snapshot filenames are not per-title storage')
+        if any(target == roms.joinpath(*portable_member(member).parts) for member in members):
+            raise ValueError('Snapshot destination overlaps launch content')
+        return _guarded_adapter(identity, target, writing, executable, effective_config, content,
+                                config_bytes)
 
     if emulator == 'desmume':
         if identity.runtime_version != '0.9.13':
             raise NotImplementedError('Only DeSmuME 0.9.13 source layout has been reviewed')
         if content.suffix.lower() != '.nds':
             raise NotImplementedError('DeSmuME archive/alternate launch member is unresolved')
-        config = _ini(effective_config)
+        config = _ini(effective_config, config_bytes)
         key = 'Battery' if identity.kind == 'save' else 'StateSlots'
         directory = _directory(config.get('PathSettings', key), application)
         namespace = ''
@@ -165,7 +239,7 @@ def artifact_adapter(profile, system, emulator, core, identity, *,
         extension = content.suffix[1:].lower()
         if extension not in _JGENESIS_EXTENSIONS[system]:
             raise NotImplementedError('jgenesis archive/playlist/alternate member is unresolved')
-        config = tomllib.loads(effective_config.read_text(encoding='utf-8-sig'))['common']
+        config = tomllib.loads(config_bytes.decode('utf-8-sig'))['common']
         kind = 'save' if identity.kind == 'save' else 'state'
         mode = config[f'{kind}_path']
         namespace = 'scd' if system == 'megacd' else extension
@@ -202,7 +276,8 @@ def artifact_adapter(profile, system, emulator, core, identity, *,
         collisions.append(member)
     if len(collisions) != 1:
         raise ValueError('Save basename collides with another resolved launch member')
-    return FileSaveAdapter(identity, directory / (content.stem + suffix), writing, exclusive=True)
+    return _guarded_adapter(identity, directory / (content.stem + suffix), writing,
+                            executable, effective_config, content, config_bytes)
 
 
 def _slot(value):
