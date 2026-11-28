@@ -21,7 +21,7 @@ from .settings_file import read_settings, write_settings
 from .process_lock import ProcessLock
 from .owned_tasks import OwnedTasks
 from .save_channels import snapshots_supported
-from .save_adapters import portable_member, staged_file
+from .save_adapters import _is_link as _save_path_is_link, portable_member, staged_file
 from . import events as _events
 from . import (cemu_saves, eden_config, emulator_saves, folder_saves, gamecube_saves,
                play_sessions, ps2_memcard, retroarch_saves, save_channels, save_convert, switch_content,
@@ -12281,7 +12281,7 @@ class RetroArchInterface:
             except OSError:
                 continue
             for child in children:
-                if child.is_symlink():
+                if _save_path_is_link(child):
                     deferred.append((child, depth + 1))
                 else:
                     frontier.append((child, depth + 1))

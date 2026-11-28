@@ -3,12 +3,13 @@ import sys
 import tempfile
 from pathlib import Path
 from test_bios_readiness import RetroArchInterface, check, FAILURES
+from emudeck_fixture import directory_link
 
 
-def main():
+def test_save_walk(root):
     ra = RetroArchInterface.__new__(RetroArchInterface)
     print("\nPS2 memory cards are found and made per-game")
-    saves_root = Path(tempfile.mkdtemp())
+    saves_root = root / 'saves'
     # RetroDECK's real layout: the memcards dir is a symlink, three levels down.
     deep = saves_root / 'ps2' / 'retroarch-core' / 'LRPS2' / 'memcards'
     deep.mkdir(parents=True)
@@ -16,7 +17,9 @@ def main():
     (saves_root / 'n64').mkdir()
     (saves_root / 'n64' / 'Game (Europe).srm').write_bytes(b'\x00' * 16)
     linked = saves_root / 'linked'
-    linked.symlink_to(deep)
+    # Junctions exercise the same alias/loop contract without Windows symlink
+    # privilege; POSIX retains the real RetroDECK symlink fixture.
+    directory_link(linked, deep)
 
     ra.save_dirs = {'saves': saves_root}
     seen = sorted(f['relative_path'] for f in ra.get_save_files()['saves'])
@@ -46,7 +49,8 @@ def main():
               card, [str(Path('ps2/retroarch-core/LRPS2/memcards/Mcd001.ps2'))])
 
     # A save folder pointed somewhere enormous must not be walked forever.
-    depth_root = Path(tempfile.mkdtemp())
+    depth_root = root / 'depth'
+    depth_root.mkdir()
     node = depth_root
     for i in range(10):
         node = node / f'level{i}'
@@ -57,14 +61,19 @@ def main():
     check('the walk is depth-bounded', deep_seen, [])
 
     # A symlink loop must terminate rather than hang.
-    loop_root = Path(tempfile.mkdtemp())
-    (loop_root / 'sub').mkdir()
-    (loop_root / 'sub' / 'back').symlink_to(loop_root)
+    loop_root = root / 'loop'
+    (loop_root / 'sub').mkdir(parents=True)
+    directory_link(loop_root / 'sub' / 'back', loop_root)
     ra.save_dirs = {'saves': loop_root}
     check('a symlink loop terminates', ra.get_save_files()['saves'], [])
 
 
     return 1 if FAILURES else 0
+
+
+def main():
+    with tempfile.TemporaryDirectory() as directory:
+        return test_save_walk(Path(directory))
 
 
 if __name__ == '__main__':

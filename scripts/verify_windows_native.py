@@ -17,6 +17,13 @@ from native_pe import inspect_pe
 def main():
     if sys.platform != 'win32' or platform.machine().lower() not in ('amd64', 'x86_64'):
         raise SystemExit('Native smoke requires Windows x64')
+    if sys.implementation.name != 'cpython' or sys.version_info[:2] != (3, 11):
+        raise SystemExit(
+            'The committed native wheel inventory requires Windows x64 CPython 3.11; '
+            f'running {sys.implementation.name} {sys.version.split()[0]}. '
+            'Use a separate Python 3.11 venv and install '
+            'scripts/windows-native-requirements.txt with --require-hashes. '
+            'Python 3.13 runtime tests must not use the CPython 3.11 hash inventory.')
     from romm_sync_engine import title_ids, switch_nsz
     import cryptography
     import py7zr
