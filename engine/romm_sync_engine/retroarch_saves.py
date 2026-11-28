@@ -31,12 +31,34 @@ CORE_FILE_POLICIES = {
     'frodo': ('Frodo', ('c64',), (), False),
     'fuse': ('Fuse', ('zx81', 'zxspectrum'), (), ('zxspectrum',)),
     'gambatte': ('Gambatte', ('gb', 'gbc'), ('srm', 'rtc'), True),
+    'gearcoleco': ('Gearcoleco', ('adam', 'colecovision'),
+                   {'adam': (), 'colecovision': ('srm',)}, True),
+    'geargrafx': ('Geargrafx', ('supergrafx',), ('srm',), True),
+    'gearsystem': ('Gearsystem', ('gamegear', 'mastersystem', 'multivision', 'sg1000'),
+                   ('srm',), True),
+    'genesis_plus_gx': ('Genesis Plus GX',
+                        ('gamegear', 'mastersystem', 'megacd', 'megadrive',
+                         'megadrive-msu', 'sg1000'),
+                        {'gamegear': ('srm',), 'mastersystem': ('srm',),
+                         'megacd': ('brm',), 'megadrive': ('srm',),
+                         'megadrive-msu': ('srm',), 'sg1000': ('srm',)}, True),
+    'genesis_plus_gx_wide': ('Genesis Plus GX Wide',
+                             ('megacd', 'megadrive', 'megadrive-msu'),
+                             {'megacd': ('brm',), 'megadrive': ('srm',),
+                              'megadrive-msu': ('srm',)}, True),
     'gpsp': ('gpSP', ('gba',), ('srm',), True),
 }
 
+CORE_FILE_OPTION_REQUIREMENTS = {
+    ('genesis_plus_gx', 'megacd', 'brm'): ('genesis_plus_gx_system_bram', 'per game'),
+    ('genesis_plus_gx_wide', 'megacd', 'brm'): ('genesis_plus_gx_wide_system_bram', 'per game'),
+}
 
-def core_file_capability(core, system, kind, format):
+
+def core_file_capability(core, system, kind, format, core_options=None):
     """Report only the explicitly researched, single-file format contract."""
+    if kind not in ('save', 'state'):
+        raise ValueError('Invalid RetroArch artifact kind')
     policy = CORE_FILE_POLICIES.get(core)
     if policy is None or system not in policy[1]:
         return Capability(reason='Core/system file layout has not been established')
@@ -49,17 +71,24 @@ def core_file_capability(core, system, kind, format):
             return Capability('unsupported', 'automated',
                               'Researched core has no frontend savestate support')
     elif kind == 'save':
-        if format not in policy[2]:
+        formats = policy[2].get(system, ()) if isinstance(policy[2], dict) else policy[2]
+        if format not in formats:
             return Capability('unsupported', 'automated',
                               'No exclusive file contract; shared/custom storage needs a format-aware adapter')
-    else:
-        raise ValueError('Invalid RetroArch artifact kind')
+        requirement = CORE_FILE_OPTION_REQUIREMENTS.get((core, system, format))
+        if requirement:
+            key, value = requirement
+            if key not in (core_options or {}):
+                return Capability(reason=f'Effective core option {key} is unknown')
+            if core_options[key] != value:
+                return Capability('unsupported', 'automated',
+                                  'Shared BRAM needs a format-aware adapter; only explicit per-game storage is allowed')
     return Capability('available', 'automated',
                       'Synthetic file contract only; installed version and live loading remain unverified')
 
 
-def core_artifact_name(core, system, content, kind, slot, format):
-    capability = core_file_capability(core, system, kind, format)
+def core_artifact_name(core, system, content, kind, slot, format, core_options=None):
+    capability = core_file_capability(core, system, kind, format, core_options)
     if capability.state != 'available':
         raise NotImplementedError(f'{core}/{system}: {capability.reason}')
     stem = Path(content).stem
@@ -78,7 +107,7 @@ def core_artifact_name(core, system, content, kind, slot, format):
 
 
 def core_file_adapter(profile, context, identity, config_file, *,
-                      application_dir, session=None, writing=lambda: False):
+                      application_dir, session=None, core_options=None, writing=lambda: False):
     """Bind an evidenced file to existing installation/launch/save contracts.
 
     The caller supplies the generated config and resolved launch member, never
@@ -99,7 +128,7 @@ def core_file_adapter(profile, context, identity, config_file, *,
     if identity.member != member:
         raise ValueError('Artifact member does not match resolved launch content')
     filename = core_artifact_name(context.core, context.system, content,
-                                  identity.kind, identity.slot, identity.format)
+                                  identity.kind, identity.slot, identity.format, core_options)
     library = CORE_FILE_POLICIES[context.core][0]
     directories = effective_directories(
         config_file, content, library,

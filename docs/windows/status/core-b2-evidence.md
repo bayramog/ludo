@@ -76,6 +76,7 @@ launch-CWD capture and native drive/UNC access remain open.
 | [FB Alpha 2012 source][fba2012] | `0ce31536bef3162fe7e69ff5f555334ec4913cef`; driver-name `.fs`, null frontend save memory |
 | [FBNeo source][fbneo] | `85c89235d5358aa3282d78d837e7682f77dee82f`; `fbneo/` EEPROM directory, per-driver `.fs`, per-game or `shared.memcard` |
 | [Genesis Plus GX source][genesis] | `51348f65738b0c75f4b8b4488fbc67645e3769af`; per-BIOS/per-game BRAM and size-specific RAM-cart filenames; differs from simplified documentation |
+| [Genesis Plus GX Wide source][wide] | `b7ad005431f5f0b55e559f6d598d1ed2479bf13b`; same reviewed BRAM layout but fork-specific option prefix and library name |
 
 All per-core documentation links in individual status files point to the
 reviewed docs pin. A native-feature absence applies only to the researched
@@ -117,3 +118,4 @@ Batch verification and commit IDs are recorded in the external
 [fba2012]: https://github.com/libretro/fbalpha2012/blob/0ce31536bef3162fe7e69ff5f555334ec4913cef/svn-current/trunk/src/burner/libretro/libretro.cpp
 [fbneo]: https://github.com/libretro/FBNeo/blob/85c89235d5358aa3282d78d837e7682f77dee82f/src/burner/libretro/libretro.cpp
 [genesis]: https://github.com/libretro/Genesis-Plus-GX/blob/51348f65738b0c75f4b8b4488fbc67645e3769af/libretro/libretro.c
+[wide]: https://github.com/libretro/Genesis-Plus-GX-Wide/blob/b7ad005431f5f0b55e559f6d598d1ed2479bf13b/libretro/libretro.c

@@ -48,7 +48,7 @@ class CoreFileTests(unittest.TestCase):
         self.fixture = json.loads((ENGINE / 'tests' / 'fixtures' / 'retroarch'
                                    / 'core-b2.json').read_text())
 
-    def adapter(self, core, system, kind, slot, format):
+    def adapter(self, core, system, kind, slot, format, core_options=None):
         content = self.roms / system / 'Game (USA).rom'
         content.parent.mkdir(exist_ok=True)
         content.write_bytes(b'fixture, not playable content')
@@ -57,13 +57,15 @@ class CoreFileTests(unittest.TestCase):
             1, content.relative_to(self.roms).as_posix(), self.profile.id,
             'retroarch', 'fixture-1', core, 'fixture-1', kind, slot, format, 'windows')
         return retroarch_saves.core_file_adapter(
-            self.profile, context, identity, self.cfg, application_dir=self.root)
+            self.profile, context, identity, self.cfg, application_dir=self.root,
+            core_options=core_options)
 
     def test_every_manifest_variant_and_file_component(self):
         for issue, row in self.fixture.items():
             for system in row['systems']:
                 with self.subTest(issue=issue, system=system):
-                    for format in row['saves']:
+                    saves = row.get('save_overrides', {}).get(system, row['saves'])
+                    for format in saves:
                         adapter = self.adapter(row['core'], system, 'save', format, format)
                         expected = self.saves / retroarch_saves.CORE_FILE_POLICIES[row['core']][0]
                         self.assertEqual(adapter.path, expected / f'Game (USA).{format}')
@@ -85,7 +87,8 @@ class CoreFileTests(unittest.TestCase):
                         supported = (row['states'] is True
                                      or isinstance(row['states'], list) and system in row['states'])
                         if not supported:
-                            self.assertNotEqual(capability.state, 'available')
+                            self.assertEqual(capability.state,
+                                             'unsupported' if row['states'] is False else 'unknown')
                             with self.assertRaises(NotImplementedError):
                                 self.adapter(row['core'], system, 'state', slot, 'retroarch-state')
                             continue
@@ -95,9 +98,40 @@ class CoreFileTests(unittest.TestCase):
                         retroarch_saves.replace_artifacts({adapter.path: b'state', png: b'png'})
                         self.assertEqual(adapter.path.read_bytes(), b'state')
                         self.assertEqual(png.read_bytes(), b'png')
-                    for format in ('memcard', 'hdd', 'nand', 'container', 'unknown'):
+                        archive = self.root / 'state.zip'
+                        adapter.pack(archive)
+                        adapter.path.write_bytes(b'new local state')
+                        adapter.restore(archive)
+                        self.assertEqual(adapter.path.read_bytes(), b'state')
+                    for format in ('srm', 'rtc', 'srm2', 'fs', 'nv', 'mcr', 'brm',
+                                   'memcard', 'hdd', 'nand', 'container', 'unknown'):
+                        if format in saves:
+                            continue
                         with self.assertRaises(NotImplementedError):
                             self.adapter(row['core'], system, 'save', format, format)
+
+    def test_cd_bram_requires_evidenced_per_game_option(self):
+        for core, option in (
+                ('genesis_plus_gx', 'genesis_plus_gx_system_bram'),
+                ('genesis_plus_gx_wide', 'genesis_plus_gx_wide_system_bram')):
+            with self.subTest(core=core):
+                for options in (None, {option: 'per bios'}, {option: 'invalid'}):
+                    with self.assertRaises(NotImplementedError):
+                        self.adapter(core, 'megacd', 'save', 'brm', 'brm', options)
+                adapter = self.adapter(core, 'megacd', 'save', 'brm', 'brm',
+                                       {option: 'per game'})
+                self.assertEqual(adapter.path.name, 'Game (USA).brm')
+                adapter.path.parent.mkdir(parents=True, exist_ok=True)
+                for shared in ('scd_U.brm', 'scd_E.brm', 'scd_J.brm', '128Kbit_cart.brm'):
+                    (adapter.path.parent / shared).write_bytes(b'other games')
+                adapter.path.write_bytes(b'per game')
+                archive = self.root / 'bram.zip'
+                adapter.pack(archive)
+                adapter.path.write_bytes(b'local game')
+                adapter.restore(archive)
+                self.assertEqual(adapter.path.read_bytes(), b'per game')
+                for shared in ('scd_U.brm', 'scd_E.brm', 'scd_J.brm', '128Kbit_cart.brm'):
+                    self.assertEqual((adapter.path.parent / shared).read_bytes(), b'other games')
 
     def test_selected_installation_member_and_version_are_not_inferred(self):
         adapter = self.adapter('gambatte', 'gb', 'save', 'srm', 'srm')
