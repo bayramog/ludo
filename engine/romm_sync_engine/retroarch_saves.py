@@ -5,7 +5,91 @@ import re
 import shutil
 import tempfile
 from pathlib import Path
-from .save_adapters import require_idle
+from .installations import Capability
+from .save_adapters import FileSaveAdapter, portable_member, require_idle
+
+
+# Source/format evidence is recorded in docs/windows/status/core-b2-evidence.md.
+# These are opt-in file contracts, not installed-core or cross-OS support claims.
+CORE_FILE_POLICIES = {
+    'fceumm': ('FCEUmm', ('fds', 'nes'), ('srm',), True),
+    'gambatte': ('Gambatte', ('gb', 'gbc'), ('srm', 'rtc'), True),
+    'gpsp': ('gpSP', ('gba',), ('srm',), True),
+}
+
+
+def core_file_capability(core, system, kind, format):
+    """Report only the explicitly researched, single-file format contract."""
+    policy = CORE_FILE_POLICIES.get(core)
+    if policy is None or system not in policy[1]:
+        return Capability(reason='Core/system file layout has not been established')
+    if kind == 'state':
+        if format != 'retroarch-state':
+            return Capability('unsupported', 'automated', 'Unknown state format')
+        if policy[3] is None:
+            return Capability(reason='Native state capability has not been established')
+        if not policy[3]:
+            return Capability('unsupported', 'automated',
+                              'Researched core has no frontend savestate support')
+    elif kind == 'save':
+        if format not in policy[2]:
+            return Capability('unsupported', 'automated',
+                              'No exclusive file contract; shared/custom storage needs a format-aware adapter')
+    else:
+        raise ValueError('Invalid RetroArch artifact kind')
+    return Capability('available', 'automated',
+                      'Synthetic file contract only; installed version and live loading remain unverified')
+
+
+def core_artifact_name(core, system, content, kind, slot, format):
+    capability = core_file_capability(core, system, kind, format)
+    if capability.state != 'available':
+        raise NotImplementedError(f'{core}/{system}: {capability.reason}')
+    stem = Path(content).stem
+    portable_member(stem)
+    if kind == 'save':
+        if slot != format:
+            raise ValueError('Save slot must identify its exact memory component')
+        return f'{stem}.{format}'
+    if slot == 'quicksave':
+        return f'{stem}.state'
+    if slot == 'auto':
+        return f'{stem}.state.auto'
+    if re.fullmatch(r'slot[1-9][0-9]*', slot):
+        return f'{stem}.state{slot[4:]}'
+    raise ValueError('Unknown RetroArch state slot')
+
+
+def core_file_adapter(profile, context, identity, config_file, *,
+                      application_dir, session=None, writing=lambda: False):
+    """Bind an evidenced file to existing installation/launch/save contracts.
+
+    The caller supplies the generated config and resolved launch member, never
+    an inferred archive member or a guessed RetroBat runtime configuration.
+    """
+    profile.require_connected()
+    if (profile.frontend != 'retrobat' or context.emulator != 'libretro'
+            or identity.installation_id != profile.id
+            or identity.runtime != profile.runtime or identity.core != context.core):
+        raise ValueError('Artifact does not match the selected installation/runtime')
+    content = Path(context.rom)
+    if not content.is_file():
+        raise ValueError('Resolved launch content must be a file')
+    try:
+        member = content.resolve().relative_to(Path(profile.roms).resolve()).as_posix()
+    except ValueError as error:
+        raise ValueError('Launch content is outside the selected installation ROM root') from error
+    if identity.member != member:
+        raise ValueError('Artifact member does not match resolved launch content')
+    filename = core_artifact_name(context.core, context.system, content,
+                                  identity.kind, identity.slot, identity.format)
+    library = CORE_FILE_POLICIES[context.core][0]
+    directories = effective_directories(
+        config_file, content, library,
+        {'saves': Path(profile.saves), 'states': Path(profile.states)},
+        application_dir=application_dir, session=session)
+    root = directories['saves' if identity.kind == 'save' else 'states']
+    return FileSaveAdapter(identity, root / filename, writing, exclusive=True)
 
 
 def read_config(path, seen=()):

@@ -1,0 +1,5 @@
+{
+  "52": {"core": "fceumm", "systems": ["fds", "nes"], "saves": ["srm"], "states": true},
+  "59": {"core": "gambatte", "systems": ["gb", "gbc"], "saves": ["srm", "rtc"], "states": true},
+  "67": {"core": "gpsp", "systems": ["gba"], "saves": ["srm"], "states": true}
+}
