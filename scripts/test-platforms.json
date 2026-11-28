@@ -15,6 +15,7 @@
       "test_cemu_sync.py",
       "test_change_events.py",
       "test_cold_sync_guard.py",
+      "test_core_b3_layouts.py",
       "test_core_download_crc.py",
       "test_core_guess_subsumed.py",
       "test_core_index_offline.py",

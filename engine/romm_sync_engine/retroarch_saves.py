@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 from .installations import Capability
 from .save_adapters import FileSaveAdapter, _is_link, portable_member, replace_artifacts
+from .save_channels import state_suffix
 
 
 # Source observations, not installed binary versions or cross-OS compatibility.
@@ -335,6 +336,126 @@ def core_file_adapter(profile, context, identity, config_file, *,
     if limits and len(str(root / filename).encode('utf-8')) > limits[2]:
         raise ValueError('Native save destination would be truncated by the core')
     return FileSaveAdapter(identity, root / filename, writing, exclusive=exclusive)
+# Source revisions and limitations: docs/windows/core-b3-evidence.md.
+# These are opt-in filename contracts, not installation/runtime capabilities.
+CORE_FILE_LAYOUTS = {
+    'hatari': (('atarist',), (), True),
+    'hatarib': (('atarist',), (), True),
+    'holani': (('lynx',), (), True),
+    'jollycv': (('colecovision', 'crvision'), ('srm',), True),
+    'kronos': (('saturn', 'segastv'), (), True),
+    'm2000': (('p2000t',), (), True),
+    'mame': (tuple("""
+        adam advision apfm1000 apple2 apple2gs aquarius arcadia archimedes
+        astrocade atom bbcmicro camplynx casloopy cave cdi coco crvision
+        electron fm7 fmtowns gaelco gamate gamecom gamepock gmaster gp32 gw
+        hbmame lcdgames mame megaduck model2 neogeo64 odyssey2 oricatmos
+        pegasus pv1000 scv segastv supracan ti99 tutor tvgames vc4000 vg5k
+        vsmile xegs zinc
+        """.split()), (), True),
+    'mame2000': (('mame',), (), False),
+    'mame2003_midway': (('mame',), (), True),
+    'mame2010': (('mame', 'segastv'), (), False),
+    'mame2014': (('gaelco', 'mame', 'segastv'), (), None),
+    'mednafen_gba': (('gba',), ('sav-md5', 'eep-md5', 'srm'), True),
+    'mednafen_lynx': (('lynx',), (), True),
+    'mednafen_ngp': (('ngp', 'ngpc'), ('flash',), True),
+    'mednafen_pce': (('pcengine', 'pcenginecd'), ('srm',), True),
+    'mednafen_pce_fast': (('pcengine', 'pcenginecd'), ('srm',), True),
+    'mednafen_pcfx': (('pcfx',), ('srm',), True),
+    'mednafen_psx_hw': (('psx',), (), True),
+    'mednafen_saturn': (('saturn',), (), True),
+    'mednafen_snes': (('snes',), ('srm', 'rtc'), True),
+    'mednafen_supergrafx': (('supergrafx',), ('srm',), True),
+    'mednafen_vb': (('virtualboy',), ('srm',), True),
+    'mednafen_wswan': (('wswan', 'wswanc'), ('srm',), True),
+    'melonds': (('nds',), ('sav',), True),
+    'melondsds': (('nds',), ('srm',), True),
+}
+
+_SAVE_FILENAMES = {
+    'srm': '{stem}.srm', 'rtc': '{stem}.rtc', 'flash': '{stem}.flash',
+    'sav': '{stem}.sav', 'sav-md5': '{stem}.{md5}.sav',
+    'eep-md5': '{stem}.{md5}.eep',
+}
+
+_SAVE_MODE_OPTIONS = {
+    'mednafen_gba': ('gba_use_mednafen_save_method', {
+        'mednafen': ('sav-md5', 'eep-md5'), 'libretro': ('srm',),
+    }),
+}
+
+_NO_FRONTEND_SAVE_RAM = {'holani', 'mednafen_lynx', 'mame2000'}
+
+
+def core_artifact_paths(core, system, content_path, config_file, library_name,
+                        kind, defaults, *, save_format=None, slot=None,
+                        rom_md5=None, application_dir=None, session=None,
+                        core_options=None):
+    """Resolve only documented per-content files using the existing RA layers.
+
+    Callers supply the actual loaded member, runtime library name, generated
+    config and session settings. No RetroBat template/installation root is
+    silently substituted. Paths are not proof of native format compatibility;
+    restore still needs SaveIdentity, exclusive ownership and a version policy.
+    """
+    if core not in CORE_FILE_LAYOUTS:
+        raise NotImplementedError(f'Unresearched core file layout: {core}')
+    systems, formats, states = CORE_FILE_LAYOUTS[core]
+    if system not in systems:
+        raise ValueError(f'{core} is not a pinned manifest variant for {system}')
+    if (not isinstance(library_name, str) or not library_name
+            or portable_member(library_name).name != library_name):
+        raise ValueError('Actual runtime library name must be one portable component')
+    content = Path(content_path)
+    if not content.is_absolute():
+        raise ValueError('Exact loaded content path must be absolute')
+    if '#' in str(content):
+        raise ValueError('Archive-qualified content requires an explicitly resolved member path')
+    portable_member(content.name)
+    if kind == 'save':
+        if save_format not in formats:
+            reason = ('source exports no frontend save RAM; native storage unsupported'
+                      if core in _NO_FRONTEND_SAVE_RAM
+                      else 'save layout unknown or shared/container storage')
+            raise NotImplementedError(
+                f'{core}/{system}: {reason}; '
+                'requires a format-aware adapter, never a whole-file fallback')
+        if core in _SAVE_MODE_OPTIONS:
+            option, modes = _SAVE_MODE_OPTIONS[core]
+            mode = (core_options or {}).get(option)
+            if mode not in modes:
+                raise NotImplementedError(f'{core}: effective {option} is unknown')
+            if save_format not in modes[mode]:
+                raise ValueError(f'{core}: save format does not match effective {option}')
+        if save_format.endswith('-md5') and (
+                not isinstance(rom_md5, str)
+                or not re.fullmatch(r'[0-9a-f]{32}', rom_md5)):
+            raise ValueError('Core-computed ROM MD5 is required; archive hashes are not substitutes')
+        filename = _SAVE_FILENAMES[save_format].format(stem=content.stem, md5=rom_md5)
+        root_key = 'saves'
+    elif kind == 'state':
+        if states is not True:
+            reason = ('source declares no serialization' if states is False
+                      else 'driver/version-specific serialization remains unknown')
+            raise NotImplementedError(f'{core}/{system}: {reason}')
+        suffix = state_suffix(slot)
+        if suffix is None:
+            raise ValueError('State slot must be a numbered bank slot or auto')
+        filename = content.stem + suffix
+        root_key = 'states'
+    else:
+        raise ValueError('Artifact kind must be save or state')
+    portable_member(filename)
+    directories = effective_directories(
+        config_file, content, library_name, defaults, application_dir, session)
+    if root_key not in directories:
+        raise NotImplementedError(f'{core}/{system}: effective {root_key} directory is unknown')
+    if not directories[root_key].is_absolute():
+        raise ValueError(f'{core}/{system}: effective {root_key} directory must be absolute')
+    path = directories[root_key] / filename
+    return ({'payload': path, 'thumbnail': path.with_name(path.name + '.png')}
+            if kind == 'state' else {'payload': path})
 
 
 def read_config(path, seen=()):
