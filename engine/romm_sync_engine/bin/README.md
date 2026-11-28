@@ -1,5 +1,18 @@
 # Bundled binaries
 
+## Windows x64
+
+`windows-x86_64/sigil.dll` is generated from the full pinned Sigil source by
+`scripts/build_windows_native.py`. Its PE architecture, compiler, source and
+submodule commits, SHA-256, imported DLLs and redistribution notices are in
+`windows-x86_64/manifest.json` and `windows-x86_64/licenses/`.
+
+Windows loads only this absolute package path (or an explicit `LUDO_SIGIL_LIB`
+override), never a DLL from CWD/PATH. zstd, crypto and 7z are supplied by pinned
+Python wheels, not global commands. See
+[the native dependency build contract](../../../docs/windows/native-deps.md)
+and [F1-04 evidence](../../../docs/windows/status/F1-04.md).
+
 ## `libsigil.so` — argosy-sigil (x86-64)
 
 Reads the game-native title ID out of a ROM -- every disc and cartridge
