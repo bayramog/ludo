@@ -20,8 +20,10 @@ FAILURES = []
 
 PROG = r'''
 import sys; sys.path.insert(0, sys.argv[1])
+from pathlib import Path
 from romm_sync_engine import sync_core
 from romm_sync_engine.sync_core import SettingsManager
+assert Path(sync_core.__file__).resolve().parent.parent == Path(sys.argv[1]).resolve()
 if sys.argv[3] == "legacy-write":       # what pre-fix builds did under Decky
     sync_core.SettingsManager._user = staticmethod(lambda: "root")
 s = SettingsManager()
@@ -40,8 +42,11 @@ def run(home, action, user, mode="normal"):
            "APPDATA": str(Path(home) / 'AppData' / 'Roaming'),
            "USER": user, "LOGNAME": user,
            "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
-    return subprocess.run([sys.executable, "-c", PROG, ENGINE, action, mode],
-                          env=env, capture_output=True, text=True).stdout.strip().splitlines()[-1]
+    result = subprocess.run([sys.executable, "-c", PROG, ENGINE, action, mode],
+                            env=env, capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError(f"credential subprocess failed ({result.returncode}): {result.stderr}")
+    return result.stdout.strip().splitlines()[-1]
 
 
 def check(label, got, want):
@@ -54,12 +59,12 @@ def check(label, got, want):
 def main():
     me = os.environ.get("USER") or "user"
     for writer, reader in (("root", me), (me, "root")):
-        home = tempfile.mkdtemp()
-        check(f"saved encrypted (USER={writer})", run(home, "write", writer), "gAAAAA")
-        check(f"USER={writer} -> USER={reader}", run(home, "read", reader), "rmm_secret")
-    home = tempfile.mkdtemp()
-    run(home, "write", "root", "legacy-write")
-    check("old 'root'-keyed token still reads", run(home, "read", "root"), "rmm_secret")
+        with tempfile.TemporaryDirectory(prefix="ludo-key-tests-") as home:
+            check(f"saved encrypted (USER={writer})", run(home, "write", writer), "gAAAAA")
+            check(f"USER={writer} -> USER={reader}", run(home, "read", reader), "rmm_secret")
+    with tempfile.TemporaryDirectory(prefix="ludo-key-tests-") as home:
+        run(home, "write", "root", "legacy-write")
+        check("old 'root'-keyed token still reads", run(home, "read", "root"), "rmm_secret")
     if FAILURES:
         print(f"{len(FAILURES)} check(s) failed: {FAILURES}")
         return 1
