@@ -31,6 +31,8 @@ import time
 import zipfile
 from pathlib import Path
 
+import psutil
+
 from . import title_ids
 from .paths import machine_cache_dir
 
@@ -914,10 +916,7 @@ def cemu_is_running():
 def _pids_named(prefix):
     """PIDs whose process name starts with `prefix`, zombies excluded."""
     if os.name == 'nt':
-        import psutil
-        return [proc.info['pid'] for proc in psutil.process_iter(['pid', 'name', 'status'])
-                if (proc.info['name'] or '').casefold() == prefix.casefold() + '.exe'
-                and proc.info['status'] not in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD)]
+        return runtime_pids(prefix)
     pids = []
     try:
         for entry in Path('/proc').iterdir():
@@ -951,6 +950,30 @@ def _pids_named(prefix):
             pids.append(int(entry.name))
     except OSError as e:
         log.debug("could not scan /proc for %s: %s", prefix, e)
+    return pids
+
+
+def runtime_pids(prefix):
+    """Native process guard; scan errors are not evidence that writes are safe."""
+    pids = []
+    for proc in psutil.process_iter(['pid', 'name', 'cmdline', 'status']):
+        try:
+            info = proc.info
+            if info['pid'] == os.getpid() or info['status'] in ('zombie', 'dead'):
+                continue
+            if info.get('name') is None:
+                raise RuntimeError('Cannot establish emulator write ownership: unreadable process')
+            names = [info.get('name') or '']
+            if info.get('cmdline'):
+                names.append(str(info['cmdline'][0]).replace('\\', '/').rsplit('/', 1)[-1])
+            if any(n.lower().startswith(prefix.lower()) for n in names):
+                if info.get('status') is None:
+                    raise RuntimeError('Cannot establish emulator write ownership: unreadable status')
+                pids.append(info['pid'])
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            continue
+        except psutil.AccessDenied as error:
+            raise RuntimeError('Cannot establish emulator write ownership') from error
     return pids
 
 

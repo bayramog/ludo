@@ -68,6 +68,7 @@ class Sync:
 
 def _manager(states_dir, info_dir):
     m = AutoSyncManager.__new__(AutoSyncManager)
+    m.is_retroarch_running = lambda: False
     m.retroarch = _retroarch(info_dir)
     m.retroarch.save_dirs = {'states': str(states_dir)}
     m.retroarch.get_save_subdir_mode = lambda kind: 'core'

@@ -42,7 +42,8 @@ def card_restore(tmp):
     check('the card restores', m._restore_standalone_save(op, 'dev', 1), True)
     check('the card holds the server save', local.read_bytes(), server.read_bytes())
     check('the old card is backed up',
-          Path(str(local) + '.backup').read_bytes() == before, True)
+          any(p.read_bytes() == before for p in local.parent.glob(local.name + '.backup-*')),
+          True)
 
     packed = m._pack_ps2_card(local, 7)
     want = RomMClient.compute_content_hash(server)
