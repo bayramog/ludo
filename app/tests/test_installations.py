@@ -219,7 +219,8 @@ def test_desktop_binds_installation_before_backend_import(isolated, selection):
     InstallationStore(paths.machine_dir()).save([entry])
     if selection == 'disconnected':
         Path(entry.root).rmdir()
-    env = {**os.environ, 'LUDO_INSTALLATION': 'missing' if selection == 'unknown' else entry.id}
+    env = {**os.environ, 'PYTHONIOENCODING': 'utf-8',
+           'LUDO_INSTALLATION': 'missing' if selection == 'unknown' else entry.id}
     env.pop('LUDO_PROFILE', None)
     server = Path(__file__).resolve().parents[2] / 'desktop' / 'backend' / 'server.py'
     script = (
