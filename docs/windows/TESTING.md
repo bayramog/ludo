@@ -31,6 +31,9 @@ temp roots and Windows case-insensitivity). Its failure artifact contains only
 runtime, commit, selection, status and counts, never test names/parameters,
 TAP output, traces or screenshots. Existing `test-evidence/summary.json` must
 be archived before another invocation; it is never silently overwritten.
+An IPC ownership channel also tears down nested fixture groups/trees after
+abrupt owner exit; a normally completed child does not keep that channel alive.
+These are test-runner cleanup rules, not a product background lifetime policy.
 
 The new upstream Sigil conversion tests remain complete on Linux and are
 explicitly excluded on Windows pending #8. `test_save_convert_contracts.py`
@@ -160,7 +163,12 @@ Negative contracts exercise actual subprocesses, silent/empty/unittest-zero
 runs, failing exit codes, unexpected skips, timeout/spawn failures, missing
 JUnit, manifest drift and bounded evidence that excludes a synthetic secret.
 Desktop regressions execute real empty/passing/skipped/todo fixture modules and
-prove timeout and signal-handler cleanup. The Windows signal-handler fixture
+prove timeout, signal-handler and abrupt-owner-death cleanup. An additional
+local macOS exercise confirmed actual Chromium exits after abrupt owner death.
+The Linux fake-Eden fixture uses one sleeping interpreter through an executable
+symlink, inherits its runner's group and observes only its owned PID; it leaves
+no shell children or detached group. Its real `/proc` identity/zombie assertions
+still require Linux. The Windows signal-handler fixture
 injects a Node signal event via IPC because TerminateProcess does not deliver
 POSIX SIGTERM; it is not native Windows console-cancellation evidence.
 
