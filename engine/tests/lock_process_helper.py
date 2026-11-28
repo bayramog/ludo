@@ -13,13 +13,14 @@ TIMEOUT = 15
 
 
 class LockProcess:
-    def __init__(self, path, kind='plain'):
+    def __init__(self, path, kind='plain', *, deferred=False):
         self.output = []
         self.messages = queue.Queue()
         env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(ENGINE), str(ROOT / 'app'))),
                    PYTHONDONTWRITEBYTECODE='1')
         self.process = subprocess.Popen(
-            [sys.executable, '-u', str(Path(__file__).resolve()), kind, str(path)],
+            [sys.executable, '-u', str(Path(__file__).resolve()), kind, str(path),
+             'deferred' if deferred else 'acquire'],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding='utf-8', env=env)
 
@@ -82,7 +83,8 @@ def main():
     else:
         lock = ProcessLock(path)
         acquire = lambda: lock.acquire(b'process-test\n')
-    print('LOCKTEST ' + json.dumps({'acquired': acquire()}), flush=True)
+    print('LOCKTEST ' + json.dumps({'acquired': False if sys.argv[3:] == ['deferred']
+                                  else acquire()}), flush=True)
     for command in sys.stdin:
         command = command.strip()
         if command == 'release':
