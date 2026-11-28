@@ -39,7 +39,7 @@ class CleanUserStartupTests(unittest.TestCase):
     def test_empty_profile_serves_unconfigured_rpc_and_stops(self):
         scratch = ROOT / "compat-evidence"
         scratch.mkdir(exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="startup-", dir=scratch) as temp:
+        with tempfile.TemporaryDirectory(prefix="startup spaces \u00f6\u011f %50-", dir=scratch) as temp:
             home = Path(temp)
             env = {key: value for key, value in os.environ.items()
                    if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"}}
@@ -52,6 +52,7 @@ class CleanUserStartupTests(unittest.TestCase):
                 XDG_CACHE_HOME=str(home / ".cache"),
                 PYTHONPATH=os.pathsep.join((str(ROOT / "engine"), str(ROOT / "app"))),
                 PYTHONIOENCODING="utf-8",
+                TMPDIR=str(home), TMP=str(home), TEMP=str(home),
             )
             ready = home / "ready.json"
             with (home / "startup.log").open("w", encoding="utf-8") as log:
@@ -65,6 +66,7 @@ class CleanUserStartupTests(unittest.TestCase):
                     while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
                         time.sleep(.05)
                     self.assertTrue(ready.exists(), "Clean-user backend did not become ready")
+                    self.assertIsNone(child.poll(), "Clean-user backend exited after becoming ready")
                     port = json.loads(ready.read_text(encoding="utf-8"))["port"]
                     request = Request(
                         f"http://127.0.0.1:{port}/api/get_config",
@@ -78,6 +80,8 @@ class CleanUserStartupTests(unittest.TestCase):
                     child.communicate("\n", timeout=15)
                     self.assertEqual(child.returncode, 0)
                     self.assertTrue(any(home.rglob("settings.ini")), "Startup did not create settings")
+                    with self.assertRaises(OSError):
+                        urlopen(request, timeout=1)
                 finally:
                     if child.poll() is None:
                         child.kill()

@@ -27,6 +27,10 @@ def commands(suite):
     python = sys.executable
     npm = shutil.which("npm")
     pnpm = shutil.which("pnpm")
+    if suite == "collector":
+        return [("collector", ROOT, [
+            python, "-m", "unittest", "discover", "-s", "scripts/tests", "-v",
+        ])]
     if suite == "app":
         return [("app", ROOT / "app", [python, "-m", "pytest", "-q"])]
     if suite == "engine":
@@ -53,11 +57,20 @@ def commands(suite):
     raise ValueError(f"Unknown suite: {suite}")
 
 
+def plain_output(output):
+    return re.sub(r"\x1b\[[0-9;]*m", "", output).replace("\r\n", "\n")
+
+
 def counts(output):
     """Keep file, case and custom-harness counts distinct."""
+    output = plain_output(output)
     result = {}
+    summaries = "\n".join(re.findall(
+        r"^\s*(?:=+\s*)?\d+ (?:passed|failed|skipped|errors?|xfailed|xpassed)\b.*$",
+        output, re.MULTILINE,
+    ))
     for label in ("passed", "failed", "skipped", "errors", "xfailed", "xpassed"):
-        matches = re.findall(rf"\b(\d+) {label}\b", output)
+        matches = re.findall(rf"\b(\d+) {'errors?' if label == 'errors' else label}\b", summaries)
         if matches:
             result[f"pytest_{label}"] = int(matches[-1])
     for label in ("tests", "pass", "fail", "skipped", "cancelled", "todo"):
@@ -79,27 +92,40 @@ def counts(output):
     assertions = re.findall(r"^[ \t]*ok[ \t]+\S", output, re.MULTILINE)
     if assertions and not files:
         result["custom_checks_passed"] = len(assertions)
+    failures = re.findall(r"^[ \t]*FAIL(?:[ \t]|:)", output, re.MULTILINE)
+    if failures and not files:
+        result["custom_checks_failed"] = len(failures)
+    if (not files and not cases and not assertions
+            and re.search(r"^(?:ok|all [^\n]*checks passed)\s*$", output, re.MULTILINE)):
+        result["custom_scripts_completed"] = 1
     return result
 
 
 def result_status(returncode, output, measured, test_command):
+    output = plain_output(output)
     if returncode != 0:
         return "failed"
     if any(measured.get(key, 0) for key in (
         "pytest_failed", "pytest_errors", "node_fail", "engine_files_failed",
-        "unittest_failures", "unittest_errors",
+        "unittest_failures", "unittest_errors", "custom_checks_failed",
     )):
         return "failed"
     if (measured.get("pytest_skipped", 0) or measured.get("node_skipped", 0)
             or measured.get("unittest_skipped", 0)
             or measured.get("pytest_xfailed", 0) or measured.get("pytest_xpassed", 0)
             or measured.get("node_cancelled", 0) or measured.get("node_todo", 0)
+            or "unexpected successes=" in output
             or re.search(r"skipping render tests|no build at|^[ \t]*SKIP(?:PED)?\b",
                          output, re.IGNORECASE | re.MULTILINE)):
         return "incomplete"
+    if ("node_tests" in measured
+            and measured["node_tests"] != measured.get("node_pass", 0)):
+        return "incomplete"
+    if "unittest_cases" in measured and not re.search(r"^OK\s*$", output, re.MULTILINE):
+        return "incomplete"
     if test_command and not any(measured.get(key, 0) for key in (
         "pytest_passed", "node_pass", "engine_files_passed", "custom_checks_passed",
-        "unittest_cases",
+        "unittest_cases", "custom_scripts_completed",
     )):
         return "incomplete"
     return "automated-only"
@@ -163,34 +189,73 @@ def inventory():
 
 def collect(suites, destination):
     selected = [(suite, *entry) for suite in suites for entry in commands(suite)]
-    for _, name, _, command in selected:
-        if None in command:
-            raise RuntimeError(f"{name}: required package manager is not installed")
     destination.mkdir(parents=True, exist_ok=False)
     report = {"schema_version": 1, "started_utc": datetime.now(timezone.utc).isoformat(),
               "inventory": inventory(), "results": []}
     env = dict(os.environ, LUDO_TEST_PYTHON=sys.executable,
-               PYTHONIOENCODING="utf-8")
+               PYTHONIOENCODING="utf-8", NO_COLOR="1")
+    # The shell runner normally discards output from successful files, including
+    # skip messages. Retain it without changing its normal console behavior.
+    env.pop("LUDO_TEST_LOG_DIR", None)
+    (destination / "summary.json").write_text(
+        json.dumps(report, indent=2) + "\n", encoding="utf-8",
+    )
     for suite, name, cwd, command in selected:
         print(f"{name}: {command}", flush=True)
         started = time.monotonic()
         log = destination / f"{name}.log"
+        command_env = dict(env)
+        if suite == "engine":
+            command_env["LUDO_TEST_LOG_DIR"] = str((destination / "engine-files").resolve())
         with log.open("w", encoding="utf-8") as stream:
-            child = subprocess.run(
-                command, cwd=cwd, env=env, stdout=stream,
-                stderr=subprocess.STDOUT, check=False,
-            )
-            returncode = child.returncode
+            try:
+                if None in command:
+                    raise FileNotFoundError("Required package manager is not installed")
+                child = subprocess.run(
+                    command, cwd=cwd, env=command_env, stdout=stream,
+                    stderr=subprocess.STDOUT, check=False,
+                )
+                returncode = child.returncode
+            except OSError as error:
+                stream.write(f"Could not launch {name}: {error}\n")
+                returncode = None
         output = log.read_text(encoding="utf-8", errors="replace")
         measured = counts(output)
-        test_command = suite in ("app", "engine", "windows-contracts") or name == "desktop-test"
+        test_command = suite in ("app", "engine", "windows-contracts", "collector") or name == "desktop-test"
         status = result_status(returncode, output, measured, test_command)
+        files = []
+        if suite == "engine":
+            for filename, file_result in re.findall(
+                    r"^(test_\S+\.py)\s+(PASS|FAIL)$", output, re.MULTILINE):
+                file_log = destination / "engine-files" / f"{filename}.log"
+                if file_log.is_file():
+                    file_output = file_log.read_text(encoding="utf-8", errors="replace")
+                    file_returncode = 0 if file_result == "PASS" else 1
+                else:
+                    file_output = f"Missing retained engine log: {file_log.name}"
+                    file_returncode = None
+                    with log.open("a", encoding="utf-8") as stream:
+                        stream.write(file_output + "\n")
+                file_counts = counts(file_output)
+                files.append({
+                    "name": filename, "counts": file_counts,
+                    "status": result_status(
+                        file_returncode, file_output, file_counts, True,
+                    ),
+                    "log": file_log.relative_to(destination).as_posix(),
+                })
+            if any(item["status"] == "failed" for item in files):
+                status = "failed"
+            elif status == "automated-only" and any(
+                    item["status"] != "automated-only" for item in files):
+                status = "incomplete"
         report["results"].append({
             "name": name, "suite": suite, "cwd": str(cwd.relative_to(ROOT)),
             "command": command, "returncode": returncode, "status": status,
             "seconds": round(time.monotonic() - started, 3),
             "counts": measured, "log": log.name,
             "boundary": "fixture/browser automation; not live shell, emulator or device acceptance",
+            **({"files": files} if suite == "engine" else {}),
         })
         print(f"{name}: {status} {measured}", flush=True)
         (destination / "summary.json").write_text(
@@ -202,7 +267,7 @@ def collect(suites, destination):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", action="append", required=True,
-                        choices=("app", "engine", "windows-contracts", "desktop", "decky"))
+                        choices=("app", "engine", "windows-contracts", "desktop", "decky", "collector"))
     parser.add_argument("--output", type=Path, required=True,
                         help="New directory; existing evidence is never overwritten")
     args = parser.parse_args()

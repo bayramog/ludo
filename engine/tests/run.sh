@@ -82,6 +82,9 @@ echo
 failed=()
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
+if [ -n "${LUDO_TEST_LOG_DIR:-}" ]; then
+    mkdir -p "$LUDO_TEST_LOG_DIR" || exit 2
+fi
 
 for f in "${files[@]}"; do
     name=$(basename "$f")
@@ -96,6 +99,9 @@ for f in "${files[@]}"; do
         # readable column, and a failure shows its reason without a re-run.
         sed 's/^/    /' "$log"
         failed+=("$name")
+    fi
+    if [ -n "${LUDO_TEST_LOG_DIR:-}" ]; then
+        cp "$log" "$LUDO_TEST_LOG_DIR/$name.log" || exit 2
     fi
 done
 

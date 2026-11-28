@@ -38,13 +38,10 @@ jobs:
           # is not on PyPI, so nothing is fetched for it.
           pip install -e 'app[test]'
 
-      - name: Baseline collector contracts
-        run: python -m unittest discover -s scripts/tests -v
-
       # Wrap the supported runners, not pytest collection of engine scripts.
       # Retain failures too; a green exit does not override skips/failed files.
       - name: Engine and backend baseline
-        run: python scripts/compat_baseline.py --suite engine --suite app --output compat-evidence/python
+        run: python scripts/compat_baseline.py --suite collector --suite engine --suite app --output compat-evidence/python
 
       - uses: actions/upload-artifact@v7
         if: always()
