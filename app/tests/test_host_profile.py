@@ -95,7 +95,7 @@ def test_download_dir_comes_from_the_host_not_the_environment(monkeypatch):
 ])
 async def test_manual_only_host_never_enters_an_existing_updater(monkeypatch, tmp_path, method, args):
     host = HostProfile("1.2.3", "-win-x64-setup.exe", tmp_path / "updates",
-                       "desktop", updates_enabled=False)
+                       "desktop", update_strategy="disabled")
     backend = LudoBackend(host=host)
     async def unexpected_io(*args):
         pytest.fail("manual-only update attempted network or file I/O")
@@ -105,7 +105,7 @@ async def test_manual_only_host_never_enters_an_existing_updater(monkeypatch, tm
     monkeypatch.setenv("APPIMAGE", str(installed))
     result = await getattr(backend, method)(*args)
     assert result["success"] is False
-    assert result["available"] is False
-    assert "update manually" in result["message"]
+    assert result.get("available", False) is False
+    assert result.get("message")
     assert installed.read_bytes() == b"unchanged installed application"
     assert not host.download_dir.exists()

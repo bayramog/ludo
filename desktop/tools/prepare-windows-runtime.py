@@ -137,8 +137,8 @@ with tempfile.TemporaryDirectory() as tmp:
         archive.extractall(root / 'restored')
     assert (root / 'restored' / 'save.txt').read_bytes() == b'fixture'
 assert server.DESKTOP_HOST.version == sys.argv[2]
-assert server.DESKTOP_HOST.asset_suffix == '-win-x64-setup.exe'
-assert not server.DESKTOP_HOST.updates_enabled
+assert server.DESKTOP_HOST.asset_suffix == ''
+assert server.DESKTOP_HOST.update_strategy == 'disabled'
 assert sync_core.qr_matrix('https://example.com/pair?user_code=TEST1234')
 print('Embedded Windows backend, native wheel imports and pairing QR: OK')
 """
