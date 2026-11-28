@@ -1,6 +1,39 @@
 # Portable test execution (F1-06 / #11)
 
-## Current dev adaptation
+## Current base and gates
+
+This issue's current base is `win/base-20261128` (`6c316a6`, fork paths/settings
+and upstream dev `879a0b5`). The existing Windows paths/settings and process-lock
+matrices were already present. The runner/fixture work below was ported from
+`feat/windows-portable-tests-dev`; its historical run links are inherited
+references, not native evidence produced or independently reverified here.
+
+The current manifest contains **92 engine files**: Windows selects 78 and
+explicitly excludes 14; Linux selects all 92. Backend has **30 files / 257 cases**:
+Windows selects 29 files / 256 cases, excluding one real mod transaction.
+Counts describe this checkout, not completed hosted runs.
+
+`portable-tests.yml` runs the native Windows/Linux Python 3.11/3.13 matrix.
+`ci.yml` retains full Linux Python coverage and Decky typecheck, and now runs
+desktop typecheck, build, host contracts and built-dist Chromium rendering on
+both Windows and Linux. `node tools/test-ci.mjs` enumerates test files rather
+than relying on shell wildcard expansion. It rejects missing/ambiguous TAP
+counts, zero tests, cancellations, failures and all skips, and limits execution
+to fifteen minutes. Its failure artifact contains only runtime, commit,
+selection, status and counts, never TAP output, traces or screenshots.
+
+The new upstream Sigil conversion tests remain complete on Linux and are
+explicitly excluded on Windows pending #8. `test_save_convert_contracts.py`
+separately exercises selection/naming and proves an unavailable library leaves
+the download untouched without creating a target. Native collection/restoration
+is not simulated into a passing support claim.
+
+Local verification and acceptance gaps are recorded in
+[status/F1-06.md](status/F1-06.md). No Windows device, emulator or RomM-account
+evidence was produced here. No product code, backend lifetime, release assets
+or supported-emulator policy changes are part of this issue.
+
+## Historical dev adaptation
 
 Base: `f7abe54e8fbe428aab0eaf5b0c0bfd06fff071c8` (#6 paths on upstream
 `e3705259`), adapted from the reviewed #249 infrastructure at `29e4ec3`.
@@ -65,9 +98,9 @@ on Windows; Linux always executes every file. Without `--native`, even excluded
 files execute, which supports remediation/probing. This manifest does not
 suppress individual unexpected skips or turn failures into passes.
 
-The separate Linux CI retains the complete engine/backend suites, built-dist
+The original separate Linux CI retained the complete engine/backend suites, built-dist
 browser/host/render tests with the existing render-skip guard, and Decky
-typecheck. These browser tests are Linux-hosted; Windows packaged UI acceptance
+typecheck. The current browser matrix also runs Windows; Windows packaged UI acceptance
 remains in [F5-04](https://github.com/bayramog/ludo/issues/243).
 
 The runner's three Bash compatibility/bootstrap tests are POSIX-only and
@@ -97,7 +130,7 @@ Negative contracts exercise actual subprocesses, silent/empty/unittest-zero
 runs, failing exit codes, unexpected skips, timeout/spawn failures, missing
 JUnit, manifest drift and bounded evidence that excludes a synthetic secret.
 
-## Measured Windows scope on current dev
+## Historical native evidence from the earlier branch
 
 [The initial full native probe](https://github.com/bayramog/ludo/actions/runs/45138655061)
 at `30e342e` selected all 83 then-existing engine files and all 214 backend cases

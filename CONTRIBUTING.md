@@ -61,6 +61,18 @@ dependency.
 
 ## Tests
 
+On native Windows, use the installed interpreter directly (no Bash bootstrap):
+
+```powershell
+python engine/tests/run.py --native
+python scripts/test_backend.py --native
+```
+
+The Windows/Linux CI matrix uses Python 3.11 and 3.13. The inventory and every
+Windows exclusion/remediation are in `scripts/test-platforms.json`; unclassified
+files, zero-test runs and unexpected skips fail. See
+[`docs/windows/TESTING.md`](docs/windows/TESTING.md) for isolation and evidence.
+
 ```bash
 cd app     && pytest          # backend surface and the host-profile seam
 cd engine  && python tests/run.py  # or tests/run.sh for dependency bootstrap    # the sync engine
