@@ -1,0 +1,33 @@
+name: Windows program tracking
+
+on:
+  push:
+    branches: ['**']
+    tags-ignore: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tracking:
+    name: Offline tracking (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Record native runtime
+        run: python -c "import platform, sys; print(platform.platform()); print(sys.version)"
+      - name: Test receipt and dependency validation
+        run: python -m unittest discover -s scripts/windows -p test_tracking.py -v
+      - name: Verify archived plan and merge ancestry
+        run: python scripts/windows/verify-tracking.py
