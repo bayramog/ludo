@@ -49,16 +49,21 @@ class FrontendSafetyTests(unittest.TestCase):
         api = SimpleNamespace(
             kernelbase=SimpleNamespace(QueryInterruptTime=total,
                                        QueryUnbiasedInterruptTime=awake),
+            kernel32=SimpleNamespace(QueryUnbiasedInterruptTime=awake),
             ntdll=SimpleNamespace(NtQuerySystemInformation=boot))
         with patch.object(play_sessions, 'os', SimpleNamespace(name='nt')), patch.object(
                 ctypes, 'WinDLL', side_effect=lambda name, **kw:
-                api.ntdll if name == 'ntdll' else api.kernelbase, create=True):
+                getattr(api, name), create=True):
             self.assertEqual(play_sessions.suspended_seconds(), 60)
             self.assertEqual(play_sessions.boot_id(), str(guid))
             api.kernelbase.QueryUnbiasedInterruptTime = lambda ptr: 0
             api.ntdll.NtQuerySystemInformation = lambda *a: -1
-            self.assertIsNone(play_sessions.suspended_seconds())
-            self.assertIsNone(play_sessions.boot_id())
+            with patch.object(ctypes, 'get_last_error', return_value=5, create=True), \
+                    self.assertLogs(level='WARNING') as warnings:
+                self.assertIsNone(play_sessions.suspended_seconds())
+                self.assertIsNone(play_sessions.boot_id())
+            self.assertIn('Windows suspend clock unavailable: error 5', warnings.output[0])
+            self.assertIn('Windows boot identity unavailable: NTSTATUS -1', warnings.output[1])
 
     if sys.platform == 'win32':
         def test_native_windows_clock_apis(self):
