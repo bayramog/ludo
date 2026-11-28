@@ -1,8 +1,8 @@
 # Ludo — desktop client
 
 A generic build of the sync app, for people running RetroArch **without** a
-Steam Deck / Decky. Only Linux is built and shipped (an AppImage); the shell
-source is Windows-portable but no Windows artifact is produced or tested.
+Steam Deck / Decky. Linux ships as an AppImage. Windows x64 installer and ZIP
+builds are defined; device acceptance is still open, not a support claim.
 
 It shares the UI, the backend and the sync engine with the Decky plugin, and
 differs only in the shell around them — see [CONTRIBUTING.md](../CONTRIBUTING.md).
@@ -160,6 +160,25 @@ together — see [RELEASING.md](../RELEASING.md). Don't publish an AppImage to a
 GitHub release by hand: the two front-ends share an updater that skips releases
 missing either asset.
 
+## Packaging (Windows x64)
+
+On a native Windows x64 builder with Python 3.13 and Node 22:
+
+```powershell
+npm ci
+npm run dist:windows
+python tools/check-windows-packages.py
+```
+
+The outputs are `release/Ludo-v<version>-win-x64-setup.exe` (per-user NSIS)
+and `release/Ludo-v<version>-win-x64-portable.zip` (unzip, run `Ludo.exe`).
+Neither needs Python, Node or Git at runtime. Both retain settings in the
+existing per-user paths, not beside the executable; the ZIP does not transport
+credentials. Windows does not offer the AppImage updater.
+See [the layout and migration contract](../docs/windows/PACKAGING.md) and
+[F1-05 status](../docs/windows/status/F1-05.md) before treating these as accepted
+Windows releases.
+
 ## Button-hint legend
 
 `src/host/footer.tsx` rebuilds the Deck's bottom hint bar, out of the glyphs in
@@ -228,8 +247,6 @@ inside text fields (the caret needs them) and when a modifier is held.
 
 The GTK shell's NVIDIA/Wayland `__NV_DISABLE_EXPLICIT_SYNC` workaround is
 deliberately **not** carried over — it's a WebKitGTK-specific bug.
-
-Installers/AppImage packaging are a separate follow-up.
 
 ## Steam library tile
 
