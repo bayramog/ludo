@@ -43,7 +43,8 @@ def run(home, action, user, mode="normal"):
            "USER": user, "LOGNAME": user,
            "PYTHONPATH": os.pathsep.join(p for p in sys.path if p)}
     result = subprocess.run([sys.executable, "-c", PROG, ENGINE, action, mode],
-                            env=env, capture_output=True, text=True)
+                            env={**env, "PYTHONIOENCODING": "utf-8"},
+                            capture_output=True, text=True, encoding="utf-8", timeout=60)
     if result.returncode:
         raise RuntimeError(f"credential subprocess failed ({result.returncode}): {result.stderr}")
     return result.stdout.strip().splitlines()[-1]

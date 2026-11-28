@@ -46,7 +46,10 @@ assert Path(backend.__file__).resolve().is_relative_to(root / 'app')
 assert paths.config_dir().is_relative_to(home)
 assert paths.machine_dir().is_relative_to(home)
 assert paths.library_dir().is_relative_to(home)
+print(home)
 '''
     result = subprocess.run([sys.executable, '-c', code, str(root)],
-                            capture_output=True, text=True)
+                            capture_output=True, text=True, encoding='utf-8',
+                            env={**os.environ, 'PYTHONIOENCODING': 'utf-8'}, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
+    assert not Path(result.stdout.strip().splitlines()[-1]).exists()
