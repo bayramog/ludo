@@ -68,6 +68,11 @@ exclusive file ownership using the existing adapter's `exclusive` contract;
 matching a content stem alone does not prove that two ROMs with identical
 names do not collide. The default refuses construction. Production RomM
 mapping, collision detection and launch-context wiring remain open.
+Per-game Sega CD BRAM additionally refuses case-insensitive regional filenames
+(`scd_U/E/J.brm`) and size-specific cart filenames, including another game's
+cart suffix. An exclusive-ownership assertion cannot authorize those reserved
+destinations. The reviewed Genesis/Wide source's BRAM option and cart-size
+handling establish those names; fixtures retain unrelated bytes on refusal.
 
 ## Authoritative research pins
 
@@ -106,6 +111,9 @@ Additional batch fixtures cover generated system/state-manager-shaped roots
 and explicit session relocation for every researched variant, plus RTC
 running-owner and failed-write backup preservation. Generated-shaped fixtures
 are not claims that the reviewed later launcher matches the 8.3.1 binary.
+Game override fixtures now exercise every supported variant, including each
+supported member of a partial state policy, rather than just each core's first
+variant. Unknown/unsupported variants are also refused under those overrides.
 
 Close the owner before restore. Preserve the original and recovery copies;
 restore a selected `.backup-*` or `.local-*` file only after confirming its

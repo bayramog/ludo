@@ -48,8 +48,9 @@ class CoreFileTests(unittest.TestCase):
         self.fixture = json.loads((ENGINE / 'tests' / 'fixtures' / 'retroarch'
                                    / 'core-b2.json').read_text())
 
-    def adapter(self, core, system, kind, slot, format, core_options=None):
-        content = self.roms / system / 'Game (USA).rom'
+    def adapter(self, core, system, kind, slot, format, core_options=None,
+                content_name='Game (USA).rom'):
+        content = self.roms / system / content_name
         content.parent.mkdir(exist_ok=True)
         content.write_bytes(b'fixture, not playable content')
         context = LaunchContext(system, 'libretro', core, str(content), '', '', ())
@@ -132,6 +133,23 @@ class CoreFileTests(unittest.TestCase):
                 self.assertEqual(adapter.path.read_bytes(), b'per game')
                 for shared in ('scd_U.brm', 'scd_E.brm', 'scd_J.brm', '128Kbit_cart.brm'):
                     self.assertEqual((adapter.path.parent / shared).read_bytes(), b'other games')
+
+    def test_cd_bram_refuses_reserved_names_even_with_exclusive_attestation(self):
+        for core, option in (
+                ('genesis_plus_gx', 'genesis_plus_gx_system_bram'),
+                ('genesis_plus_gx_wide', 'genesis_plus_gx_wide_system_bram')):
+            directory = self.saves / retroarch_saves.CORE_FILE_POLICIES[core][0]
+            directory.mkdir(parents=True)
+            for stem in ('scd_U', 'SCD_e', 'scd_J', '128Kbit_cart', '256Kbit_cart',
+                         '512Kbit_cart', '1Mbit_cart', '2Mbit_cart', '4Mbit_cart',
+                         'Another Game_128Kbit_cart', 'Another Game_4Mbit_cart'):
+                with self.subTest(core=core, stem=stem):
+                    shared = directory / f'{stem}.brm'
+                    shared.write_bytes(b'unrelated progress')
+                    with self.assertRaisesRegex(ValueError, 'reserved BRAM'):
+                        self.adapter(core, 'megacd', 'save', 'brm', 'brm',
+                                     {option: 'per game'}, f'{stem}.chd')
+                    self.assertEqual(shared.read_bytes(), b'unrelated progress')
 
     def test_selected_installation_member_and_version_are_not_inferred(self):
         adapter = self.adapter('gambatte', 'gb', 'save', 'srm', 'srm')
@@ -222,11 +240,18 @@ class CoreFileTests(unittest.TestCase):
                 'savestate_directory = ":/game-states"\n'
                 'sort_savestates_by_content_enable = "true"\n'
                 'sort_savestates_enable = "true"\n', encoding='utf-8')
-            if row['states'] is True:
-                adapter = self.adapter(core, row['systems'][0], 'state', 'slot42', 'retroarch-state')
-                self.assertEqual(adapter.path, self.root / 'game-states'
-                                 / row['systems'][0] / library / 'Game (USA).state42')
-                self.assertFalse(adapter.path.exists())
+            for system in row['systems']:
+                supported = (row['states'] is True
+                             or isinstance(row['states'], list) and system in row['states'])
+                with self.subTest(core=core, system=system):
+                    if not supported:
+                        with self.assertRaises(NotImplementedError):
+                            self.adapter(core, system, 'state', 'slot42', 'retroarch-state')
+                        continue
+                    adapter = self.adapter(core, system, 'state', 'slot42', 'retroarch-state')
+                    self.assertEqual(adapter.path, self.root / 'game-states'
+                                     / system / library / 'Game (USA).state42')
+                    self.assertFalse(adapter.path.exists())
         for slot in ('slot0', 'slot01', 'slot-1', '../state', 'slot1.png'):
             with self.subTest(slot=slot), self.assertRaises(ValueError):
                 self.adapter('gambatte', 'gb', 'state', slot, 'retroarch-state')

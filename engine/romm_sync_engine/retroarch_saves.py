@@ -54,6 +54,10 @@ CORE_FILE_OPTION_REQUIREMENTS = {
     ('genesis_plus_gx_wide', 'megacd', 'brm'): ('genesis_plus_gx_wide_system_bram', 'per game'),
 }
 
+_SHARED_BRAM_STEM = re.compile(
+    r'(?:scd_[uej]|(?:.*_)?(?:128kbit|256kbit|512kbit|1mbit|2mbit|4mbit)_cart)',
+    re.IGNORECASE)
+
 
 def core_file_capability(core, system, kind, format, core_options=None):
     """Report only the explicitly researched, single-file format contract."""
@@ -96,6 +100,9 @@ def core_artifact_name(core, system, content, kind, slot, format, core_options=N
     if kind == 'save':
         if slot != format:
             raise ValueError('Save slot must identify its exact memory component')
+        if ((core, system, format) in CORE_FILE_OPTION_REQUIREMENTS
+                and _SHARED_BRAM_STEM.fullmatch(stem)):
+            raise ValueError('Per-game filename collides with reserved BRAM storage')
         return f'{stem}.{format}'
     if slot == 'quicksave':
         return f'{stem}.state'
