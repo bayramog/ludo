@@ -197,6 +197,24 @@ class EmuDeckWindowsTests(unittest.TestCase):
         with self.assertRaises(DiscoveryError):
             snapshot.revision()
 
+    def test_link_retarget_during_final_file_checks_is_rejected(self):
+        link = self.frontend / 'ES-DE' / 'gamelists'
+        first, second = self.root / 'Before final read', self.root / 'After final read'
+        first.mkdir()
+        second.mkdir()
+        directory_link(link, first)
+        snapshot = Snapshot()
+        resolve_esde(self.frontend, snapshot)
+        read = snapshot._read
+        def retarget(path):
+            data = read(path)
+            if path.name == 'portable.txt':
+                remove_directory_link(link)
+                directory_link(link, second)
+            return data
+        with patch.object(snapshot, '_read', side_effect=retarget), self.assertRaises(DiscoveryError):
+            snapshot.revision()
+
     def test_linked_frontend_alias_is_deduplicated_and_retargeting_changes_preview(self):
         alias = self.root / 'ES-DE alias'
         directory_link(alias, self.frontend)

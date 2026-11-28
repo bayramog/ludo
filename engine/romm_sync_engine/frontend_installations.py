@@ -66,9 +66,6 @@ class Snapshot:
 
     def revision(self):
         digest = hashlib.sha256()
-        for path, resolved in self.paths.items():
-            if path.resolve() != resolved:
-                raise DiscoveryError("Installation link changed during discovery; preview again")
         for path, previous in sorted(self.executables.items(), key=lambda item: str(item[0])):
             stat = path.stat()
             current = (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_dev, stat.st_ino)
@@ -81,6 +78,9 @@ class Snapshot:
                 raise DiscoveryError("Installation changed during discovery; preview again")
             digest.update(str(path).encode('utf-8'))
             digest.update(b'\0missing\0' if data is None else b'\0present\0' + data)
+        for path, resolved in self.paths.items():
+            if path.resolve() != resolved:
+                raise DiscoveryError("Installation link changed during discovery; preview again")
         return digest.hexdigest()
 
 
