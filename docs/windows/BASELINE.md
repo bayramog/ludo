@@ -194,6 +194,8 @@ Each output directory must be new. Reports retain:
   with separate per-file counts and classifications. Missing
   executables/package managers retain a failed log and do not prevent the
   remaining commands from running.
+  Native-mode exclusions remain explicit in the report and never count as
+  executed passes; a collector result with exclusions is not a complete baseline.
 
 Successful results are labeled `automated-only`; live shell/emulator versions
 remain unknown and `live_acceptance` remains `not-performed`. Installed Electron

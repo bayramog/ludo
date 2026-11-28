@@ -145,6 +145,34 @@ results = [
                                  ["test_empty.py", "test_skipped.py"])
                 self.assertFalse((destination / "engine-files/test_skipped.py.log").exists())
 
+    def test_native_exclusions_are_retained_without_counting_them_as_passes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            driver = """
+import json
+from pathlib import Path
+import sys
+logs = Path(sys.argv[sys.argv.index("--report-dir") + 1])
+logs.mkdir()
+(logs / "summary.json").write_text(json.dumps({
+    "results": [{"files": ["test_portable.py"], "status": "passed",
+                 "failure": None, "evidence": {"ok_lines": 1}}],
+    "selected_files": 1, "status": "passed",
+    "excluded": {"test_native.py": {"reason": "Native dependency unavailable", "issue": "#8"}},
+}))
+"""
+            with patch.object(baseline, "inventory", return_value={}), \
+                    patch.object(baseline, "commands", return_value=[
+                        ("engine", root, [sys.executable, "-c", driver])]), \
+                    patch.object(baseline, "ROOT", root):
+                destination = root / "evidence"
+                self.assertEqual(baseline.collect(["engine"], destination), 1)
+            result = json.loads((destination / "summary.json").read_text())["results"][0]
+            self.assertEqual(result["status"], "incomplete")
+            self.assertIn("test_native.py", result["excluded"])
+            self.assertEqual(result["counts"]["engine_files_passed"], 1)
+            self.assertEqual(result["counts"]["engine_files_failed"], 0)
+
     def test_collect_keeps_failed_log_and_runs_remaining_commands(self):
         with tempfile.TemporaryDirectory() as temp:
             destination = Path(temp) / "evidence"

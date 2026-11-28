@@ -34,7 +34,7 @@ def commands(suite):
     if suite == "app":
         return [("app", ROOT / "app", [python, "-m", "pytest", "-q"])]
     if suite == "engine":
-        return [("engine", ROOT / "engine", [python, "tests/run.py"])]
+        return [("engine", ROOT / "engine", [python, "tests/run.py", "--native"])]
     if suite == "windows-contracts":
         return [
             (Path(name).stem, ROOT / "engine", [python, f"tests/{name}"])
@@ -49,7 +49,9 @@ def commands(suite):
         ])]
     if suite == "desktop":
         return [(f"desktop-{step}", ROOT / "desktop", [npm, "run", step])
-                for step in ("typecheck", "build", "test")]
+                for step in ("typecheck", "build")] + [
+                    ("desktop-test", ROOT / "desktop",
+                     [shutil.which("node"), "tools/test-ci.mjs"])]
     if suite == "decky":
         manager = [pnpm] if pnpm else [shutil.which("npx"), "-y", "pnpm@9"]
         return [(f"decky-{step}", ROOT / "decky_plugin", [*manager, "run", step])
@@ -222,10 +224,12 @@ def collect(suites, destination):
         test_command = suite in ("app", "engine", "windows-contracts", "collector") or name == "desktop-test"
         status = result_status(returncode, output, measured, test_command)
         files = []
+        excluded = {}
         if suite == "engine":
             structural = destination / "engine-files" / "summary.json"
             if structural.is_file():
                 evidence = json.loads(structural.read_text(encoding="utf-8"))
+                excluded = evidence["excluded"]
                 files = [{
                     "name": item["files"][0], "counts": item["evidence"],
                     "status": "automated-only" if item["status"] == "passed" else "failed",
@@ -234,11 +238,11 @@ def collect(suites, destination):
                 measured["engine_files_passed"] = sum(item["status"] == "automated-only" for item in files)
                 measured["engine_files_failed"] = sum(item["status"] == "failed" for item in files)
                 measured["engine_failed_files"] = [item["name"] for item in files if item["status"] == "failed"]
-                status = ("automated-only" if returncode == 0 and files
+                passed = (returncode == 0 and files
                           and len(files) == evidence["selected_files"]
-                          and evidence["status"] == "passed" and not evidence["excluded"]
-                          and all(item["status"] == "automated-only" for item in files)
-                          else "failed")
+                          and evidence["status"] == "passed"
+                          and all(item["status"] == "automated-only" for item in files))
+                status = ("incomplete" if excluded else "automated-only") if passed else "failed"
             else:
                 status = "incomplete"
         report["results"].append({
@@ -247,7 +251,7 @@ def collect(suites, destination):
             "seconds": round(time.monotonic() - started, 3),
             "counts": measured, "log": log.name,
             "boundary": "fixture/browser automation; not live shell, emulator or device acceptance",
-            **({"files": files} if suite == "engine" else {}),
+            **({"files": files, "excluded": excluded} if suite == "engine" else {}),
         })
         print(f"{name}: {status} {measured}", flush=True)
         (destination / "summary.json").write_text(
