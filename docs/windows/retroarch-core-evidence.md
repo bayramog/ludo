@@ -109,6 +109,41 @@ The suite's existing pure fixture manager is explicitly idle instead of
 probing real emulators/network endpoints on this shared host; dedicated
 process/guard tests remain in place.
 
+### Recorded verification (2026-11-28)
+
+| Command | Result |
+| --- | --- |
+| `python3.13 -m venv .venv && .venv/bin/pip install -e engine && .venv/bin/pip install -e 'app[test]'` | Passed; CPython 3.13.16. |
+| `.venv/bin/python engine/tests/test_retroarch_roundtrips.py` | Passed: 34 tests; 25 cores, 48 brief variants, 43 admitted state-naming variants, four documented battery-naming variants. |
+| `cd app && ../.venv/bin/pytest -q` | Failed: 29 failed, 622 passed, three skipped (152.62 seconds). |
+| `cd engine && PATH=$PWD/../.venv/bin:$PATH tests/run.sh` | Configuration failure: nine pre-existing test files are unclassified; no engine scripts executed by this command. |
+| `git diff --check` | Passed. |
+| Desktop `npm ci`, typecheck, build, tests | Not run: neither `desktop/` nor `ui/` changed. |
+
+The integration source baseline is **`7c098769c2dc011be76e6011bee74c65ae197a2c`**.
+A read-only `git archive` source snapshot inside this worktree's ignored
+`.venv` reproduced the exact same 29 backend failure names, 622 passes and
+three skips (154.01 seconds), and the same engine classification error.
+Failures include inherited updater/HostProfile contract conflicts, installation
+error handling, desktop startup error wrapping and a path-fixture conflict;
+those unrelated implementations were not changed.
+
+Because the required engine command cannot pass its existing inventory gate,
+an additional **diagnostic, not gate-passing** run invoked all 101 scripts
+through existing `test_support.run_child` with isolated fixture roots.
+It recorded 87 passed and 14 failed. All 14 failure categories reproduced on
+the baseline source snapshot: native Sigil/process fixtures, frontend sync
+safety, save-adapter ownership, server deletion, Windows lifecycle fixtures,
+two unexpected skips and one zero-test script. The baseline's old RetroArch
+round-trip script also failed (28 cases, six failures and two errors);
+the current 34 cases pass after explicitly supplying the pure fixture
+manager's idle process state. No production process guard was weakened.
+
+Thus the provided six-failure historical summary does **not** describe this
+integrated baseline. No runner inventory was rewritten, skip hidden, failing
+test excluded, or unrelated integration failure repaired to manufacture a
+green full suite.
+
 ## Live acceptance still open for every issue
 
 Record Windows 11 x64 build, RetroBat/launcher/RetroArch versions, core DLL
