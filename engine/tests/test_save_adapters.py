@@ -93,7 +93,8 @@ class RetroBatEvidenceTests(unittest.TestCase):
                     with self.subTest(emulator=emulator, system=system, core=core, kind=kind):
                         context = self.context(emulator, system, core)
                         gate = retrobat_saves.capability(context, kind)
-                        if emulator in ('snes9x', 'stella', 'supermodel'):
+                        if (emulator in ('snes9x', 'stella', 'supermodel')
+                                or emulator == 'raine' and kind == 'state'):
                             self.assertEqual(gate.evidence, 'automated')
                             continue
                         self.assertEqual(gate.state, 'unknown')
@@ -226,14 +227,14 @@ class RetroBatEvidenceTests(unittest.TestCase):
         self.assertEqual(unrelated.read_bytes(), b'unrelated')
 
     def native_adapter(self, emulator, system, version, kind, slot, format, native_name=None,
-                       **changes):
+                       *, writing=lambda: False, exclusive=True, **changes):
         context = self.context(emulator, system)
         ident = identity(member='Game (USA).sfc', runtime=emulator, core=emulator,
                          runtime_version=version, core_version=version,
                          kind=kind, slot=slot, format=format)
         return retrobat_saves.file_adapter(
-            self.installation, context, replace(ident, **changes), lambda: False,
-            exclusive=True, native_name=native_name)
+            self.installation, context, replace(ident, **changes), writing,
+            exclusive=exclusive, native_name=native_name)
 
     def test_stella_cart_properties_all_slots_and_owned_nvram_preserve_shared_eeprom(self):
         emulator = self.emulators / 'stella'
@@ -343,6 +344,79 @@ class RetroBatEvidenceTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             self.native_adapter('supermodel', 'model3', version, 'state',
                                 '0', 'supermodel-state', 'bassdx')
+
+    def test_raine_both_systems_all_state_slots_preserve_gzip_and_shared_saves(self):
+        import gzip
+        emulator = self.root / 'custom-raine'
+        (emulator / 'savedata').mkdir(parents=True)
+        (self.local / 'emulatorLauncher.cfg').write_text(f'raine={emulator}\n')
+        sentinels = [emulator / 'savedata' / name
+                     for name in ('neogeo.saveram', 'kof98.saveram', 'kof98-neogeo.bin', 'kof98.bin')]
+        for path in sentinels:
+            path.write_bytes(b'unrelated shared save')
+        payload = gzip.compress(b'opaque native state fixture', mtime=0)
+        for system, prefix in (('neogeo', ''), ('neogeocd', 'ncd_')):
+            for slot in map(str, range(10)):
+                with self.subTest(system=system, slot=slot):
+                    adapter = self.native_adapter('raine', system, '0.97.5', 'state',
+                                                  slot, 'raine-state', 'kof98')
+                    self.assertEqual(adapter.path, emulator / 'savegame' / (prefix + 'kof98.sv' + slot))
+                    adapter.path.parent.mkdir(exist_ok=True)
+                    adapter.path.write_bytes(payload)
+                    pack = self.root / 'artifact.zip'
+                    adapter.pack(pack)
+                    adapter.path.write_bytes(b'local state')
+                    adapter.restore(pack)
+                    self.assertEqual(adapter.path.read_bytes(), payload)
+            for slot in ('10', '-1', 'auto', '00'):
+                with self.subTest(system=system, slot=slot), self.assertRaises(ValueError):
+                    self.native_adapter('raine', system, '0.97.5', 'state',
+                                        slot, 'raine-state', 'kof98')
+            with self.assertRaisesRegex(NotImplementedError, 'format-aware'):
+                self.native_adapter('raine', system, '0.97.5', 'save',
+                                    'battery', 'raine-saveram', 'kof98')
+        for path in sentinels:
+            self.assertEqual(path.read_bytes(), b'unrelated shared save')
+
+    def test_each_new_runtime_refuses_active_writers_versions_and_failed_replacement(self):
+        cases = [('stella', 'atari2600', '7.0', 'stella-state', 'Cart name'),
+                 ('supermodel', 'model3', '0d6fdd2c3b011b668e2148519e6e49acb979d2b7',
+                  'supermodel-state', 'bassdx'),
+                 ('raine', 'neogeo', '0.97.5', 'raine-state', 'kof98'),
+                 ('raine', 'neogeocd', '0.97.5', 'raine-state', 'kof98')]
+        for runtime, system, version, format, name in cases:
+            with self.subTest(runtime=runtime, system=system):
+                emulator = self.emulators / runtime
+                emulator.mkdir(exist_ok=True)
+                (self.local / 'emulatorLauncher.cfg').write_text(f'{runtime}={emulator}\n')
+                if runtime == 'supermodel':
+                    (emulator / 'Config').mkdir(exist_ok=True)
+                    (emulator / 'Config/Games.xml').write_text('<games><game name="bassdx"/></games>')
+                adapter = self.native_adapter(runtime, system, version, 'state', '0', format, name)
+                adapter.path.parent.mkdir(exist_ok=True)
+                adapter.path.write_bytes(b'native state')
+                pack = self.root / 'artifact.zip'
+                adapter.pack(pack)
+                adapter.path.write_bytes(b'local progress')
+                active = self.native_adapter(runtime, system, version, 'state', '0', format, name,
+                                             writing=lambda: True)
+                for operation in (active.discover, lambda: active.pack(pack),
+                                  lambda: active.restore(pack)):
+                    with self.assertRaises(RuntimeError):
+                        operation()
+                with patch.object(A.os, 'replace', side_effect=OSError('failed publication')):
+                    with self.assertRaisesRegex(OSError, 'failed publication'):
+                        adapter.restore(pack)
+                self.assertEqual(adapter.path.read_bytes(), b'local progress')
+                for field, value in (('runtime_version', 'different'), ('core_version', 'different'),
+                                     ('os', 'linux')):
+                    target = A.FileSaveAdapter(replace(adapter.identity, **{field: value}),
+                                               adapter.path, lambda: False, exclusive=True)
+                    with self.subTest(field=field), self.assertRaises(ValueError):
+                        target.restore(pack)
+                with self.assertRaisesRegex(ValueError, 'ownership'):
+                    self.native_adapter(runtime, system, version, 'state', '0', format, name,
+                                        exclusive=False)
 
 
 class AdapterTests(unittest.TestCase):

@@ -45,7 +45,7 @@ OPEN_REASONS = {
     'ppsspp': 'PSP savedata ownership and frontend state relocation need exact title evidence.',
     'project64': 'Native ROM-header naming and plugin/card ownership remain unverified.',
     'psxmame': 'Driver/set identity and NVRAM/state naming remain unverified.',
-    'raine': 'Native short-name mapping and save/state directory overrides remain unverified.',
+    'raine': 'Memory cards and shared-saveram fallback require format-aware title extraction.',
     'redream': 'Shared VMUs require format-aware game extraction; state naming is unverified.',
     'rpcs3': 'Shared dev_hdd0 requires user/title save extraction; state ownership is unverified.',
     'ryujinx': 'NAND containers require account/title-aware extraction; state support is unknown.',
@@ -63,6 +63,7 @@ NATIVE_VERSIONS = {
     'snes9x': '1.63',
     'stella': '7.0',
     'supermodel': '0d6fdd2c3b011b668e2148519e6e49acb979d2b7',
+    'raine': '0.97.5',
 }
 
 # Runtime, kind, native format -> executable-relative directory, slots, suffix.
@@ -74,7 +75,10 @@ FILE_RULES = {
     ('stella', 'save', 'stella-fa2-flash'): ('nvram', r'flash', '_flash.dat'),
     ('supermodel', 'save', 'supermodel-nvram'): ('NVRAM', r'battery', '.nv'),
     ('supermodel', 'state', 'supermodel-state'): ('Saves', r'[0-9]', '.st{slot}'),
+    ('raine', 'state', 'raine-state'): ('savegame', r'[0-9]', '.sv{slot}'),
 }
+
+NAME_PREFIXES = {('raine', 'neogeocd'): 'ncd_'}
 
 
 def capability(context, kind):
@@ -137,8 +141,8 @@ def file_adapter(installation, context, identity, writing, *, exclusive=False, n
     """Resolve one evidenced artifact, not an entire save tree or a RomM mapping.
 
     Callers bind an exact ROM member/version and exclusive filename ownership.
-    Stella needs the effective Cart_Name (including multicart suffix), Supermodel
-    the loader-selected game name. Neither is inferred from the content stem.
+    Stella needs the effective Cart_Name (including multicart suffix); arcade
+    runtimes need the loader-selected game name. Neither is a content-stem guess.
     """
     gate = capability(context, identity.kind)
     if gate.state != 'available':
@@ -166,7 +170,8 @@ def file_adapter(installation, context, identity, writing, *, exclusive=False, n
     rom = Path(context.rom)
     if not rom.is_absolute() or rom.name != member.name or not rom.is_file():
         raise ValueError('Exact resolved content member is required')
-    if context.emulator != 'supermodel' and rom.suffix.lower() in ('.zip', '.7z', '.squashfs'):
+    if context.emulator not in ('supermodel', 'raine') and rom.suffix.lower() in (
+            '.zip', '.7z', '.squashfs'):
         raise NotImplementedError('Archive member resolution has no native ownership evidence')
     if exclusive is not True:
         raise ValueError('Shared or colliding names need a format-aware ownership adapter')
@@ -197,7 +202,7 @@ def file_adapter(installation, context, identity, writing, *, exclusive=False, n
     if directory.exists() and not directory.is_dir():
         raise RetroBatError('Configured native storage is not a directory')
     extension = suffix.format(slot=int(identity.slot)) if identity.kind == 'state' else suffix
-    filename = name + extension
+    filename = NAME_PREFIXES.get((context.emulator, context.system), '') + name + extension
     portable_member(filename)
     if context.emulator == 'stella' and filename.casefold() in (
             'savekey_eeprom.dat', 'atarivox_eeprom.dat'):
