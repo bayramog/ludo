@@ -25,6 +25,12 @@ CORE_SAVE_LAYOUTS = {
     'theodore': (('thomson',), None),
     'uzem': (('uzebox',), ('.srm',)),
     'vecx': (('vectrex',), ()),
+    'vice_x128': (('c128',), None),
+    'vice_x64': (('c64',), None),
+    'vice_x64sc': (('c64',), None),
+    'vice_xpet': (('pet',), None),
+    'vice_xplus4': (('c16', 'cplus4'), None),
+    'vice_xvic': (('c20',), None),
 }
 
 _SAVE_REFUSALS = {
