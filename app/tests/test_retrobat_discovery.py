@@ -1,6 +1,7 @@
 """Read-only discovery against versioned source fixtures and synthetic overrides."""
 import ctypes
 from dataclasses import asdict
+import os
 from pathlib import Path
 import shutil
 from types import SimpleNamespace
@@ -134,6 +135,28 @@ def test_external_save_drive_disconnect_is_explicit(tmp_path, installed):
         resolve(installed)
 
 
+def test_literal_percent_unicode_and_crlf_launcher_paths(tmp_path, installed):
+    saves = tmp_path / "Saves 東京 50% complete 100%"
+    saves.mkdir()
+    config = Path(installed.root, "emulationstation/emulatorLauncher.cfg")
+    config.write_bytes(config.read_bytes() + f'\r\nsaves="{saves}"\r\n'.encode("utf-8"))
+    before = snapshot(tmp_path)
+    assert resolve(installed)["installation"]["paths"]["saves"] == str(saves)
+    assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("rom", ["", ".", "../snes", "../outside.sfc"])
+def test_rom_resolution_requires_an_entry_below_the_system(installed, rom):
+    with pytest.raises(retrobat.RetroBatError, match="ROM is unavailable"):
+        retrobat.resolve_game(installed.root, installed.id, "snes", rom)
+
+
+def test_directory_games_remain_resolvable(installed):
+    game = Path(installed.root, "roms/snes/folder-game")
+    game.mkdir()
+    assert retrobat.resolve_game(installed.root, installed.id, "snes", game.name)["rom"] == str(game)
+
+
 def test_user_system_inventory_default_and_ambiguous_overrides(installed):
     path = Path(installed.home) / "es_systems_user.cfg"
     path.write_text('<systemList><system><name>snes</name><emulators>'
@@ -193,8 +216,28 @@ def test_launcher_symlink_escape(tmp_path, installed):
     launcher.unlink()
     try:
         launcher.symlink_to(external)
-    except OSError:
-        pytest.skip("Creating symlinks requires Windows developer mode/admin")
+    except OSError as exc:
+        # Windows junctions require directories; exercise the same ownership
+        # boundary with a directory junction when file symlinks are unavailable.
+        if os.name != "nt" or getattr(exc, "winerror", None) != 1314:
+            raise
+        import subprocess
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "emulatorLauncher.exe").write_bytes(b"fixture")
+        local = Path(installed.root) / "emulationstation"
+        moved = local.with_name("original-emulationstation")
+        local.rename(moved)
+        try:
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(local), str(outside)],
+                           check=True, capture_output=True)
+            with pytest.raises(retrobat.RetroBatError, match="not owned"):
+                retrobat.inspect_installation(installed.root)
+        finally:
+            if local.exists():
+                local.rmdir()
+            moved.rename(local)
+        return
     with pytest.raises(retrobat.RetroBatError, match="not owned"):
         retrobat.inspect_installation(installed.root)
 
@@ -205,6 +248,9 @@ def test_launcher_symlink_escape(tmp_path, installed):
     (r"F:\External saves", r"E:\RetroBat", r"F:\External saves"),
     (r"\\server\share\saves", r"E:\RetroBat", r"\\server\share\saves"),
     (r"\saves", r"E:\RetroBat", r"E:\saves"),
+    (r"\\?\E:\長い道\50%\saves", r"E:\RetroBat", r"\\?\E:\長い道\50%\saves"),
+    (r"\\?\UNC\server\share\saves", r"E:\RetroBat", r"\\?\UNC\server\share\saves"),
+    (r"50% complete 100%\%50%", r"E:\RetroBat", r"E:\RetroBat\50% complete 100%\%50%"),
 ])
 def test_windows_path_semantics(value, base, expected):
     assert retrobat.resolve_path(value, base, windows=True) == expected
@@ -213,6 +259,11 @@ def test_windows_path_semantics(value, base, expected):
 def test_drive_relative_path_rejected():
     with pytest.raises(retrobat.RetroBatError, match="Drive-relative"):
         retrobat.resolve_path("E:saves", r"C:\RetroBat", windows=True)
+
+
+def test_unexpanded_environment_path_is_not_a_discovered_destination():
+    with pytest.raises(retrobat.RetroBatError, match="Unresolved"):
+        retrobat.resolve_path(r"%USERPROFILE%\saves", r"C:\RetroBat", windows=True)
 
 
 def test_logical_drive_enumeration(monkeypatch):

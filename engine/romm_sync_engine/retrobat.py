@@ -5,6 +5,7 @@ import hashlib
 import ntpath
 import os
 from pathlib import Path
+import re
 import string
 import xml.etree.ElementTree as ET
 
@@ -19,7 +20,7 @@ def resolve_path(value: str, base: str, *, windows: bool = False) -> str:
     value = value.replace("\\", pathmod.sep)
     if value == "~" or value.startswith("~" + pathmod.sep):
         value = base + value[1:]
-    if "%" in value or (not windows and ntpath.splitdrive(value)[0]):
+    if re.search(r"%[A-Za-z_][A-Za-z0-9_()]*%", value) or (not windows and ntpath.splitdrive(value)[0]):
         raise RetroBatError(f"Unresolved or foreign-platform path: {value}")
     if windows and ntpath.splitdrive(value)[0] and not ntpath.isabs(value):
         raise RetroBatError(f"Drive-relative path is not stable: {value}")
@@ -54,10 +55,18 @@ def _volume_identity(path: Path) -> str:
     return str(serial.value)
 
 
+def root_identity(path: Path) -> str:
+    try:
+        anchor = f"{os.path.normcase(str(path))}|{_volume_identity(path)}|{path.stat().st_ino}"
+    except OSError as exc:
+        raise RetroBatError(f"Cannot identify installation: {path}") from exc
+    return hashlib.sha256(anchor.encode("utf-8")).hexdigest()
+
+
 def _xml(path: Path, tag: str) -> ET.Element:
     try:
         root = ET.parse(path).getroot()
-    except (OSError, ET.ParseError) as exc:
+    except (OSError, ET.ParseError, LookupError, ValueError) as exc:
         raise RetroBatError(f"Cannot read {path}: {exc}") from exc
     if root.tag != tag:
         raise RetroBatError(f"Expected <{tag}> in {path}")
@@ -114,7 +123,7 @@ def _app_path(config: dict[str, str], local: Path, key: str) -> Path:
 def _owned_executable(root: Path, executable: Path) -> Path:
     try:
         resolved = executable.resolve(strict=True)
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         raise RetroBatError(f"Missing executable: {executable}") from exc
     if not resolved.is_relative_to(root) or not resolved.is_file() or resolved.suffix.lower() != ".exe":
         raise RetroBatError(f"Executable is not owned by {root}: {executable}")
@@ -138,13 +147,9 @@ def inspect_installation(root: str | Path, expected_id: str | None = None) -> Re
         raise RetroBatError("Select an absolute RetroBat installation root")
     try:
         candidate = candidate.resolve(strict=True)
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         raise RetroBatError(f"Installation is unavailable: {root}") from exc
-    try:
-        anchor = f"{os.path.normcase(str(candidate))}|{_volume_identity(candidate)}|{candidate.stat().st_ino}"
-    except OSError as exc:
-        raise RetroBatError(f"Cannot identify installation: {candidate}") from exc
-    identity = "retrobat-" + hashlib.sha256(anchor.encode("utf-8")).hexdigest()
+    identity = "retrobat-" + root_identity(candidate)
     if expected_id is not None and expected_id != identity:
         raise RetroBatError("Selected installation moved or was replaced; explicitly select it again")
     local = candidate / "emulationstation"
@@ -180,7 +185,7 @@ def discover_installations(roots: list[str], drives: list[Path] | None = None) -
                 continue
             seen.add(key)
             installations.append(asdict(inspect_installation(candidate)))
-        except (RetroBatError, OSError) as exc:
+        except (RetroBatError, OSError, RuntimeError) as exc:
             errors.append({"root": str(candidate), "message": str(exc)})
     return {"installations": installations, "errors": errors, "selection_required": True}
 
@@ -200,7 +205,9 @@ def resolve_game(root: str, installation_id: str, system: str, rom: str,
     if not rom_folder.is_dir():
         raise RetroBatError(f"System ROM drive/folder is unavailable: {rom_folder}")
     rom_path = Path(resolve_path(rom, str(rom_folder), windows=os.name == "nt"))
-    if not rom_path.resolve().is_relative_to(rom_folder.resolve()) or not rom_path.exists():
+    resolved_rom, resolved_folder = rom_path.resolve(), rom_folder.resolve()
+    if not rom or resolved_rom == resolved_folder or not resolved_rom.is_relative_to(resolved_folder) \
+            or not rom_path.exists():
         raise RetroBatError(f"ROM is unavailable in the selected system: {rom_path}")
     emulators = node.find("emulators")
     for override in sorted(local.glob("es_systems_*.cfg")):

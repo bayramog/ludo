@@ -18,6 +18,7 @@
 const EVENTS = { events: [] };
 
 export const RPC_FIXTURES = {
+  get_installation_setup_enabled: false,
   get_installation_setup: { success: true, enabled: false, profiles: [], selected_root: '' },
   // ── Lifecycle / status ────────────────────────────────────────────────
   get_config: {

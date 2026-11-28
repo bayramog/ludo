@@ -11,12 +11,12 @@ export function InstallationSetupSection() {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const roots = useRef<string[]>([]);
-  const reload = async () => {
+  const reload = async (reselectRoot = '') => {
     setBusy(true);
     setPreview(null);
     setMessage('');
     try {
-      const reply = await getInstallationSetup(roots.current);
+      const reply = await getInstallationSetup(roots.current, reselectRoot);
       setResult(reply);
       if (!reply.success) setMessage(reply.message || 'Could not inspect installations.');
     } catch {
@@ -26,16 +26,21 @@ export function InstallationSetupSection() {
   };
   useEffect(() => { void reload(); }, []);
   const browse = async () => {
+    setBusy(true);
     try {
       const picked = await openFilePicker(FileSelectionType.FOLDER,
         pickerStart(preview?.root || result?.selected_root || ''), false, true);
       if (!picked?.realpath) return;
+      if (roots.current.length >= 32 && !roots.current.includes(picked.realpath)) {
+        setMessage('At most 32 installation folders can be inspected at once.');
+        return;
+      }
       roots.current = [...new Set([...roots.current, picked.realpath])];
-      await reload();
+      await reload(picked.realpath);
     } catch (error) {
       if (error instanceof Error && error.message === 'cancelled') return;
       setMessage('Folder picker could not open. Retry or skip installation diagnostics.');
-    }
+    } finally { setBusy(false); }
   };
   const confirm = async () => {
     if (!preview) return;
@@ -50,7 +55,7 @@ export function InstallationSetupSection() {
     } catch { setMessage('Could not remember this selection. Retry when the backend is available.'); }
     finally { setBusy(false); }
   };
-  if ((!result && !message) || (result?.success && !result.enabled)) return null;
+  if ((!result && !message) || result?.enabled === false) return null;
   return (
     <V2SettingsSection title="Installation diagnostics">
       <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', width: '100%' }}>
@@ -88,7 +93,7 @@ export function InstallationSetupSection() {
         </ScrollFade>
         <div role="status">{busy ? 'Inspecting...' : message}</div>
         <GameActionButton icon={null} variant="surface" label="Choose installation folder" disabled={busy} onClick={browse} />
-        <GameActionButton icon={null} variant="surface" label="Refresh diagnostics" disabled={busy} onClick={reload} />
+        <GameActionButton icon={null} variant="surface" label="Refresh diagnostics" disabled={busy} onClick={() => { void reload(); }} />
         {preview && (
           <GameActionButton icon={null} variant="emphasized" label="Remember diagnostic selection"
             disabled={busy || preview.availability !== 'available'} onClick={confirm} />

@@ -9,7 +9,7 @@ import os
 import re
 import tempfile
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from pathlib import Path, PureWindowsPath
 from typing import Literal, Protocol
 
@@ -53,6 +53,7 @@ class InstallationProfile:
     def __post_init__(self):
         if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,31}', self.id):
             raise ValueError('invalid installation id')
+        paths._validate_directory_name(self.id)
         if self.frontend not in ('legacy', 'retrobat', 'es-de'):
             raise ValueError('invalid frontend')
         if (self.id == 'legacy') != (self.frontend == 'legacy'):
@@ -65,6 +66,10 @@ class InstallationProfile:
             value = getattr(self, field)
             if not value or not (Path(value).is_absolute() or PureWindowsPath(value).is_absolute()):
                 raise ValueError(f'{field} must be an absolute path')
+            if PureWindowsPath(value).is_absolute():
+                for component in PureWindowsPath(value).parts[1:]:
+                    if component not in ('.', '..'):
+                        paths._validate_directory_name(component)
 
     def require_connected(self):
         # Never mkdir a disconnected removable installation or discover a
@@ -127,16 +132,28 @@ class InstallationStore:
 
     def _decode(self, data: bytes):
         value = json.loads(data)
-        if value.get('version') != 1:
+        if not isinstance(value, dict) or type(value.get('version')) is not int or value['version'] != 1:
             raise ValueError('unsupported installation schema')
-        entries = [InstallationProfile(**entry) for entry in value['profiles']]
+        entries = value.get('profiles')
+        names = {field.name for field in fields(InstallationProfile)}
+        if not isinstance(entries, list) or any(
+                not isinstance(entry, dict) or set(entry) != names
+                or any(not isinstance(item, str) for item in entry.values())
+                for entry in entries):
+            raise ValueError('invalid installation profiles')
+        entries = [InstallationProfile(**entry) for entry in entries]
         if len({p.id for p in entries}) != len(entries):
             raise ValueError('duplicate installation id')
         # Configuration is keyed by id; destinations must not overlap either.
         # normcase on the host is insufficient for simulated Windows paths.
         def normalized(value):
             if PureWindowsPath(value).is_absolute():
-                return ntpath.normpath(value).casefold().rstrip('\\') + '\\'
+                value = ntpath.normpath(value).casefold()
+                if value.startswith('\\\\?\\unc\\'):
+                    value = '\\\\' + value[8:]
+                elif value.startswith('\\\\?\\'):
+                    value = value[4:]
+                return value.rstrip('\\') + '\\'
             return str(Path(value).resolve()).rstrip('/') + '/'
         for index, profile in enumerate(entries):
             for other in entries[:index]:
@@ -158,7 +175,12 @@ class InstallationStore:
     def _write(self, target: Path, data: bytes):
         fd, tmp = tempfile.mkstemp(prefix='.installations-', dir=self.directory)
         try:
-            with os.fdopen(fd, 'wb') as stream:
+            try:
+                stream = os.fdopen(fd, 'wb')
+            except BaseException:
+                os.close(fd)
+                raise
+            with stream:
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())

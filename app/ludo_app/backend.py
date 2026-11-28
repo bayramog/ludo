@@ -4373,21 +4373,26 @@ class LudoBackend:
             logging.error(f"delete_collection_roms error: {e}", exc_info=True)
             return False
 
-    async def get_installation_setup(self, roots=None):
+    async def get_installation_setup_enabled(self):
+        return sys.platform == 'win32'
+
+    async def get_installation_setup(self, roots=None, reselect_root: str = ''):
         """Inspect installation candidates without touching settings/frontends."""
         import configparser
         from .installation_setup import installation_setup, read_selection
         try:
             if self._settings is None:
                 config = configparser.ConfigParser(interpolation=None)
-                read_settings(config, _paths.profile_dir(_paths.profile_id()) / 'settings.ini')
+                await asyncio.to_thread(
+                    read_settings, config, _paths.profile_dir(_paths.profile_id()) / 'settings.ini')
                 selection = config.get('InstallationSetup', 'selection', fallback='')
             else:
                 selection = self._settings.get('InstallationSetup', 'selection', '')
+            registered = await asyncio.to_thread(InstallationStore(_paths.machine_dir()).load)
             return await asyncio.to_thread(
                 installation_setup, [] if roots is None else roots,
                 read_selection(selection), sys.platform == 'win32',
-                InstallationStore(_paths.machine_dir()).load())
+                registered, reselect_root)
         except configparser.Error:
             logging.warning("Installation preview failed: invalid Ludo settings format")
             return {'success': False, 'enabled': sys.platform == 'win32',
@@ -4398,11 +4403,12 @@ class LudoBackend:
 
     async def select_installation_setup(self, root: str, identity: str = ''):
         """Remember a reviewed diagnostic root, not an active emulator adapter."""
+        import configparser
         from .installation_setup import preview_installation
         try:
             if not isinstance(root, str):
                 raise ValueError('Choose an installation folder.')
-            registered = InstallationStore(_paths.machine_dir()).load()
+            registered = await asyncio.to_thread(InstallationStore(_paths.machine_dir()).load)
             canonical = os.path.normcase(str(Path(root).expanduser().resolve()))
             profile = next((entry for entry in registered
                             if os.path.normcase(str(Path(entry.root).resolve())) == canonical), None)
@@ -4428,6 +4434,10 @@ class LudoBackend:
                         config.set('InstallationSetup', 'selection', previous)
                     raise
             return {'success': True, 'selected_root': preview['root']}
+        except configparser.Error:
+            logging.warning("Installation selection failed: invalid Ludo settings format")
+            return {'success': False,
+                    'message': 'Could not read Ludo settings. Restore a valid settings backup and retry.'}
         except (OSError, ValueError, RuntimeError) as e:
             logging.warning("Installation selection failed: %s", e)
             return {'success': False, 'message': str(e)}

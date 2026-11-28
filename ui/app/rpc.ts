@@ -107,7 +107,9 @@ export type InstallationSetup = {
   profiles?: InstallationPreview[]; selected_root?: string;
 };
 export const getInstallationSetup =
-  callable<[string[]], InstallationSetup>("get_installation_setup");
+  callable<[string[], string?], InstallationSetup>("get_installation_setup");
+export const getInstallationSetupEnabled =
+  callable<[], boolean>("get_installation_setup_enabled");
 export const selectInstallationSetup =
   callable<[string, string], { success: boolean; message?: string; selected_root?: string }>("select_installation_setup");
 export const logout = callable<[boolean], any>("logout");

@@ -156,6 +156,22 @@ async def test_preview_before_sync_initialization_reads_preference_without_write
     assert not failed['success'] and 'Restore a valid settings backup' in failed['message']
     assert 'private malformed' not in failed['message']
     assert snapshot(tmp_path) == before
+    failed_selection = await backend.select_installation_setup(str(root))
+    assert not failed_selection['success']
+    assert 'Restore a valid settings backup' in failed_selection['message']
+    assert 'private malformed' not in failed_selection['message']
+    assert snapshot(tmp_path) == before
+
+
+async def test_wizard_capability_does_not_read_inventory_or_probe_drives(backend, monkeypatch):
+    def unexpected(*args):
+        raise AssertionError('Wizard availability must not inspect installations')
+    monkeypatch.setattr(retrobat, 'windows_drives', unexpected)
+    monkeypatch.setattr('romm_sync_engine.installations.InstallationStore.load', unexpected)
+    monkeypatch.setattr('ludo_app.backend.sys.platform', 'win32')
+    assert await backend.get_installation_setup_enabled() is True
+    monkeypatch.setattr('ludo_app.backend.sys.platform', 'linux')
+    assert await backend.get_installation_setup_enabled() is False
 
 
 async def test_selection_before_sync_initialization_uses_shared_settings_contract(backend, tmp_path):
@@ -184,6 +200,16 @@ async def test_shared_inventory_exposes_frontend_runtime_owner_and_evidence(back
     assert snapshot(tmp_path) == before
     assert (await backend.select_installation_setup(preview['root'], preview['identity']))['success']
     assert paths.installation() is None
+    root.rename(tmp_path / 'Original ES-DE')
+    root.mkdir()
+    before = snapshot(tmp_path)
+    assert not (await backend.select_installation_setup(preview['root'], preview['identity']))['success']
+    assert snapshot(tmp_path) == before
+    stale, = (await backend.get_installation_setup())['profiles']
+    assert stale['availability'] == 'partial' and 'replaced' in stale['warnings'][-1]
+    refreshed, = (await backend.get_installation_setup([str(root)], str(root)))['profiles']
+    assert refreshed['availability'] == 'available'
+    assert refreshed['identity'] != preview['identity']
 
 
 async def test_confirmation_rechecks_volume_identity_and_explicit_reselection_recovers(backend, tmp_path):
@@ -199,8 +225,37 @@ async def test_confirmation_rechecks_volume_identity_and_explicit_reselection_re
     stale, = (await backend.get_installation_setup())['profiles']
     assert stale['availability'] == 'partial'
     assert 'replaced' in stale['warnings'][0]
-    refreshed, = (await backend.get_installation_setup([str(root)]))['profiles']
+    still_stale, = (await backend.get_installation_setup([str(root)]))['profiles']
+    assert still_stale['availability'] == 'partial'
+    refreshed, = (await backend.get_installation_setup([str(root)], str(root)))['profiles']
     assert refreshed['availability'] == 'available'
     assert refreshed['identity'] != preview['identity']
     assert (await backend.select_installation_setup(str(root), refreshed['identity']))['success']
     assert paths.installation() is None
+
+
+async def test_automatic_discovery_cannot_overwrite_remembered_identity(backend, tmp_path, monkeypatch):
+    root = make_installation(tmp_path / 'RetroBat')
+    preview, = (await backend.get_installation_setup([str(root)]))['profiles']
+    assert (await backend.select_installation_setup(str(root), preview['identity']))['success']
+    root.rename(tmp_path / 'Original')
+    make_installation(root)
+    monkeypatch.setattr(retrobat, 'windows_drives', lambda: [tmp_path])
+    monkeypatch.setattr('ludo_app.backend.sys.platform', 'win32')
+    reply = await backend.get_installation_setup()
+    stale, = reply['profiles']
+    assert stale['availability'] == 'partial'
+    assert 'replaced' in stale['warnings'][0]
+
+
+@pytest.mark.parametrize('inventory', [
+    '[]', '{"version":1}', '{"version":1,"profiles":{}}',
+    '{"version":1,"profiles":[null]}', '{"version":1,"profiles":[{"id":"broken"}]}',
+])
+async def test_invalid_inventory_has_actionable_error_without_writes(backend, inventory):
+    file = paths.machine_dir() / 'installations.json'
+    file.write_text(inventory, encoding='utf-8')
+    before = file.read_bytes()
+    reply = await backend.get_installation_setup()
+    assert not reply['success'] and reply['message']
+    assert file.read_bytes() == before

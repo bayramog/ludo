@@ -54,8 +54,16 @@ def preview_installation(root: str, expected_identity: str = '', profile=None) -
         })
         if profile.frontend != 'retrobat':
             result['availability'] = 'available' if path.is_dir() else 'missing'
-            result['identity'] = profile.id
             result['warnings'] = ['Frontend runtime integration is unverified.']
+            if result['availability'] == 'available':
+                try:
+                    result['identity'] = f'{profile.id}-{retrobat.root_identity(path)}'
+                    if expected_identity and expected_identity != result['identity']:
+                        raise retrobat.RetroBatError(
+                            'Selected installation moved or was replaced; explicitly select it again')
+                except retrobat.RetroBatError as exc:
+                    result['availability'] = 'partial'
+                    result['warnings'].append(str(exc))
             return result
     try:
         discovered = retrobat.inspect_installation(path, expected_identity or None)
@@ -74,23 +82,30 @@ def preview_installation(root: str, expected_identity: str = '', profile=None) -
 
 
 def installation_setup(roots: list[str], selected: dict, windows: bool,
-                       registered: list[InstallationProfile]) -> dict:
+                       registered: list[InstallationProfile], reselect_root: str = '') -> dict:
     if not isinstance(roots, list) or len(roots) > 32 \
             or any(not isinstance(root, str) or not root.strip() for root in roots):
         raise ValueError('Choose at most 32 non-empty installation folders.')
+    if not isinstance(reselect_root, str) or (reselect_root and reselect_root not in roots):
+        raise ValueError('Explicit reselection requires a chosen installation folder.')
     candidates = ([selected['root']] if selected['root'] else []) + roots
     candidates += [entry.root for entry in registered]
     discovery = retrobat.discover_installations(roots, drives=None if windows else [])
     candidates += [entry['root'] for entry in discovery['installations']]
     candidates += [entry['root'] for entry in discovery['errors']]
     profiles = {}
+    selected_path = os.path.normcase(str(Path(selected['root']).expanduser().resolve())) if selected['root'] else ''
+    reselected_path = os.path.normcase(str(Path(reselect_root).expanduser().resolve())) if reselect_root else ''
     for root in candidates:
         path = str(Path(root).expanduser().resolve())
+        canonical = os.path.normcase(path)
+        if canonical in profiles:
+            continue
         entry = next((entry for entry in registered
-                      if os.path.normcase(str(Path(entry.root).resolve())) == os.path.normcase(path)), None)
-        expected = selected['identity'] if path == selected['root'] and root not in roots else ''
+                      if os.path.normcase(str(Path(entry.root).resolve())) == canonical), None)
+        expected = selected['identity'] if canonical == selected_path and canonical != reselected_path else ''
         preview = preview_installation(root, expected, entry)
-        profiles[os.path.normcase(preview['root'])] = preview
+        profiles[canonical] = preview
     return {
         'success': True,
         'enabled': windows,

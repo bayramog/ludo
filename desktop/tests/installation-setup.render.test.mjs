@@ -22,23 +22,37 @@ const setup = (profiles) => ({
 });
 const fixtures = (profiles) => ({
   get_emulator_status: POPULATED_FIXTURES.get_emulator_status,
+  get_installation_setup_enabled: true,
   get_installation_setup: setup(profiles),
   get_config: { configured: true, url: "https://romm.example", username: "tester", has_password: true },
   save_config: { success: true },
   select_installation_setup: { success: true, selected_root: profiles[0]?.root },
 });
 
-async function focusText(page, text) {
-  const found = await page.evaluate((text) => {
-    const target = [...document.querySelectorAll('.desk-focusable[tabindex="0"]')]
-      .find((e) => e.innerText.trim() === text);
-    target?.focus();
-    return !!target;
-  }, text);
-  assert.ok(found, `focus target: ${text}`);
-}
 async function activate(r, text, pad = false) {
-  await focusText(r.page, text);
+  let reached = false;
+  for (let i = 0; i < 50; i++) {
+    const focused = await r.page.evaluate(() => {
+      const element = document.activeElement;
+      const rect = element?.getBoundingClientRect();
+      return { text: element?.innerText?.trim(), x: rect?.x, y: rect?.y,
+        width: rect?.width, height: rect?.height };
+    });
+    if (focused.text === text) { reached = true; break; }
+    if (pad) {
+      const target = await r.page.getByText(text, { exact: true }).boundingBox();
+      assert.ok(target, `visible navigation target: ${text}`);
+      const dx = target.x + target.width / 2 - (focused.x + focused.width / 2);
+      const dy = target.y + target.height / 2 - (focused.y + focused.height / 2);
+      const direction = Math.abs(dy) > 20 ? (dy < 0 ? "up" : "down") : (dx < 0 ? "left" : "right");
+      await r.page.evaluate((direction) => {
+        window.__rommGamepad.direction(direction);
+        window.__rommGamepad.direction(null);
+      }, direction);
+    } else await r.page.keyboard.press("Tab");
+    await r.page.waitForTimeout(100);
+  }
+  assert.ok(reached, `${pad ? "d-pad" : "Tab"} navigation reaches "${text}"`);
   if (pad) await r.pressPad(PAD.OK, { settleMs: 250 });
   else {
     await r.page.keyboard.press("Enter");
@@ -123,8 +137,7 @@ describe("built installation setup diagnostics", () => {
       r = await openWizard(browser, srv.origin, false);
       await activate(r, "RetroBat: Incomplete (partial)");
       assert.ok((await r.probe()).text.includes("Not found: roms"));
-      await r.page.evaluate(() => [...document.querySelectorAll(".desk-focusable")]
-        .find((e) => e.innerText.trim() === "Remember diagnostic selection")?.click());
+      await activate(r, "Remember diagnostic selection");
       assert.ok(!srv.calls.includes("select_installation_setup"));
       await activate(r, "RetroBat: Offline (missing)");
       assert.ok((await r.probe()).text.includes("missing"));
@@ -175,18 +188,44 @@ describe("built installation setup diagnostics", () => {
         };
       }, portable.root);
       let requestedRoots;
+      let reselectedRoot;
       await r.page.route("**/api/get_installation_setup", async (route) => {
         requestedRoots = route.request().postDataJSON().args[0];
+        reselectedRoot = route.request().postDataJSON().args[1];
         await route.fulfill({ json: { result: setup([portable]) } });
       });
       await activate(r, "Choose installation folder", true);
       assert.deepEqual(requestedRoots, [portable.root]);
+      assert.equal(reselectedRoot, portable.root);
       await activate(r, "RetroBat: Portable (available)", true);
       assert.ok((await r.probe()).text.includes(`Preview: ${portable.root}`));
       assert.ok(!srv.calls.includes("select_installation_setup"));
+      await activate(r, "Refresh diagnostics", true);
+      assert.equal(reselectedRoot, "", "refresh is not explicit consent to a replaced installation");
       await r.page.evaluate(() => { window.__rommDesktop.pickFolder = async () => null; });
       await activate(r, "Choose installation folder");
       assert.ok(!(await r.probe()).text.includes("Folder picker could not open."));
+      assert.deepEqual(r.errors, []);
+    } finally { await r?.close(); await srv.close(); }
+  });
+
+  test("disabled diagnostics do not block the existing wizard on failed discovery", async () => {
+    const srv = await startServer({ fixtures: {
+      ...fixtures([]), get_installation_setup_enabled: false,
+      get_installation_setup: { success: false, enabled: false, message: "Invalid inventory" },
+    } });
+    let r;
+    try {
+      r = await openRoute(browser, srv.origin, "/romm-sync-setup");
+      assert.ok(!srv.calls.includes("get_installation_setup"), "welcome must not scan installation drives");
+      await activate(r, "Get started");
+      await r.page.keyboard.press("e");
+      await r.page.keyboard.press("e");
+      await activate(r, "Next");
+      assert.ok(!(await r.probe()).text.includes("Installation diagnostics"));
+      await activate(r, "Next");
+      await activate(r, "Finish & open library");
+      assert.equal((await r.probe()).path, "/romm-sync-library");
       assert.deepEqual(r.errors, []);
     } finally { await r?.close(); await srv.close(); }
   });

@@ -142,7 +142,8 @@ def test_inventory_contention_never_writes(isolated):
 
 @pytest.mark.parametrize('field', ['saves', 'states', 'metadata'])
 @pytest.mark.parametrize('destination', [r'c:\FIRST\SAVES\child',
-                                       r'c:\FIRST\states\..\saves'])
+                                       r'c:\FIRST\states\..\saves',
+                                       r'\\?\C:\First\saves'])
 def test_windows_destinations_reject_case_insensitive_and_nested_overlap(isolated, field, destination):
     a = InstallationProfile('first', 'First', 'es-de', 'user', 'retroarch',
                             r'C:\First', r'C:\First\roms', r'C:\First\saves',
@@ -150,6 +151,26 @@ def test_windows_destinations_reject_case_insensitive_and_nested_overlap(isolate
     b = replace(a, id='second', root=r'D:\Second', saves=r'D:\Second\saves',
                 states=r'D:\Second\states', metadata=r'D:\Second\metadata')
     b = replace(b, **{field: destination})
+    with pytest.raises(ValueError, match='overlapping'):
+        InstallationStore(isolated).save([a, b])
+
+
+@pytest.mark.parametrize('identifier', ['con', 'aux', 'com1', 'lpt9'])
+def test_installation_id_cannot_create_windows_device_directory(isolated, identifier):
+    with pytest.raises(ValueError, match='directory name'):
+        profile(isolated / 'valid-root', identifier)
+
+
+@pytest.mark.parametrize('destination', [r'C:\First\NUL', r'C:\First\saves.',
+                                       r'\\server\share\COM1\states'])
+def test_windows_inventory_paths_reject_reserved_and_aliased_names(isolated, destination):
+    with pytest.raises(ValueError, match='directory name'):
+        replace(profile(isolated / 'valid-root'), saves=destination)
+
+
+def test_unc_extended_paths_cannot_bypass_overlap_guard(isolated):
+    a = replace(profile(isolated / 'a'), saves=r'\\server\share\saves')
+    b = replace(profile(isolated / 'b', 'second'), states=r'\\?\UNC\SERVER\share\saves\child')
     with pytest.raises(ValueError, match='overlapping'):
         InstallationStore(isolated).save([a, b])
 

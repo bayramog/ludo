@@ -1,5 +1,5 @@
 import { cloneElement, useEffect, useRef, useState } from "react";
-import { finishOnboarding, getConfig, getInstallationSetup, getProfiles, getRommLogo, getSteamTileStatus, pairDevice, repairEmulatorPaths, saveConfig, setDeviceNameRpc, setLibraryPaths, setSteamTile, testRommConnection } from "../rpc";
+import { finishOnboarding, getConfig, getInstallationSetupEnabled, getProfiles, getRommLogo, getSteamTileStatus, pairDevice, repairEmulatorPaths, saveConfig, setDeviceNameRpc, setLibraryPaths, setSteamTile, testRommConnection } from "../rpc";
 import { FileSelectionType, Focusable, Navigation, host, openFilePicker, showModal, ModalRoot, GamepadButton } from "@ludo/host";
 import { toaster } from "../toast";
 import { V2 } from "../theme";
@@ -385,8 +385,8 @@ export function SetupWizard() {
   const [hasEmuStep, setHasEmuStep] = useState<boolean | null>(null);
   const [hasInstallationsStep, setHasInstallationsStep] = useState<boolean | null>(null);
   useEffect(() => {
-    getInstallationSetup([]).then((reply) => {
-      setHasInstallationsStep(!!reply?.enabled);
+    getInstallationSetupEnabled().then((enabled) => {
+      setHasInstallationsStep(enabled);
     }).catch(() => {
       setHasInstallationsStep(false);
       toaster.toast({ title: 'Installation diagnostics', body: 'Could not inspect installations. Retry from Settings.' });
