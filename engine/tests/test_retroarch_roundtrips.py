@@ -6,6 +6,7 @@ from pathlib import Path, PureWindowsPath
 import struct
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import zlib
@@ -18,7 +19,7 @@ os.environ.update(HOME=_home.name, USERPROFILE=_home.name,
                   LOCALAPPDATA=str(Path(_home.name) / 'local'))
 
 from romm_sync_engine import retroarch_saves
-from romm_sync_engine.sync_core import AutoSyncManager, RetroArchInterface, RomMClient
+from romm_sync_engine.sync_core import AutoSyncManager, RetroArchInterface, RomMClient, SaveFileHandler
 from romm_sync_engine import save_channels, save_convert, sigil_saves
 
 
@@ -65,8 +66,8 @@ class RoundtripTests(unittest.TestCase):
         self.assertEqual(self.manager._download_dir('saves', self.game, 'Core A'), self.saves)
         self.assertEqual(self.manager._download_dir('states', self.game, 'Core B'), self.states)
         self.manager._core_for_game = lambda game: 'Core A'
-        self.assertEqual(self.manager._download_dir('states', self.game, 'Core B'),
-                         custom / 'Disc set' / 'Core A')
+        with self.assertRaisesRegex(ValueError, 'does not match'):
+            self.manager._download_dir('states', self.game, 'Core B')
         before = self.cfg.read_bytes()
         self.ra.effective_save_dirs(self.content, 'Core A')
         self.assertEqual(self.cfg.read_bytes(), before)
@@ -99,8 +100,25 @@ class RoundtripTests(unittest.TestCase):
             cfg, self.content, 'Core A', {'saves': self.saves})
         self.assertEqual(dirs['saves'], self.saves)
 
-    def test_invalid_explicit_root_is_not_silently_redirected(self):
-        self.override('Core A', f'savefile_directory = "{self.root / "missing"}"\n')
+    def test_local_core_selects_download_folder_before_config_exists(self):
+        self.cfg.unlink()
+        self.ra.get_save_subdir_mode = lambda kind: 'core'
+        self.manager._core_for_game = lambda game: 'Core A'
+        self.assertEqual(self.manager._download_dir('saves', self.game, 'Core B'),
+                         self.saves / 'Core A')
+        with self.assertRaisesRegex(ValueError, 'does not match'):
+            self.manager._download_dir('states', self.game, 'Core B')
+
+    def test_missing_explicit_root_is_created_only_by_restore(self):
+        dest = self.root / 'new save directory'
+        self.override('Core A', f'savefile_directory = "{dest}"\n')
+        self.assertEqual(self.manager._download_dir('saves', self.game, 'Core A'), dest)
+        self.assertFalse(dest.exists())
+        retroarch_saves.replace_artifacts({dest / 'Game.srm': b'sram'})
+        self.assertEqual((dest / 'Game.srm').read_bytes(), b'sram')
+        dest = self.root / 'not a directory'
+        dest.write_bytes(b'file')
+        self.override('Core A', f'savefile_directory = "{dest}"\n')
         with self.assertRaisesRegex(ValueError, 'not a directory'):
             self.manager._download_dir('saves', self.game, 'Core A')
 
@@ -131,6 +149,9 @@ class RoundtripTests(unittest.TestCase):
         self.assertEqual(expand(r'..\save data'), cwd / '..' / 'save data')
         self.assertEqual(expand(r'\\server\share\save'), PureWindowsPath(r'\\server\share\save'))
         self.assertEqual(expand(r'D:\saves'), PureWindowsPath(r'D:\saves'))
+        self.assertEqual(expand(r'\\?\C:\save data'), PureWindowsPath(r'\\?\C:\save data'))
+        self.assertEqual(expand(r'\\?\UNC\server\share\save'),
+                         PureWindowsPath(r'\\?\UNC\server\share\save'))
         with self.assertRaises(ValueError):
             expand('D:saves')
         self.assertEqual(retroarch_saves.expand_path(':/saves', self.root, self.root,
@@ -308,6 +329,151 @@ class RoundtripTests(unittest.TestCase):
         self.manager.reconcile_game_states(self.game, 'Core A')
         self.assertEqual(foreign.read_bytes(), b'incompatible core')
         self.assertFalse((self.states / 'Core A' / foreign.name).exists())
+
+    def test_rollback_failure_retains_originals_and_recovers_other_files(self):
+        dests = [self.states / f'Game.state{n}' for n in range(3)]
+        for n, dest in enumerate(dests):
+            dest.write_bytes(f'old {n}'.encode())
+        replace = os.replace
+
+        def fail_write_and_rollback(src, dest):
+            if Path(dest) == dests[2] or (
+                    Path(dest) == dests[1] and Path(src).name.endswith('.original')):
+                raise PermissionError('sharing violation')
+            return replace(src, dest)
+
+        with patch.object(retroarch_saves.os, 'replace', side_effect=fail_write_and_rollback):
+            with self.assertRaisesRegex(OSError, 'retained recovery'):
+                retroarch_saves.replace_artifacts(dict.fromkeys(dests, b'new'))
+        self.assertEqual(dests[0].read_bytes(), b'old 0')
+        self.assertEqual(dests[2].read_bytes(), b'old 2')
+        recovery = list(self.states.glob('.ludo-restore-*/*.original'))
+        self.assertIn(b'old 1', [p.read_bytes() for p in recovery])
+
+    def test_restore_copy_refuses_slot_created_during_download(self):
+        raced = self.states / 'Game.state1'
+
+        class Api:
+            def download_save_by_id(api, sid, kind, staged, **kwargs):
+                Path(staged).write_bytes(b'downloaded')
+                raced.write_bytes(b'created while downloading')
+                return True
+
+            def fetch_screenshot_bytes(api, *args):
+                return None
+
+        entry = {'id': 1, 'file_name': 'Game.state', 'slot': 'quicksave'}
+        result = self.ra.restore_save_version(Api(), self.game, entry, 'states', as_copy=True)
+        self.assertFalse(result['success'])
+        self.assertEqual(raced.read_bytes(), b'created while downloading')
+
+    def test_restore_copy_skips_orphan_thumbnail(self):
+        (self.states / 'Game.state1.png').write_bytes(b'previous thumbnail')
+        entry = {'file_name': 'Game.state', 'slot': 'quicksave'}
+        self.assertEqual(self.ra.resolve_restore_dest(
+            self.game, entry, 'states', as_copy=True)[1], 'Game.state2')
+
+    def test_exclusive_copy_refuses_file_created_after_preflight(self):
+        dest = self.states / 'Game.state1'
+        fsync = os.fsync
+
+        def concurrent_create(fd):
+            fsync(fd)
+            dest.write_bytes(b'concurrent state')
+
+        with patch.object(retroarch_saves.os, 'fsync', side_effect=concurrent_create):
+            with self.assertRaises(FileExistsError):
+                retroarch_saves.replace_artifacts({dest: b'copy'}, overwrite=False)
+        self.assertEqual(dest.read_bytes(), b'concurrent state')
+
+    def test_same_core_rtc_download_never_changes_sram(self):
+        dest = self.saves / 'Game.rtc'
+        sram = self.saves / 'Game.srm'
+        sram.write_bytes(b'game progress')
+        self.manager._core_for_game = lambda game: 'gambatte'
+        snapshot = {'save': {'id': 1, 'file_name': 'Game.rtc', 'emulator': 'gambatte'}}
+        sync = SimpleNamespace(
+            api=SimpleNamespace(save_content=lambda sid: b'clock'),
+            finish_download=lambda *args: None)
+        out = save_channels.ChannelOutcome('download', snapshot=snapshot)
+        result = self.manager._write_channel_download(
+            sync, 1, dest, out, {**self.game, 'platform_slug': 'gb'})
+        self.assertEqual(result.kind, 'downloaded')
+        self.assertEqual(dest.read_bytes(), b'clock')
+        self.assertEqual(sram.read_bytes(), b'game progress')
+
+    def test_watcher_reports_rtc_and_arbitrary_states_not_recovery_files(self):
+        calls = []
+        for kind, name in (('saves', 'Game.RTC'), ('states', 'Game.STATE42'),
+                           ('states', 'Game.state.auto')):
+            handler = SaveFileHandler(lambda *args: calls.append(args), kind)
+            handler.on_modified(SimpleNamespace(is_directory=False, src_path=name))
+            for suffix in ('.png', '.local-123', '.backup'):
+                handler.on_modified(SimpleNamespace(
+                    is_directory=False, src_path=name + suffix))
+        self.assertEqual(calls, [('Game.RTC', 'saves'), ('Game.STATE42', 'states'),
+                                 ('Game.state.auto', 'states')])
+
+    def test_legacy_state_thumbnail_failure_leaves_pair_untouched(self):
+        dest = self.states / 'Game (USA).state'
+        png = dest.with_name(dest.name + '.png')
+        dest.write_bytes(b'old state')
+        png.write_bytes(b'old screenshot')
+        entry = {'id': 1, 'file_name': dest.name, 'emulator': 'Core A',
+                 'screenshot': {'download_path': '/missing'}}
+        calls = []
+
+        class Api:
+            base_url = 'https://romm.example'
+            session = SimpleNamespace(get=lambda *args, **kwargs: SimpleNamespace(
+                status_code=200, json=lambda: {'user_states': [entry]}))
+
+            def download_save_by_id(api, sid, kind, staged, **kwargs):
+                calls.append(sid)
+                Path(staged).write_bytes(b'new state')
+                return True
+
+            def fetch_screenshot_bytes(api, *args):
+                return None
+
+        self.ra.get_save_subdir_mode = lambda kind: 'flat'
+        self.manager.parent_window = SimpleNamespace(
+            get_overwrite_behavior=lambda: 'Always download from server')
+        self.manager.settings = SimpleNamespace(get=lambda *args: '')
+        self.manager.romm_client = Api()
+        messages = []
+        self.manager.log = messages.append
+        self.manager.download_saves_for_specific_game(self.game, core_name='Core A')
+        self.assertEqual(calls, [1], messages)
+        self.assertEqual(dest.read_bytes(), b'old state')
+        self.assertEqual(png.read_bytes(), b'old screenshot')
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX permissions are not a Windows contract')
+    def test_replacement_preserves_private_save_permissions(self):
+        dest = self.saves / 'Game.srm'
+        dest.write_bytes(b'old')
+        dest.chmod(0o600)
+        retroarch_saves.replace_artifacts({dest: b'new'})
+        self.assertEqual(dest.stat().st_mode & 0o777, 0o600)
+
+    def test_unicode_crlf_config_and_long_path_backup_roundtrip(self):
+        folder = self.root
+        for n in range(8):
+            folder /= f'long-directory-{n}-with-save-data'
+        folder /= 'Pok\u00e9mon \u65e5\u672c'
+        self.cfg.write_bytes(b'\xef\xbb\xbf' + (
+            f'savefile_directory = "{folder}"\r\n'
+            'sort_savefiles_enable = "false"\r\n').encode('utf-8'))
+        resolved = self.manager._download_dir('saves', self.game, 'Core A')
+        self.assertEqual(resolved, folder)
+        dest = resolved / ('\u65e5' * 50 + '.srm')
+        retroarch_saves.replace_artifacts({dest: b'old'})
+        retroarch_saves.replace_artifacts({dest: b'new'}, backup=True)
+        self.assertEqual(dest.read_bytes(), b'new')
+        backups = list(folder.glob('*.local-*'))
+        self.assertEqual([p.read_bytes() for p in backups], [b'old'])
+        retroarch_saves.replace_artifacts({dest: backups[0].read_bytes()})
+        self.assertEqual(dest.read_bytes(), b'old')
 
 
 if __name__ == '__main__':

@@ -26,6 +26,8 @@ def needs_conversion(file_name, emulator_tag, platform, core):
     """Whether a save named ``file_name`` (tagged ``emulator_tag`` by the
     server) needs sigil before ``core`` can read it."""
     core = _core_id(core)
+    if Path(file_name or '').suffix.lower() == '.rtc':
+        return False
     if (platform or '').lower() not in PLATFORMS or not core:
         return False
     tag = (emulator_tag or '').lower().replace('_libretro', '')

@@ -7394,30 +7394,27 @@ class LudoBackend:
                                        'Could not restore it now -- is the emulator open? '
                                        'See the log for details.',
                             'tgt_name': entry.get('file_name')}
-            # A save is restored under the name RetroArch reads it by here,
-            # not the uploader's ("autosave.srm", or another device's ROM).
+            # Restore under this device's content name, preserving the slot.
             local_name = None
-            if save_type == 'saves' and self._auto_sync:
-                try:
-                    local_name = self._auto_sync._local_save_name(
-                        rom_id, entry.get('file_name', ''), entry.get('slot'))
-                except Exception as e:
-                    logging.debug(f"could not name the restored save locally: {e}")
+            if self._auto_sync:
+                name = (self._auto_sync._local_state_name if save_type == 'states'
+                        else self._auto_sync._local_save_name)
+                local_name = name(rom_id, entry.get('file_name', ''), entry.get('slot'))
+                if not local_name:
+                    raise ValueError('Choose the content member before restoring a save or state.')
             # Where a sync would download it, for when there's no copy on
             # disk yet to restore over.
             default_dir = None
+            game = None
             if self._auto_sync:
-                try:
-                    auto = self._auto_sync
-                    game = auto._game_for_rom(rom_id)
-                    if game:
-                        default_dir = auto._download_dir(
-                            save_type, game, entry.get('emulator'),
-                            core_name=auto._core_for_game(game))
-                except Exception as e:
-                    logging.debug(f"could not resolve the restore folder: {e}")
+                auto = self._auto_sync
+                game = auto._game_for_rom(rom_id)
+                if game:
+                    default_dir = auto._download_dir(
+                        save_type, game, entry.get('emulator'),
+                        core_name=auto._core_for_game(game))
             result = self._retroarch.restore_save_version(
-                self._romm_client, None, entry, save_type, as_copy,
+                self._romm_client, game, entry, save_type, as_copy,
                 log=lambda m: logging.info(m), local_name=local_name,
                 default_dir=default_dir)
             if result.get('success'):

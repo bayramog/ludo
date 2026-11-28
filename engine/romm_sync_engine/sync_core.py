@@ -6535,7 +6535,6 @@ class RomMClient:
         if suffix == '.rtc':
             return "rtc", True, 10
 
-        # Numbered state slots: .state1 through .state9
         match = re.match(r'\.state(\d+)$', suffix)
         if match:
             return f"slot{match.group(1)}", True, 5
@@ -12362,7 +12361,7 @@ class RetroArchInterface:
                            '.ps2', '.mcd', '.raw', '.gci', '.rtc'}
         
         roots = list(self.save_dirs.items())
-        for resolved in self.__dict__.get('_effective_save_roots', {}).values():
+        for resolved in list(self.__dict__.get('_effective_save_roots', {}).values()):
             roots.extend(resolved.items())
         seen_files = set()
         for save_type, directory in dict.fromkeys(roots):
@@ -12456,16 +12455,12 @@ class RetroArchInterface:
         local = (self.get_save_files() or {}).get(save_type, [])
         candidates = [f for f in local if f.get('name', '').startswith(base)]
         exact = [f for f in candidates if f.get('name') == tgt_name]
-        if exact:
+        if default_dir:
+            dest_dir = Path(default_dir)
+        elif exact:
             dest_dir = Path(exact[0]['path']).parent
         elif candidates:
             dest_dir = Path(candidates[0]['path']).parent
-        elif default_dir:
-            # No copy on disk to follow: the folder a sync would download to
-            # (AutoSyncManager._download_dir), which knows the game's content
-            # folder. The guess below can't, and in content mode it dropped
-            # the file in the save root, where RetroArch never reads it.
-            dest_dir = Path(default_dir)
         else:
             base_dir = (getattr(self, 'save_dirs', {}) or {}).get(save_type)
             if not base_dir:
@@ -12481,9 +12476,11 @@ class RetroArchInterface:
             if stem.lower().endswith('.state.auto'):
                 stem = stem[:-len('.state.auto')]
             stem = re.sub(r'\.state\d*$', '', stem)
-            existing = {f.get('name') for f in local}
+            existing = {p.name.casefold() if os.name == 'nt' else p.name
+                        for p in dest_dir.iterdir()} if dest_dir.is_dir() else set()
             n = 1
-            while f"{stem}.state{n}" in existing:
+            while any((name.casefold() if os.name == 'nt' else name) in existing
+                      for name in (f"{stem}.state{n}", f"{stem}.state{n}.png")):
                 n += 1
             tgt_name = f"{stem}.state{n}"
         return dest_dir, tgt_name
@@ -12528,11 +12525,12 @@ class RetroArchInterface:
                     return {'success': False, 'dest': str(dest), 'tgt_name': tgt_name,
                             'error': f'Failed to restore {save_type} id={save_id}'}
                 artifacts = {dest: staged.read_bytes()}
-                if (save_type == 'saves' and _platform_of(game) in ('psx', 'ps1', 'ps')
-                        and dest.exists() and dest.stat().st_size == 128 * 1024
-                        and staged.stat().st_size == 128 * 1024
-                        and dest.read_bytes() != artifacts[dest]):
-                    raise RuntimeError('Shared PS1 cards require game-aware sync, not raw version restore.')
+                if save_type == 'saves' and dest.exists():
+                    local = dest.read_bytes()
+                    if (len(local) == 128 * 1024
+                            and (_platform_of(game) in ('psx', 'ps1', 'ps') or local[:2] == b'MC')
+                            and local != artifacts[dest]):
+                        raise RuntimeError('Shared PS1 cards require game-aware sync, not raw version restore.')
                 if save_type == 'states':
                     data = romm_client.fetch_screenshot_bytes(entry, save_type)
                     if entry.get('screenshot') and data is None:
@@ -12541,7 +12539,8 @@ class RetroArchInterface:
                 # Recheck after network I/O: RetroArch may have started meanwhile.
                 if self.emulator_process_running():
                     raise RuntimeError('Close RetroArch before restoring a save or state version.')
-                retroarch_saves.replace_artifacts(artifacts, backup=not as_copy)
+                retroarch_saves.replace_artifacts(artifacts, backup=not as_copy,
+                                                 overwrite=not as_copy)
             _log(f"✅ Restored {save_type[:-1]} → {dest.name}")
             return {'success': True, 'dest': str(dest), 'tgt_name': tgt_name, 'error': None}
         except Exception as e:
@@ -17119,7 +17118,7 @@ class AutoSyncManager:
         if not save_convert.needs_conversion(save.get('file_name'), save.get('emulator'),
                                              platform, core) and not (
                 platform in ('psx', 'ps1', 'ps') and path.exists()
-                and path.stat().st_size == 128 * 1024 and tmp.stat().st_size == 128 * 1024):
+                and path.stat().st_size == 128 * 1024):
             return False
         unit = tmp.with_name(tmp.name + (Path(save.get('file_name') or '').suffix or '.bin'))
         os.replace(tmp, unit)
@@ -17225,14 +17224,6 @@ class AutoSyncManager:
         if written and not deferred:
             self.log(f"⬇️ {written} state(s) for {game.get('name') or stem} "
                      f"← {states.core}")
-        return True
-
-    @staticmethod
-    def _write_state_png(sync, shot_path, png):
-        shot = sync.api.download(shot_path)
-        if shot is None:
-            return False
-        retroarch_saves.replace_artifacts({png: shot})
         return True
 
     def run_negotiated_save_sync(self, conflict_resolver=None, trigger="", only_rom_id=None):
@@ -18360,6 +18351,15 @@ class AutoSyncManager:
         stem = self._local_save_stem(rom_id, server_file_name, game)
         return stem + Path(converted).suffix if stem is not None else None
 
+    def _local_state_name(self, rom_id, server_file_name, slot, game=None):
+        converted = self.retroarch.convert_to_retroarch_filename(
+            server_file_name, 'states', '/tmp', slot)
+        suffix = re.search(r'\.state(?:\d+|\.auto)?$', converted, re.IGNORECASE)
+        if suffix is None:
+            raise ValueError(f"Invalid RetroArch state filename: {converted}")
+        stem = self._local_save_stem(rom_id, converted[:suffix.start()] + '.srm', game)
+        return stem + suffix.group() if stem is not None else None
+
     def _upload_name(self, rom_id, path, slot):
         """The name a save is uploaded under, or None for its own.
 
@@ -18842,7 +18842,12 @@ class AutoSyncManager:
         `content_dir` is _content_dir_for_game(game), when the caller already
         has it. None when there is no save root or no core folder to use.
         """
-        local_core = core_name or (self._core_for_game(game) if game else None) or romm_emulator
+        core_name = core_name or (self._core_for_game(game) if game else None)
+        local_core = core_name or romm_emulator
+        if (save_type == 'states' and romm_emulator and local_core
+                and self.retroarch.get_retroarch_directory_name(romm_emulator)
+                != self.retroarch.get_retroarch_directory_name(local_core)):
+            raise ValueError(f"State core {romm_emulator} does not match local core {local_core}")
         effective = self._effective_dirs_for_game(game, local_core)
         if effective and effective.get(save_type):
             return effective[save_type]
@@ -19504,8 +19509,7 @@ class AutoSyncManager:
                                 try:
                                     convert = convert or (
                                         _platform_of(game) in ('psx', 'ps1', 'ps') and final_path.exists()
-                                        and final_path.stat().st_size == 128 * 1024
-                                        and temp_path.stat().st_size == 128 * 1024)
+                                        and final_path.stat().st_size == 128 * 1024)
                                     converted = convert and save_convert.convert_into_core(
                                         temp_path, final_path, _platform_of(game), target_core,
                                         game.get('local_path'), self.log)
@@ -19578,9 +19582,10 @@ class AutoSyncManager:
                         emulator_state_dir = self._download_dir(
                             'states', game, romm_emulator, core_name, _content_dir)
                         if emulator_state_dir:
-                            retroarch_filename = self.retroarch.convert_to_retroarch_filename(
-                                original_filename, 'states', emulator_state_dir, slot=state_slot
-                            )
+                            retroarch_filename = self._local_state_name(
+                                rom_id, original_filename, state_slot, game)
+                            if not retroarch_filename:
+                                raise ValueError('Choose the content member before restoring a state.')
                             final_path = emulator_state_dir / retroarch_filename
                             self.log(f"  [DEBUG] state final_path={final_path}")
 
@@ -19620,25 +19625,15 @@ class AutoSyncManager:
                                 conflicts_detected += 1
                             self.log(f"  ⏭️ {reason}")
                         else:
-                            # Create backup if overwriting
                             if final_path.exists():
                                 conflicts_detected += 1
-                                backup_path = final_path.with_suffix(final_path.suffix + '.backup')
-                                if backup_path.exists():
-                                    backup_path.unlink()
-                                final_path.rename(backup_path)
-                                self.log(f"  💾 Backed up existing state as {backup_path.name}")
-
-                            temp_path = emulator_state_dir / original_filename
                             self.log(f"  📥 {reason} - downloading: {original_filename} → {retroarch_filename}")
-
-                            device_id = self.settings.get('Device', 'device_id', '') or None
-
-                            fallback_url = latest_state.get('download_path')
-                            if self.romm_client.download_save_by_id(state_id, 'states', temp_path, device_id, fallback_url=fallback_url):
+                            result = self.retroarch.restore_save_version(
+                                self.romm_client, game, latest_state, 'states',
+                                local_name=retroarch_filename, default_dir=emulator_state_dir,
+                                log=self.log)
+                            if result['success']:
                                 try:
-                                    if temp_path != final_path:
-                                        temp_path.rename(final_path)
                                     downloads_successful += 1
                                     self.log(f"  ✅ State ready: {retroarch_filename}")
                                     # Record fingerprint so upload worker treats this as already-uploaded,
@@ -19656,49 +19651,10 @@ class AutoSyncManager:
                                         _auto_sync._save_upload_fingerprints()
                                     # Notification sent once at end of sync (see summary block below)
 
-                                    # Download screenshot if available
-                                    screenshot_filename = f"{final_path.name}.png"
-                                    screenshot_path = final_path.parent / screenshot_filename
-
-                                    screenshot_data = latest_state.get('screenshot')
-                                    if screenshot_data and isinstance(screenshot_data, dict):
-                                        screenshot_url = screenshot_data.get('download_path')
-                                        if screenshot_url:
-                                            try:
-                                                full_screenshot_url = urljoin(self.romm_client.base_url, screenshot_url)
-                                                screenshot_response = self.romm_client.session.get(full_screenshot_url, timeout=30)
-                                                if screenshot_response.status_code == 200:
-                                                    with open(screenshot_path, 'wb') as f:
-                                                        f.write(screenshot_response.content)
-                                                    self.log(f"  📸 Downloaded screenshot: {screenshot_filename}")
-                                            except Exception as e:
-                                                logging.debug(f"Failed to download screenshot: {e}")
-                                    else:
-                                        # Fallback: fetch state details for screenshot
-                                        try:
-                                            state_detail_id = latest_state.get('id')
-                                            if state_detail_id:
-                                                state_details_url = urljoin(self.romm_client.base_url, f'/api/states/{state_detail_id}')
-                                                state_response = self.romm_client.session.get(state_details_url, timeout=10)
-                                                if state_response.status_code == 200:
-                                                    state_details = state_response.json()
-                                                    screenshot_data = state_details.get('screenshot')
-                                                    if screenshot_data and isinstance(screenshot_data, dict):
-                                                        screenshot_url = screenshot_data.get('download_path')
-                                                        if screenshot_url:
-                                                            full_screenshot_url = urljoin(self.romm_client.base_url, screenshot_url)
-                                                            screenshot_response = self.romm_client.session.get(full_screenshot_url, timeout=30)
-                                                            if screenshot_response.status_code == 200:
-                                                                with open(screenshot_path, 'wb') as f:
-                                                                    f.write(screenshot_response.content)
-                                                                self.log(f"  📸 Downloaded screenshot: {screenshot_filename}")
-                                        except Exception as e:
-                                            logging.debug(f"Screenshot fetch error: {e}")
-
                                 except Exception as e:
                                     self.log(f"  ❌ Failed to process state: {e}")
                             else:
-                                self.log(f"  ❌ download_save_by_id failed for state {state_id}")
+                                self.log(f"  ❌ State {state_id} restore failed: {result['error']}")
 
             # Enhanced summary
             if downloads_attempted > 0:
@@ -19766,10 +19722,9 @@ class SaveFileHandler(FileSystemEventHandler):
         # Define file extensions to monitor
         if save_type == 'saves':
             self.extensions = {'.srm', '.sav', '.dsv', '.mcr', '.eep', '.fla', '.mpk', '.sra',
-                               '.ps2', '.mcd', '.raw', '.gci'}
+                               '.ps2', '.mcd', '.raw', '.gci', '.rtc'}
         elif save_type == 'states':
-            self.extensions = {'.state', '.state1', '.state2', '.state3', '.state4', 
-                             '.state5', '.state6', '.state7', '.state8', '.state9'}
+            self.extensions = {'.state'}
         else:
             self.extensions = set()
     
@@ -19788,9 +19743,9 @@ class SaveFileHandler(FileSystemEventHandler):
             # them and they only ever reached the server via the session-end sweep.
             if self.save_type == 'saves' and _is_vmu_save(path):
                 return True
-            # RetroArch auto-savestate is "<content>.state.auto"; Path.suffix is
-            # ".auto" so it won't match the numbered-slot set above — match by name.
-            if self.save_type == 'states' and path.name.lower().endswith('.state.auto'):
+            if self.save_type == 'states' and (
+                    re.fullmatch(r'\.state\d*', path.suffix.lower())
+                    or path.name.lower().endswith('.state.auto')):
                 return True
             return False
         except Exception:

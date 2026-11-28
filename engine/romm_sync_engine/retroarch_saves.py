@@ -4,7 +4,6 @@ import os
 import re
 import shutil
 import tempfile
-from contextlib import ExitStack
 from pathlib import Path
 
 
@@ -51,8 +50,8 @@ def effective_directories(config_file, content_path, core_name, defaults,
                           application_dir=None, session=None):
     """Resolve base -> core -> content-directory -> game -> session settings.
 
-    Missing/invalid explicit roots are refused rather than redirected to an
-    unrelated installation. Directory creation belongs to the restore caller.
+    Non-directory roots are refused rather than redirected to an unrelated
+    installation. Directory creation belongs to the restore caller.
     """
     config_file, content = Path(config_file), Path(content_path)
     values = read_config(config_file)
@@ -78,7 +77,7 @@ def effective_directories(config_file, content_path, core_name, defaults,
         if base is None:
             continue
         base = Path(base)
-        if raw and raw != 'default' and not base.is_dir():
+        if base.exists() and not base.is_dir():
             raise ValueError(f"RetroArch {key} is not a directory: {base}")
         if core_name:
             if values.get(f'sort_{token}_by_content_enable', 'false').lower() in ('true', '1'):
@@ -89,26 +88,30 @@ def effective_directories(config_file, content_path, core_name, defaults,
     return result
 
 
-def replace_artifacts(artifacts, backup=False):
+def replace_artifacts(artifacts, backup=False, overwrite=True):
     """Stage every byte before replacement; roll back a failed paired write.
 
     Each rename is atomic, but a state and its PNG are not a filesystem
     transaction. Recovery copies remain available if rollback itself fails.
-    None removes an obsolete artifact; migration callers request a backup.
+    None removes an obsolete artifact; overwrite=False exclusively creates
+    copies. Failed rollback retains the staging directories with originals.
     """
     destinations = [Path(p) for p in artifacts]
     if not destinations:
         return
     for dest in destinations:
         dest.parent.mkdir(parents=True, exist_ok=True)
-    with ExitStack() as stack:
-        folders, staged, originals, written = {}, {}, {}, []
+    folders, staged, originals, written = {}, {}, {}, []
+    keep_recovery = False
+    try:
         for i, (dest, data) in enumerate(zip(destinations, artifacts.values())):
             if dest.parent not in folders:
-                folders[dest.parent] = Path(stack.enter_context(
-                    tempfile.TemporaryDirectory(prefix='.ludo-restore-', dir=dest.parent)))
+                folders[dest.parent] = Path(tempfile.mkdtemp(
+                    prefix='.ludo-restore-', dir=dest.parent))
             stage = folders[dest.parent]
             if dest.exists():
+                if not overwrite:
+                    raise FileExistsError(f"Restore copy already exists: {dest}")
                 originals[dest] = stage / f'{i}.original'
                 shutil.copy2(dest, originals[dest])
             if data is not None:
@@ -117,29 +120,46 @@ def replace_artifacts(artifacts, backup=False):
                     f.write(data)
                     f.flush()
                     os.fsync(f.fileno())
+                if dest in originals:
+                    shutil.copymode(originals[dest], staged[dest])
         if backup:
             for dest, original in originals.items():
                 # Never overwrite a previous recovery copy.
-                with tempfile.NamedTemporaryFile(prefix=dest.name + '.local-',
+                with tempfile.NamedTemporaryFile(prefix=dest.name[:30] + '.local-',
                                                  dir=dest.parent, delete=False) as f:
                     recovery = Path(f.name)
                 shutil.copy2(original, recovery)
         try:
             for dest, data in zip(destinations, artifacts.values()):
                 if data is None:
+                    if not overwrite:
+                        continue
                     dest.unlink(missing_ok=True)
+                elif not overwrite:
+                    if os.name == 'nt':
+                        # Windows rename refuses an existing destination, even on FAT.
+                        os.rename(staged[dest], dest)
+                    else:
+                        os.link(staged[dest], dest)
                 else:
                     os.replace(staged[dest], dest)
                 written.append(dest)
-        except OSError:
+        except OSError as write_error:
+            failures = []
             for dest in reversed(written):
-                if dest in originals:
-                    try:
+                try:
+                    if dest in originals:
                         os.replace(originals[dest], dest)
-                    except OSError as error:
-                        recovery = dest.with_name(dest.name + '.restore-recovery')
-                        shutil.copy2(originals[dest], recovery)
-                        raise OSError(f"Restore rollback failed; recover {dest} from {recovery}") from error
-                else:
-                    dest.unlink(missing_ok=True)
+                    else:
+                        dest.unlink(missing_ok=True)
+                except OSError as error:
+                    failures.append(f"{dest}: {error}; original: {originals.get(dest)}")
+            if failures:
+                keep_recovery = True
+                raise OSError("Restore rollback failed; retained recovery directories "
+                              f"{list(folders.values())}: {'; '.join(failures)}") from write_error
             raise
+    finally:
+        if not keep_recovery:
+            for folder in folders.values():
+                shutil.rmtree(folder)
