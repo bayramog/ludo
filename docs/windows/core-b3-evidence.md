@@ -251,3 +251,28 @@ source-specific refusals, four state slots, and recovery. The new MAME fixture
 uses a `.zip` content stem and preserves a separate native NVRAM marker while
 writing frontend states and refusing NVRAM/card/diff/native-state requests.
 It does not execute a driver or substitute synthetic bytes for native acceptance.
+
+## Second-pass verification
+
+Final code commit: `0ddf0e4cea47df57c6f2b6eb3015e0d6d090363c`.
+macOS arm64, CPython 3.13.16 in the existing worktree `.venv`; no dependency
+installation was needed. No batch-owned desktop/UI files changed.
+
+| Exact command | Fresh result |
+| --- | --- |
+| `cd app && ../.venv/bin/pytest -q` | Passed: 718 tests, zero failures/skips, 135.20 seconds. |
+| `cd engine && PATH=$PWD/../.venv/bin:$PATH tests/run.sh` | Exit 1: 100 selected files, 94 passed, six inherited macOS groups failed; two documented native-library exclusions. Batch fixture passed all eight tests. |
+| `cd engine && PATH=$PWD/../.venv/bin:$PATH tests/run.sh core_b3 retroarch_roundtrips save_adapters` | Passed: three files, 62 unittest cases, no failures/skips/exclusions. |
+| `.venv/bin/python -m unittest discover -s scripts/tests -q` | Passed: 53 tests. Intentional negative-runner diagnostics are not suite failures. |
+| `.venv/bin/python -m compileall -q engine/romm_sync_engine/retroarch_saves.py engine/tests/test_core_b3_layouts.py` | Passed. |
+| `git diff win/integration-20261128..HEAD --check` | Passed. |
+
+The six remaining groups are `test_bios_readiness_sigil`,
+`test_dreamcast_sync`, `test_emulator_saves_process`,
+`test_play_sessions_linux_boot`, `test_switch_content_sigil` and
+`test_title_ids_sigil`. The same six failed in a read-only integration-worktree
+run at `d475caa` using its `.venv` and `PYTHONDONTWRITEBYTECODE=1`.
+All are inherited, outside batch ownership; no batch-caused failure remains.
+`test_save_convert` and `test_sigil_saves` are explicit native-library
+exclusions, not passed tests or hidden skips. Final local logs are retained in
+ignored `.venv/core-b3-second-{app,engine,runner}-final.log`.
