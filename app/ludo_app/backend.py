@@ -4334,6 +4334,59 @@ class LudoBackend:
             logging.error(f"delete_collection_roms error: {e}", exc_info=True)
             return False
 
+    async def get_installation_setup(self, roots=None):
+        """Inspect installation candidates without touching settings/frontends."""
+        import configparser
+        from .installation_setup import installation_setup
+        try:
+            if self._settings is None:
+                config = configparser.ConfigParser(interpolation=None)
+                read_settings(config, _paths.config_dir() / 'settings.ini')
+                selected = config.get('InstallationSetup', 'selected_root', fallback='')
+            else:
+                selected = self._settings.get('InstallationSetup', 'selected_root', '')
+            return await asyncio.to_thread(
+                installation_setup, [] if roots is None else roots,
+                selected, sys.platform == 'win32')
+        except configparser.Error:
+            logging.warning("Installation preview failed: invalid Ludo settings format")
+            return {'success': False, 'enabled': sys.platform == 'win32',
+                    'message': 'Could not read Ludo settings. Restore a valid settings backup and retry.'}
+        except (OSError, ValueError) as e:
+            logging.warning("Installation preview failed: %s", e)
+            return {'success': False, 'enabled': sys.platform == 'win32', 'message': str(e)}
+
+    async def select_installation_setup(self, root: str):
+        """Remember a reviewed diagnostic root, not an active emulator adapter."""
+        from .installation_setup import preview_installation
+        try:
+            if not isinstance(root, str):
+                raise ValueError('Choose an installation folder.')
+            preview = await asyncio.to_thread(preview_installation, root)
+            if preview['availability'] != 'available':
+                raise ValueError('Installation is incomplete or missing. '
+                                 'Review the paths and retry; existing settings are unchanged.')
+            settings = self._require_settings()
+            # Keep disk and the shared parser unchanged on a failed replace.
+            with SettingsManager._lock:
+                config = settings.config
+                had_section = config.has_section('InstallationSetup')
+                previous = config.get('InstallationSetup', 'selected_root', fallback=None)
+                try:
+                    settings.set('InstallationSetup', 'selected_root', preview['root'])
+                except OSError:
+                    if not had_section:
+                        config.remove_section('InstallationSetup')
+                    elif previous is None:
+                        config.remove_option('InstallationSetup', 'selected_root')
+                    else:
+                        config.set('InstallationSetup', 'selected_root', previous)
+                    raise
+            return {'success': True, 'selected_root': preview['root']}
+        except (OSError, ValueError, RuntimeError) as e:
+            logging.warning("Installation selection failed: %s", e)
+            return {'success': False, 'message': str(e)}
+
     async def get_config(self):
         """Get current RomM configuration (never returns the raw password)."""
         try:
