@@ -221,9 +221,6 @@ export const getUpdateChannel = callable<[], string>("get_update_channel");
 export const setUpdateChannel = callable<[string], string>("set_update_channel");
 export const checkForUpdate = callable<[string], any>("check_for_update");
 export const downloadUpdate = callable<[string, string?], any>("download_update");
-// Desktop-only: swaps the running AppImage. No-ops on Decky, which
-// updates through the loader instead.
-export const applyAppImageUpdate = callable<[string], any>("apply_appimage_update");
 export const applyUpdate = callable<[string], {
   success: boolean; message?: string; restart_required?: boolean;
   installer_started?: boolean; backup_path?: string; version?: string;

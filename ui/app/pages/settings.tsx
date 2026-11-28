@@ -916,10 +916,13 @@ export function SettingsPage() {
   };
 
   const applyCheckResult = (info: any, ch: string, checkedAt: number) => {
-    setUpdateInfo(info);
+    setUpdateInfo({ ...info, installerStarted: info?.installer_started,
+      restartRequired: info?.restart_required, backupPath: info?.backup_path });
     setLastChecked(checkedAt);
     if (!info?.success) {
       setStatusMsg({ kind: 'err', text: `Couldn't check for updates — ${info?.message ?? 'unknown error'}` });
+    } else if (info.installer_started || info.restart_required) {
+      setStatusMsg({ kind: 'ok', text: 'Update handed off — relaunch Ludo to confirm the version.' });
     } else if (!info.available) {
       setStatusMsg({ kind: 'ok', text: `Up to date — v${info.current} is the latest on ${ch}.` });
     } else {
@@ -976,6 +979,7 @@ export function SettingsPage() {
 
   const handleInstallUpdate = async () => {
     if (!updateInfo?.url) return;
+    _updCheckCache = null;
     setUpdating(true);
     setStatusMsg(null);
     setInstallPct(0);
@@ -1017,6 +1021,10 @@ export function SettingsPage() {
         setInstallPct(null);
         setUpdatePhase(null);
         setUpdating(false);
+        const pending = { ...updateInfo, available: false,
+          installer_started: applied.installer_started,
+          restart_required: applied.restart_required, backup_path: applied.backup_path };
+        _updCheckCache = { t: Date.now(), channel, info: pending };
         if (applied.installer_started) {
           setUpdateInfo({ ...updateInfo, available: false, installerStarted: true,
             backupPath: applied.backup_path });
@@ -1030,117 +1038,31 @@ export function SettingsPage() {
         return;
       }
 
-      // One-click install through the loader's WSRouter (window.DeckyBackend) —
-      // @decky/api's `call` namespaces routes to our own plugin, so it can't
-      // reach loader utilities/*. utilities/install_plugin only REGISTERS an
-      // install request and emits loader/add_plugin_install_prompt, which
-      // Decky's frontend turns into its own confirmation modal. The user already
-      // confirmed in OUR UI, so we suppress Decky's listener for that one event,
-      // catch the request_id ourselves, and confirm programmatically — no Decky
-      // modal. Progress/completion arrive as loader/plugin_download_* events.
-      try {
-        const backend = (window as any).DeckyBackend;
-        if (!backend?.call || !backend?.eventListeners?.get) throw new Error('DeckyBackend unavailable');
-        // The loader downloads the URL with its own (absent) credentials, so
-        // it can't fetch an asset that needs our release token. Fall through to
-        // the manual route below, which downloads through OUR backend.
-        if (!updateInfo.loader_url) throw new Error('asset requires authentication');
-
-        const PROMPT = 'loader/add_plugin_install_prompt';
-        const promptSet: Set<any> | undefined = backend.eventListeners.get(PROMPT);
-        const saved = promptSet ? Array.from(promptSet) : [];
-        promptSet?.clear();
-
-        let restored = false;
-        const restore = () => {
-          if (restored) return;
-          restored = true;
-          try {
-            backend.removeEventListener(PROMPT, onPrompt);
-            for (const l of saved) backend.addEventListener(PROMPT, l);
-            backend.removeEventListener('loader/plugin_download_info', onInfo);
-            backend.removeEventListener('loader/plugin_download_finish', onFinish);
-          } catch { /* ignore */ }
-        };
-
-        const onPrompt = (name: string, _version: string, request_id: string) => {
-          if (name !== 'Ludo') return;
-          // Put Decky's listeners back immediately — store installs must keep
-          // prompting normally; only OUR request skips the modal.
-          try {
-            backend.removeEventListener(PROMPT, onPrompt);
-            for (const l of saved) backend.addEventListener(PROMPT, l);
-          } catch { /* ignore */ }
-          backend.call('utilities/confirm_plugin_install', request_id).catch((e: any) => {
-            restore();
-            setUpdating(false);
-            setInstallPct(null);
-            setStatusMsg({ kind: 'err', text: `Install failed — ${String(e?.message ?? e)}` });
-          });
-        };
-        const onInfo = (percent: number) => {
-          if (typeof percent === 'number') setInstallPct(Math.max(0, Math.min(100, Math.round(percent))));
-        };
-        const onFinish = (name: string) => {
-          if (name !== 'Ludo') return;
-          restore();
-          setInstallPct(100);
-          toaster.toast({ title: `Updated to v${updateInfo.latest}`, body: '', duration: 5000 });
-          // Do NOT call loader/reload_plugin here: utilities/install_plugin
-          // ALREADY reloads us (its _install does stop() + import_plugin(), and
-          // import_plugin re-imports the frontend via the loader/import_plugin
-          // event). An extra reload stacked a 3× reload storm that left the UI
-          // orphaned at 100%. The loader's own single reload picks up the reopen
-          // breadcrumb set before the install call below.
-        };
-
-        backend.addEventListener(PROMPT, onPrompt);
-        backend.addEventListener('loader/plugin_download_info', onInfo);
-        backend.addEventListener('loader/plugin_download_finish', onFinish);
-        // Safety net: if no prompt/finish ever arrives, restore Decky's
-        // listeners and surface an error instead of hanging in "Installing…".
-        setTimeout(() => {
-          if (!restored) {
-            restore();
-            setUpdating(false);
-            setInstallPct(null);
-            setStatusMsg({ kind: 'err', text: 'Install timed out — try again or install from ZIP.' });
-          }
-        }, 90000);
-
-        // Set the reopen-home breadcrumb NOW, before install — the loader may
-        // tear the frontend down mid-install (import_plugin), so setting it in
-        // onFinish could be too late. Survives the reload (Chromium-origin
-        // localStorage); consumed once on the next startup.
-        try { localStorage.setItem(_LS_REOPEN_HOME, String(Date.now())); } catch { /* ignore */ }
-
-        await backend.call(
-          'utilities/install_plugin',
-          updateInfo.loader_url,
-          'Ludo',
-          updateInfo.latest,
-          '',
-        );
-        return; // stay in "Installing…" — the loader's install reloads us
-      } catch (loaderErr) {
-        console.warn('Loader install route unavailable, falling back to manual:', loaderErr);
-        // Clear the breadcrumb — no reload will happen on this path, so it must
-        // not hijack a later normal launch into reopening Home.
-        try { localStorage.removeItem(_LS_REOPEN_HOME); } catch { /* ignore */ }
-        setInstallPct(null);
+      const installed = await host.updates.installPlugin(updateInfo.loader_url, updateInfo.latest, {
+        beforeReload: () => {
+          try { localStorage.setItem(_LS_REOPEN_HOME, String(Date.now())); } catch { /* ignore */ }
+        },
+        progress: setInstallPct,
+      });
+      if (installed) {
+        setInstallPct(100);
+        toaster.toast({ title: `Updated to v${updateInfo.latest}`, body: '', duration: 5000 });
+        return;
       }
-
+      setInstallPct(null);
       // Fallback: download the zip ourselves and guide the user through Decky's
       // "Install plugin from ZIP" developer flow.
       const dl = await downloadUpdate(updateInfo.url, updateInfo.asset_name);
       if (!dl?.success) {
         setStatusMsg({ kind: 'err', text: `Download failed — ${dl?.message ?? 'unknown error'}` });
+        setUpdating(false);
         return;
       }
       setStatusMsg({ kind: 'ok', text: `v${updateInfo.latest} downloaded — install it via Decky ▸ gear ▸ Install plugin from ZIP.` });
       setUpdateInfo({ ...updateInfo, downloadedPath: dl.path });
       setUpdating(false);
     } catch (error) {
+      try { localStorage.removeItem(_LS_REOPEN_HOME); } catch { /* ignore */ }
       setStatusMsg({ kind: 'err', text: `Update failed — ${String(error)}` });
       setUpdating(false);
       setInstallPct(null);
@@ -1520,7 +1442,8 @@ export function SettingsPage() {
             progress={updating ? installPct : null}
             busy={checking || updating}
           />
-          {statusMsg && (updateInfo?.available || updateInfo?.installerStarted || updateInfo?.restartRequired) && (
+          {statusMsg && (statusMsg.kind === 'err' || updateInfo?.available
+            || updateInfo?.installerStarted || updateInfo?.restartRequired) && (
             <div style={{ fontSize: '12px', color: statusMsg.kind === 'err' ? V2.danger : V2.fgMuted }}>
               {statusMsg.text}
             </div>

@@ -1409,8 +1409,9 @@ export function startGamepad() {
       if (id === GamepadButtonId.CANCEL &&
           claimed && !consumeRootBackNoop()) playSound("back");
     } else {
+      const target = pressedTargets.get(id);
       pressedTargets.delete(id);
-      routeButton("up", id, false);
+      if (target) routeButton("up", id, false, undefined, target, document.activeElement !== target);
       if (id === GamepadButtonId.OK) {
         // Tap-activate on release (tile onActivate; native button click) — but
         // only for a press this layer actually saw. A release on its own is not
@@ -1466,6 +1467,18 @@ export function startGamepad() {
     for (const [id, target] of targets) routeButton("up", id, false, undefined, target, true);
     releaseArrow(null);
   }
+
+  document.addEventListener("focusout", (e) => {
+    for (const [id, target] of pressedTargets) {
+      if (target !== e.target) continue;
+      pressedTargets.delete(id);
+      if (id === GamepadButtonId.OK) {
+        okPressSeen = false;
+        okPressTarget = null;
+      }
+      routeButton("up", id, false, undefined, target, true);
+    }
+  }, true);
 
   // Where a keyboard cancel should start walking. Escape is advertised in the
   // footer legend whenever the LEGEND's target has a cancel handler, and that

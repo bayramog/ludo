@@ -29,9 +29,10 @@ jobs:
         run: |
           python -m pip install --only-binary=:all: --require-hashes -r scripts/windows-native-requirements.txt
       - name: Build and install engine package data
+        shell: bash
         run: |
           python -m pip wheel --no-deps ./engine -w sigil-build/wheels
-          python -m pip install --find-links sigil-build/wheels romm-sync-engine
+          python -m pip install sigil-build/wheels/*.whl
           python -m pip install -e "app[test]"
       - name: Installed Windows DLLs, hashes, versions and imports
         if: runner.os == 'Windows'
@@ -41,24 +42,30 @@ jobs:
       - name: NSZ ctypes regression on Linux
         if: runner.os == 'Linux'
         run: python engine/tests/test_switch_nsz.py
-      - name: Bundled Sigil disc and save contracts
-        run: |
-          python engine/tests/test_title_ids.py
-          python engine/tests/test_sigil_saves.py
-          python engine/tests/test_save_convert.py
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
         with:
           arch: x64
+      - name: Bundled Sigil disc and save contracts
+        run: python scripts/verify_native_contracts.py
       - name: Rebuild pinned Sigil and run upstream native tests
         if: runner.os == 'Windows'
         run: python scripts/build_windows_native.py
+      - name: Install and exercise rebuilt Sigil
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          python -m pip wheel --no-deps ./engine -w sigil-build/rebuilt-wheels
+          python -m pip install --force-reinstall --no-deps sigil-build/rebuilt-wheels/*.whl
+          python scripts/verify_windows_native.py
+          python scripts/verify_native_contracts.py
       - uses: actions/upload-artifact@v7
         if: runner.os == 'Windows'
         with:
           name: windows-x64-native-dependencies
           path: |
             sigil-build/wheels/*.whl
+            sigil-build/rebuilt-wheels/*.whl
             engine/romm_sync_engine/bin/windows-x86_64/
             scripts/windows-native-requirements.txt
             docs/windows/native-wheels.json

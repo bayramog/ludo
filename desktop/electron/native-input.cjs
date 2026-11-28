@@ -225,14 +225,11 @@ class PadReader {
   }
 
   close() {
-    // Release anything still held, or the UI keeps a phantom press after unplug.
-    for (const id of this.held) this.emit.button(id, false, this.node);
-    this.held.clear();
-    if (this.dir) { this.dir = null; this.emit.direction(null, this.node); }
-    // Drop the renderer's state for this node entirely. Releasing the held
-    // buttons above is not enough on its own: a node that disappears while the
-    // UI still carries its direction would leave that direction pinned forever.
+    if (this.fd === null) return;
+    // Removal must cancel the gesture before a release could activate the UI.
     this.emit.gone(this.node);
+    this.held.clear();
+    this.dir = null;
     try { fs.closeSync(this.fd); } catch { /* already gone */ }
     this.fd = null;
   }

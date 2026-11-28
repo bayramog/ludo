@@ -18,7 +18,7 @@ os.environ.update(HOME=_home.name, USERPROFILE=_home.name,
                   APPDATA=str(Path(_home.name) / 'roaming'),
                   LOCALAPPDATA=str(Path(_home.name) / 'local'))
 
-from romm_sync_engine import retroarch_saves
+from romm_sync_engine import retroarch_saves, save_adapters
 from romm_sync_engine.sync_core import AutoSyncManager, RetroArchInterface, RomMClient, SaveFileHandler
 from romm_sync_engine import save_channels, save_convert, sigil_saves
 
@@ -45,6 +45,7 @@ class RoundtripTests(unittest.TestCase):
         self.ra.get_retroarch_directory_name = lambda core: core
         self.ra.emulator_process_running = lambda: False
         self.manager = AutoSyncManager.__new__(AutoSyncManager)
+        self.manager.is_retroarch_running = lambda: False
         self.manager.retroarch = self.ra
         self.manager._launch_stems = {}
         self.manager.log = lambda *args: None
@@ -201,14 +202,14 @@ class RoundtripTests(unittest.TestCase):
                 raise OSError('simulated failed thumbnail replacement')
             return original_replace(src, target)
 
-        with patch.object(retroarch_saves.os, 'replace', side_effect=fail_png):
+        with patch.object(save_adapters.os, 'replace', side_effect=fail_png):
             with self.assertRaisesRegex(OSError, 'thumbnail'):
                 retroarch_saves.replace_artifacts({dest: b'new', png: b'new png'}, backup=True)
         self.assertEqual(dest.read_bytes(), b'old state')
         self.assertEqual(png.read_bytes(), b'old thumbnail')
         self.assertEqual([p.read_bytes() for p in self.states.glob('Game.state.auto.local-*')],
                          [b'old state'])
-        self.assertFalse(list(self.states.glob('.ludo-restore-*')))
+        self.assertFalse([p for p in self.states.glob('.ludo-restore-*') if p.is_dir()])
 
     def test_version_failed_download_and_running_guard(self):
         dest = self.states / 'Game.state'
@@ -302,8 +303,9 @@ class RoundtripTests(unittest.TestCase):
         sync = type('Sync', (), {'api': type('Api', (), {
             'save_content': lambda api, sid: b'foreign data'})()})()
         with patch.object(save_convert, 'convert_into_core', return_value=False):
-            with self.assertRaisesRegex(ValueError, 'conversion refused'):
-                self.manager._write_channel_download(sync, 1, local, out, self.game)
+            result = self.manager._write_channel_download(sync, 1, local, out, self.game)
+        self.assertEqual(result.kind, 'failed')
+        self.assertIn('conversion refused', result.reason)
         self.assertEqual(local.read_bytes(), b'local shared data')
         self.assertFalse(list(self.saves.glob('.ludo-convert-*')))
 
@@ -342,7 +344,7 @@ class RoundtripTests(unittest.TestCase):
                 raise PermissionError('sharing violation')
             return replace(src, dest)
 
-        with patch.object(retroarch_saves.os, 'replace', side_effect=fail_write_and_rollback):
+        with patch.object(save_adapters.os, 'replace', side_effect=fail_write_and_rollback):
             with self.assertRaisesRegex(OSError, 'retained recovery'):
                 retroarch_saves.replace_artifacts(dict.fromkeys(dests, b'new'))
         self.assertEqual(dests[0].read_bytes(), b'old 0')
@@ -381,7 +383,7 @@ class RoundtripTests(unittest.TestCase):
             fsync(fd)
             dest.write_bytes(b'concurrent state')
 
-        with patch.object(retroarch_saves.os, 'fsync', side_effect=concurrent_create):
+        with patch.object(save_adapters.os, 'fsync', side_effect=concurrent_create):
             with self.assertRaises(FileExistsError):
                 retroarch_saves.replace_artifacts({dest: b'copy'}, overwrite=False)
         self.assertEqual(dest.read_bytes(), b'concurrent state')
