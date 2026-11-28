@@ -18,6 +18,7 @@ ROOT = DESKTOP.parent
 PYTHON_VERSION = "3.13.7"
 PYTHON_URL = f"https://www.python.org/ftp/python/{PYTHON_VERSION}/python-{PYTHON_VERSION}-embed-amd64.zip"
 PYTHON_SHA256 = "f6cca216a359be84797cabb54149ce5e062afb16cc7567eb7fc51cacb2d86b65"
+RENDERER_PACKAGES = ("@fontsource-variable/inter", "react", "react-dom", "react-icons", "pdfjs-dist", "scheduler")
 
 
 def sha256(file):
@@ -52,12 +53,30 @@ def stage_sources(runtime):
     shutil.copytree(DESKTOP / "dist", source / "dist")
 
 
+def renderer_notices(notices):
+    lock = json.loads((DESKTOP / "package-lock.json").read_text())
+    packages = []
+    for name in RENDERER_PACKAGES:
+        dependency = lock["packages"][f"node_modules/{name}"]
+        license = DESKTOP / "node_modules" / name / "LICENSE"
+        if not license.is_file():
+            raise RuntimeError(f"No redistribution license found for renderer package {name}")
+        destination = notices / "renderer-packages" / name / "LICENSE"
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(license, destination)
+        packages.append({"name": name, "version": dependency["version"],
+                         "source": dependency["resolved"], "integrity": dependency["integrity"],
+                         "license": destination.relative_to(notices).as_posix()})
+    return packages
+
+
 def write_notices(runtime, version, commit):
     notices = runtime / "notices"
     notices.mkdir()
     shutil.copy2(ROOT / "LICENSE", notices / "Ludo-LICENSE")
     shutil.copy2(runtime / "python" / "LICENSE.txt", notices / "Python-LICENSE.txt")
     shutil.copy2(DESKTOP / "tools" / "windows-requirements.txt", notices / "windows-requirements.txt")
+    renderer = renderer_notices(notices)
     distributions = []
     site = runtime / "python" / "Lib" / "site-packages"
     for dist in sorted(importlib.metadata.distributions(path=[str(site)]), key=lambda d: d.metadata["Name"]):
@@ -83,7 +102,7 @@ def write_notices(runtime, version, commit):
         "version": version, "tag": f"v{version}", "commit": commit, "target": "windows-x64",
         "python": {"version": PYTHON_VERSION, "url": PYTHON_URL, "sha256": PYTHON_SHA256},
         "electron": json.loads((DESKTOP / "package-lock.json").read_text())["packages"]["node_modules/electron"]["version"],
-        "packages": distributions, "files": files,
+        "packages": distributions, "renderer_packages": renderer, "files": files,
         "native_dependency_gate": "F1-04: Windows Sigil/NSZ acceptance remains open; no Linux .so is shipped.",
     }
     (notices / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")

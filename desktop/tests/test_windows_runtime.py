@@ -62,7 +62,8 @@ class RuntimeTests(unittest.TestCase):
             (info / "METADATA").write_text("Name: fixture\nVersion: 1.2\n")
             (info / "LICENSE.rst").write_text("Fixture redistribution notice")
             (info / "RECORD").write_text("fixture-1.2.dist-info/LICENSE.rst,,\n")
-            runtime.write_notices(target, "1.2.3", "fixture-commit")
+            with patch.object(runtime, "RENDERER_PACKAGES", ()):
+                runtime.write_notices(target, "1.2.3", "fixture-commit")
             notices = target / "notices"
             payload = json.loads((notices / "provenance.json").read_text())
             self.assertEqual(payload["packages"][0]["licenses"],
@@ -84,7 +85,34 @@ class RuntimeTests(unittest.TestCase):
             (info / "METADATA").write_text("Name: fixture\nVersion: 1.2\n")
             (info / "RECORD").write_text("")
             with self.assertRaisesRegex(RuntimeError, "No redistribution license"):
-                runtime.write_notices(target, "1.2.3", "fixture-commit")
+                with patch.object(runtime, "RENDERER_PACKAGES", ()):
+                    runtime.write_notices(target, "1.2.3", "fixture-commit")
+
+    def test_renderer_notices_include_locked_source_integrity_and_license(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            desktop = Path(tmp)
+            package = desktop / "node_modules" / "fixture"
+            package.mkdir(parents=True)
+            (package / "LICENSE").write_text("Renderer license fixture")
+            metadata = {"version": "1.2", "resolved": "https://example.invalid/fixture",
+                        "integrity": "sha512-fixture"}
+            (desktop / "package-lock.json").write_text(json.dumps({"packages": {"node_modules/fixture": metadata}}))
+            with patch.object(runtime, "DESKTOP", desktop), patch.object(runtime, "RENDERER_PACKAGES", ("fixture",)):
+                result = runtime.renderer_notices(desktop / "notices")
+            self.assertEqual(result[0]["integrity"], "sha512-fixture")
+            self.assertEqual(result[0]["source"], "https://example.invalid/fixture")
+            self.assertEqual((desktop / "notices" / result[0]["license"]).read_text(),
+                             "Renderer license fixture")
+
+    def test_missing_renderer_license_fails_the_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            desktop = Path(tmp)
+            metadata = {"version": "1.2", "resolved": "https://example.invalid/fixture",
+                        "integrity": "sha512-fixture"}
+            (desktop / "package-lock.json").write_text(json.dumps({"packages": {"node_modules/fixture": metadata}}))
+            with patch.object(runtime, "DESKTOP", desktop), patch.object(runtime, "RENDERER_PACKAGES", ("fixture",)):
+                with self.assertRaisesRegex(RuntimeError, "renderer package fixture"):
+                    runtime.renderer_notices(desktop / "notices")
 
 
 if __name__ == "__main__":
