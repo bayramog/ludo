@@ -165,18 +165,26 @@ def test_withdrawing_release_restores_previous_updater_candidate(monkeypatch):
         assert backend.select_release("beta", suffix) is previous
 
 
+@pytest.mark.parametrize("separator", ["/", "\\"], ids=["posix", "windows"])
 @pytest.mark.parametrize("path", [
     "../escape", "/absolute", "C:/drive", "//server/share/file",
     "Ludo\\backslash", "Ludo/CON.txt", "Ludo/trailing.", "Ludo/trailing ",
     "Ludo/file:stream", "Ludo/./file", "Ludo//file",
     "ludo/LUDO.EXE", "Ludo/resources", "Ludo/control\x01",
 ])
-def test_windows_archive_rejects_unsafe_or_colliding_paths(assets, path):
+def test_windows_archive_rejects_unsafe_or_colliding_paths(assets, path, separator, monkeypatch):
     archive_path = assets / f"Ludo-v{VERSION}-win-x64-portable.zip"
-    with zipfile.ZipFile(archive_path, "a") as archive:
-        archive.writestr(path, b"invalid")
-    with pytest.raises(ValueError, match="Windows ZIP"):
-        contract.verify_assets(assets, VERSION, COMMIT)
+    with monkeypatch.context() as patch:
+        patch.setattr(zipfile.os, "sep", separator)
+        entry = zipfile.ZipInfo(path)
+        # Preserve malformed member names that the Windows ZIP writer normalizes.
+        entry.filename = entry.orig_filename
+        with zipfile.ZipFile(archive_path, "a") as archive:
+            archive.writestr(entry, b"invalid")
+        with zipfile.ZipFile(archive_path) as archive:
+            assert archive.infolist()[-1].orig_filename == path
+        with pytest.raises(ValueError, match="Windows ZIP"):
+            contract.verify_assets(assets, VERSION, COMMIT)
 
 
 @pytest.mark.parametrize("problem", ["missing-exe", "x86", "bad-pe", "missing-asar", "symlink"])
