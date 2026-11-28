@@ -25,10 +25,11 @@ The current fork dev merge has ordered parents
 `99d4252e40d77f0a3d877c8af67eeecd5accaf9b` (fork/upstream sync) and
 `babccc3ffcb266bac20deb6602b0b4bc6c202732` (paths/settings).
 The current integration base has ordered parents current fork dev and current
-upstream dev. The offline verifier checks both current merges and uses
-`git merge-base --is-ancestor <sha> HEAD` to require the original fork, beta.33,
-current fork/upstream and current baseline histories. No squash/reset replaces
-either lineage.
+upstream dev. The offline verifier requires both current merge records, ties
+their identities/parents to the named sources, and uses
+`git merge-base --is-ancestor <sha> HEAD` for every named source and historical
+source parent. These requirements are derived, not an independently editable
+allowlist. No squash/reset replaces either lineage.
 
 ## Assessment against earlier work
 
@@ -45,7 +46,10 @@ F0-01 requires no UI, backend, engine or shell behavior change, nor a new runtim
 simulation. Its new automation checks tracking integrity and ancestry, retaining
 the existing runtime CI without changing the release workflow.
 
-## Local verification and known failures
+## First-pass verification and known failures
+
+The results in this section were recorded by the first agent before review.
+The second-pass commands and results below supersede them.
 
 Host: macOS 27.2.1 arm64; Python 3.13.16 in this worktree's `.venv`;
 pytest 9.2.0; Node 26.13.0; npm 11.20.0; Electron package 42.11.16;
@@ -59,16 +63,17 @@ and `cd desktop && npm ci`. The local editable packages select this worktree.
 The shared unmodified-base log at `_logs/baseline.log` reports 257 backend
 passes and the same six failing engine files out of 80. Its `engine rc=0` line
 contradicts the failure summary; this change reports the actual runner exit 1,
-not that success-shaped wrapper result. Desktop base typecheck/build passed;
-the base desktop test summary was not yet available when inspected.
+not that success-shaped wrapper result. Desktop base typecheck/build passed.
+The base desktop test rerun finished after the first agent's inspection; the
+second agent read its final summary: 116 tests, 0 failures, 0 skips, exit 0.
 
-| Required command | Current result |
+| Required command | First-pass result |
 | --- | --- |
 | `cd app && ../.venv/bin/pytest -q` | 257 passed, 0 failed, 143.90 seconds |
 | `cd engine && PATH=$PWD/../.venv/bin:$PATH tests/run.sh` | 74 script files passed, 6 failed, exit 1; matches base |
 | `cd desktop && npm run typecheck` | Passed |
 | `cd desktop && npm run build` | Passed; existing large-chunk warning |
-| `cd desktop && npm test` | 116 passed, 0 failed/cancelled/skipped, 375.58 seconds; worktree-local Chromium |
+| `cd desktop && PLAYWRIGHT_BROWSERS_PATH=$PWD/../.verification/browsers npm test` | 116 passed, 0 failed/cancelled/skipped, 375.58 seconds; worktree-local Chromium |
 | `.venv/bin/python scripts/windows/verify-tracking.py` | Passed: 242 work issues, one epic, six milestones, 577 dependency edges, current merge ancestry |
 | `.venv/bin/python -m unittest discover -s scripts/windows -p test_tracking.py -v` | 10 passed, 0 failed |
 
@@ -95,3 +100,36 @@ Windows CI jobs are committed but not dispatched/read back in this task.
 Real Windows 11 clean-user startup, packaged artifacts, emulator round trips,
 Linux desktop and Decky device regressions remain live program evidence, not
 F0-01 support claims.
+
+## Second-pass verification
+
+Executed 2026-11-28, with the final public GET read-back at approximately
+07:16 UTC. The host and package versions above were confirmed again. Direct
+imports resolve `ludo_app` and `romm_sync_engine` to this worktree's `app/` and
+`engine/`, not another checkout. Existing `.venv` and `desktop/node_modules`
+were reused; no dependency installation was needed.
+
+| Executed command | Fresh result |
+| --- | --- |
+| `cd app && ../.venv/bin/pytest -q` | PASS: 257 passed, 152.44 seconds |
+| `cd engine && PATH=$PWD/../.venv/bin:$PATH tests/run.sh` | FAIL, exit 1: 74/80 files passed; exactly the six baseline failures listed above |
+| `cd desktop && npm run typecheck && npm run build && npm test` | PASS: typecheck/build; 116 tests passed, 0 failed/cancelled/skipped, 362.97 seconds; default cached Chromium |
+| `.venv/bin/python -m unittest discover -s scripts/windows -p test_tracking.py -v` | PASS: 24 tests, 0 failures/skips; real Git ancestry plus CRLF read-back regression cases |
+| `.venv/bin/python scripts/windows/verify-tracking.py` | PASS: 242 issues, one epic, six milestones, 577 acyclic body-graph edges, exact merge parents and derived source ancestry |
+| `.venv/bin/python scripts/windows/verify-tracking.py --github-readback` | PASS: Issues enabled; all 242 returned issue titles/links/milestones, epic coverage, six milestones and 577 documented dependency links match. Native GitHub summaries report 0 blockers, not 577 native relationships |
+| `ruby -e 'require "yaml"; YAML.load_file(".github/workflows/windows-tracking.yml"); puts "Workflow YAML syntax passed"'` | PASS: workflow YAML syntax |
+| `git diff --check` | PASS |
+
+The GET-only read-back does not use credentials, dispatch workflows or modify
+GitHub. Separate public GET probes of
+`/repos/bayramog/ludo/issues/3/dependencies/blocked_by` and
+`/repos/bayramog/ludo/issues/4/dependencies/blocked_by` returned empty arrays;
+both issue bodies name #2 as a dependency. Native relationships cannot be
+repaired under the no-network-writes restriction, and are not inferred from
+the documented graph. The archived catalog and receipts were byte-compared
+with `git show b314fd1462d47ff3f39bb87d2540d0ce29752f65:docs/windows/<file>`;
+both are unchanged.
+
+No runtime/UI/Decky code changed, so additional Decky checks were not required.
+No live Windows, Linux desktop or Decky device evidence was produced. Remote
+publication, native CI execution and F0-03 remain unperformed/undecided.

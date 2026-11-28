@@ -35,22 +35,35 @@ These files are ported unchanged from `feat/windows-baseline` at
 titles/bodies/milestones were read back after publication. They are historical
 receipts, not a fresh GitHub read. In particular, the receipt maps phase IDs to
 milestones; it does not independently contain each issue's returned milestone.
-The catalog records the intended assignments. Current remote state and native
-GitHub dependency relationships still require read-back; offline checks cannot
-establish either. No GitHub operation was performed for this change.
+The catalog records the intended assignments; offline checks cannot establish
+current remote state. The second-pass public HTTP GET read-back confirmed Issues
+enablement, all returned issue titles/links/milestone assignments, epic coverage
+and all 577 dependency links in issue bodies on 2026-11-28. Native GitHub
+dependency summaries report zero blockers; Markdown links are not native
+dependency relationships. No remote writes or `gh` commands were performed.
 
 Run from the repository root:
 
 ```bash
 .venv/bin/python scripts/windows/verify-tracking.py
 .venv/bin/python -m unittest discover -s scripts/windows -p test_tracking.py -v
+# Optional public HTTP GET read-back; never writes to GitHub or uses credentials.
+.venv/bin/python scripts/windows/verify-tracking.py --github-readback
 ```
 
-The standard-library verifier checks complete receipt coverage, fork-only issue
-and milestone links, dependency/body consistency, acyclicity, exact merge
-parents and preserved ancestry. `windows-tracking.yml` runs these same checks
-with full Git history on Ubuntu and Windows. It does not run a GitHub API check
-or certify Windows desktop support. The existing `windows-paths.yml` and
+The standard-library verifier requires all 242 archived work issues, complete
+receipt coverage, positive integer issue/milestone numbers, fork-only links,
+dependency/body consistency and acyclicity. It ties named fork/upstream sources
+to the exact merge parents and derives required ancestry from those records;
+deleting a separate ancestry list cannot disable the check. Its Git tests use
+real temporary repositories, including a Unicode/spaced checkout path.
+`windows-tracking.yml` runs the offline checks
+with full Git history on Ubuntu and Windows. The optional read-back also checks
+the returned milestone assignments and issue-body graph, accepting CRLF bodies
+and rejecting PRs as issue receipts. API errors fail visibly; the native
+dependency summary is reported separately, not certified as an equivalent graph.
+CI does not run the optional GitHub API check or certify Windows desktop
+support. The existing `windows-paths.yml` and
 `process-locks.yml` retain their native Windows/Linux Python 3.11/3.13 contracts;
 full portable suites belong to #11, not F0-01.
 
