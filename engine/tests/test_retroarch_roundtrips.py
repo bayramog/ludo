@@ -82,7 +82,9 @@ class CoreFileTests(unittest.TestCase):
                                          ('slot42', '.state42'), ('auto', '.state.auto')):
                         capability = retroarch_saves.core_file_capability(
                             row['core'], system, 'state', 'retroarch-state')
-                        if row['states'] is not True:
+                        supported = (row['states'] is True
+                                     or isinstance(row['states'], list) and system in row['states'])
+                        if not supported:
                             self.assertNotEqual(capability.state, 'available')
                             with self.assertRaises(NotImplementedError):
                                 self.adapter(row['core'], system, 'state', slot, 'retroarch-state')

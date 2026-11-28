@@ -12,6 +12,17 @@ from .save_adapters import FileSaveAdapter, portable_member, require_idle
 # Source/format evidence is recorded in docs/windows/status/core-b2-evidence.md.
 # These are opt-in file contracts, not installed-core or cross-OS support claims.
 CORE_FILE_POLICIES = {
+    'fbalpha2012': ('FB Alpha 2012', ('cave', 'cps1', 'cps2', 'cps3', 'fbneo'), (), True),
+    'fbalpha2012_cps1': ('FB Alpha 2012 CPS-1', ('cps1',), (), True),
+    'fbalpha2012_cps2': ('FB Alpha 2012 CPS-2', ('cps2',), (), True),
+    'fbalpha2012_cps3': ('FB Alpha 2012 CPS-3', ('cps3',), (), True),
+    'fbalpha2012_neogeo': ('FB Alpha 2012 Neo Geo', ('fbneo', 'neogeo'), (), True),
+    'fbneo': ('FinalBurn Neo',
+              ('cave', 'colecovision', 'cps1', 'cps2', 'cps3', 'fbneo', 'gamegear',
+               'mastersystem', 'megadrive', 'msx1', 'msx2', 'msx2+', 'msxturbor',
+               'neogeo', 'neogeocd', 'pcengine', 'pcenginecd', 'supergrafx', 'zx81',
+               'zxspectrum'), (),
+              ('cave', 'cps1', 'cps2', 'cps3', 'fbneo', 'neogeo')),
     'fceumm': ('FCEUmm', ('fds', 'nes'), ('srm',), True),
     'gambatte': ('Gambatte', ('gb', 'gbc'), ('srm', 'rtc'), True),
     'gpsp': ('gpSP', ('gba',), ('srm',), True),
@@ -26,8 +37,8 @@ def core_file_capability(core, system, kind, format):
     if kind == 'state':
         if format != 'retroarch-state':
             return Capability('unsupported', 'automated', 'Unknown state format')
-        if policy[3] is None:
-            return Capability(reason='Native state capability has not been established')
+        if policy[3] is None or (isinstance(policy[3], tuple) and system not in policy[3]):
+            return Capability(reason='Native state or subsystem filename contract has not been established')
         if not policy[3]:
             return Capability('unsupported', 'automated',
                               'Researched core has no frontend savestate support')

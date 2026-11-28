@@ -1,4 +1,11 @@
 {
+  "45": {"core": "fbalpha", "systems": ["cave", "cps1", "cps2", "cps3", "fbneo", "neogeo"], "saves": [], "states": null},
+  "46": {"core": "fbalpha2012", "systems": ["cave", "cps1", "cps2", "cps3", "fbneo"], "saves": [], "states": true},
+  "47": {"core": "fbalpha2012_cps1", "systems": ["cps1"], "saves": [], "states": true},
+  "48": {"core": "fbalpha2012_cps2", "systems": ["cps2"], "saves": [], "states": true},
+  "49": {"core": "fbalpha2012_cps3", "systems": ["cps3"], "saves": [], "states": true},
+  "50": {"core": "fbalpha2012_neogeo", "systems": ["fbneo", "neogeo"], "saves": [], "states": true},
+  "51": {"core": "fbneo", "systems": ["cave", "colecovision", "cps1", "cps2", "cps3", "fbneo", "gamegear", "mastersystem", "megadrive", "msx1", "msx2", "msx2+", "msxturbor", "neogeo", "neogeocd", "pcengine", "pcenginecd", "supergrafx", "zx81", "zxspectrum"], "saves": [], "states": ["cave", "cps1", "cps2", "cps3", "fbneo", "neogeo"]},
   "52": {"core": "fceumm", "systems": ["fds", "nes"], "saves": ["srm"], "states": true},
   "59": {"core": "gambatte", "systems": ["gb", "gbc"], "saves": ["srm", "rtc"], "states": true},
   "67": {"core": "gpsp", "systems": ["gba"], "saves": ["srm"], "states": true}
