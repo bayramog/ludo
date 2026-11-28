@@ -110,7 +110,8 @@ def core_artifact_name(core, system, content, kind, slot, format, core_options=N
 
 
 def core_file_adapter(profile, context, identity, config_file, *,
-                      application_dir, session=None, core_options=None, writing=lambda: False):
+                      application_dir, session=None, core_options=None,
+                      exclusive=False, writing=lambda: False):
     """Bind an evidenced file to existing installation/launch/save contracts.
 
     The caller supplies the generated config and resolved launch member, never
@@ -121,6 +122,12 @@ def core_file_adapter(profile, context, identity, config_file, *,
             or identity.installation_id != profile.id
             or identity.runtime != profile.runtime or identity.core != context.core):
         raise ValueError('Artifact does not match the selected installation/runtime')
+    root = Path(profile.root).resolve()
+    if (not Path(config_file).is_file()
+            or not Path(config_file).resolve().is_relative_to(root)
+            or application_dir is None or not Path(application_dir).is_dir()
+            or not Path(application_dir).resolve().is_relative_to(root)):
+        raise ValueError('Generated config and application directory must belong to the selected installation')
     content = Path(context.rom)
     if not content.is_file():
         raise ValueError('Resolved launch content must be a file')
@@ -138,7 +145,7 @@ def core_file_adapter(profile, context, identity, config_file, *,
         {'saves': Path(profile.saves), 'states': Path(profile.states)},
         application_dir=application_dir, session=session)
     root = directories['saves' if identity.kind == 'save' else 'states']
-    return FileSaveAdapter(identity, root / filename, writing, exclusive=True)
+    return FileSaveAdapter(identity, root / filename, writing, exclusive=exclusive)
 
 
 def read_config(path, seen=()):

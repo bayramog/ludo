@@ -58,7 +58,7 @@ class CoreFileTests(unittest.TestCase):
             'retroarch', 'fixture-1', core, 'fixture-1', kind, slot, format, 'windows')
         return retroarch_saves.core_file_adapter(
             self.profile, context, identity, self.cfg, application_dir=self.root,
-            core_options=core_options)
+            core_options=core_options, exclusive=True)
 
     def test_every_manifest_variant_and_file_component(self):
         for issue, row in self.fixture.items():
@@ -150,6 +150,65 @@ class CoreFileTests(unittest.TestCase):
             retroarch_saves.core_file_adapter(
                 self.profile, context, replace(adapter.identity, member='gb/Other.rom'),
                 self.cfg, application_dir=self.root)
+        with self.assertRaisesRegex(ValueError, 'format-aware'):
+            retroarch_saves.core_file_adapter(
+                self.profile, context, adapter.identity, self.cfg, application_dir=self.root)
+        foreign = self.root / 'other-install'
+        foreign.mkdir()
+        other_cfg = foreign / 'retroarch.cfg'
+        other_cfg.write_text(self.cfg.read_text(), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'selected installation'):
+            retroarch_saves.core_file_adapter(
+                replace(self.profile, root=str(foreign)), context, adapter.identity,
+                self.cfg, application_dir=self.root, exclusive=True)
+
+    def test_system_generated_roots_and_session_relocation_for_every_variant(self):
+        for row in self.fixture.values():
+            for system in row['systems']:
+                with self.subTest(core=row['core'], system=system):
+                    policy = retroarch_saves.CORE_FILE_POLICIES.get(row['core'])
+                    if policy is None:
+                        self.assertEqual(retroarch_saves.core_file_capability(
+                            row['core'], system, 'state', 'retroarch-state').state, 'unknown')
+                        continue
+                    self.cfg.write_text(
+                        f'savefile_directory = ":/saves/{system}"\n'
+                        f'savestate_directory = ":/saves/{system}/libretro.{row["core"]}"\n'
+                        'sort_savefiles_enable = "false"\n', encoding='utf-8')
+                    content = self.roms / system / 'Game (USA).rom'
+                    roots = retroarch_saves.effective_directories(
+                        self.cfg, content, policy[0], {}, self.root)
+                    self.assertEqual(roots, {
+                        'saves': self.saves / system,
+                        'states': self.saves / system / f'libretro.{row["core"]}'})
+                    relocated = self.root / 'configured-external' / system
+                    roots = retroarch_saves.effective_directories(
+                        self.cfg, content, policy[0], {}, self.root,
+                        {'savefile_directory': str(relocated),
+                         'savestate_directory': str(relocated / 'states')})
+                    self.assertEqual(roots['saves'], relocated)
+                    self.assertEqual(roots['states'], relocated / 'states')
+                    self.assertFalse(relocated.exists())
+
+    def test_failed_write_and_running_owner_preserve_original(self):
+        adapter = self.adapter('gambatte', 'gb', 'save', 'rtc', 'rtc')
+        adapter.path.parent.mkdir(parents=True)
+        adapter.path.write_bytes(b'uploaded clock')
+        archive = self.root / 'clock.zip'
+        adapter.pack(archive)
+        adapter.path.write_bytes(b'local clock')
+        adapter.writing = lambda: True
+        with self.assertRaisesRegex(RuntimeError, 'running'):
+            adapter.restore(archive)
+        adapter.writing = lambda: False
+        with patch('romm_sync_engine.save_adapters.os.replace',
+                   side_effect=OSError('fixture sharing violation')):
+            with self.assertRaisesRegex(OSError, 'sharing violation'):
+                adapter.restore(archive)
+        self.assertEqual(adapter.path.read_bytes(), b'local clock')
+        backups = list(adapter.path.parent.glob(adapter.path.name + '.backup-*'))
+        self.assertEqual([p.read_bytes() for p in backups], [b'local clock'])
+        self.assertFalse(list(adapter.path.parent.glob('.ludo-save-*.part')))
 
     def test_each_core_uses_generated_and_game_override_roots(self):
         for row in self.fixture.values():

@@ -61,6 +61,14 @@ open. Synthetic roots test configuration behavior, not an executed launcher.
 Relative paths retain the existing caller-CWD semantics; production Windows
 launch-CWD capture and native drive/UNC access remain open.
 
+The base config and application directory must belong to the selected root.
+Known explicit external override destinations are still resolved, not
+redirected into another installation. The caller must explicitly attest
+exclusive file ownership using the existing adapter's `exclusive` contract;
+matching a content stem alone does not prove that two ROMs with identical
+names do not collide. The default refuses construction. Production RomM
+mapping, collision detection and launch-context wiring remain open.
+
 ## Authoritative research pins
 
 | Source | Reviewed revision / relevant evidence |
@@ -94,6 +102,10 @@ overrides, combined sorting, no discovery writes, member/version/OS refusal
 and invalid slots have additional focused checks. Existing F3-02 fixtures
 cover failed paired writes, backup preservation, rollback, running owners,
 compressed bytes and slot-copy collisions.
+Additional batch fixtures cover generated system/state-manager-shaped roots
+and explicit session relocation for every researched variant, plus RTC
+running-owner and failed-write backup preservation. Generated-shaped fixtures
+are not claims that the reviewed later launcher matches the 8.3.1 binary.
 
 Close the owner before restore. Preserve the original and recovery copies;
 restore a selected `.backup-*` or `.local-*` file only after confirming its
@@ -105,6 +117,30 @@ emulator remain live requirements.
 
 Batch verification and commit IDs are recorded in the external
 `_logs/core-b2.result.md`; no fixture result closes a live acceptance item.
+
+## Local verification
+
+CPython 3.13.16, macOS arm64 (Darwin 27.2.0), 2026-11-28.
+
+| Command / check | Result |
+| --- | --- |
+| `python3.13 -m venv .venv && .venv/bin/pip install -e engine && .venv/bin/pip install -e 'app[test]'` | Passed; pip output was quiet |
+| `.venv/bin/python engine/tests/test_retroarch_roundtrips.py CoreFileTests` | Passed: 6 test methods, all 25 issues / 72 variants, including intentional unsupported/unknown cases |
+| Brief/fixture/status audit | Passed: exact ordered manifest lists and five acceptance rows for each issue |
+| `cd app && ../.venv/bin/pytest -q` | Failed: 29 failed, 622 passed, 3 skipped; application/update/profile/release integration failures in unchanged code |
+| `cd engine && PATH=$PWD/../.venv/bin:$PATH tests/run.sh` | Blocked before execution: nine existing files are unclassified in `scripts/test-platforms.json` |
+| Supplemental all-script execution using existing `scripts/test_support.run_child` and its isolated fixture environment | 86 passed, 15 failed, 101 scripts; no exclusions or hidden skips; not a replacement claim that `tests/run.sh` passed |
+| Final full `test_retroarch_roundtrips.py` | 34 methods executed; 6 failure assertions and 2 errors in unchanged original cases; all 6 added methods passed |
+| Original pre-batch RetroArch test source executed in memory against unchanged resolver/sync functions | Same 6 failure assertions and 2 errors across 28 original methods; reproduced without modifying any worktree |
+| `git diff --check` | Passed |
+
+The reported integration result file was absent at task start. The current
+integrated suite differs from the supplied historical six-failure baseline:
+it has 101 engine scripts, split native/process tests and an incomplete runner
+inventory. No unrelated runner, updater, application or lifecycle code was
+repaired or bypassed in committed code. No desktop/UI files changed, so npm
+checks were not required. This batch remains partial because of these existing
+verification blockers and all outstanding Windows/core/version evidence.
 
 [manifest]: https://github.com/RetroBat-Official/retrobat/blob/8.3.1/system/templates/emulationstation/es_systems.cfg
 [template]: https://github.com/RetroBat-Official/retrobat/blob/8.3.1/system/templates/retroarch/retroarch.cfg
