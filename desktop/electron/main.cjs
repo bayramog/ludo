@@ -197,10 +197,61 @@ function freePort(host = "127.0.0.1") {
 // Locate the Python interpreter. A packaged build must never fall back to the
 // user's system Python: it would be missing the engine and the backend deps,
 // and would fail confusingly at import time rather than here.
+//
+// Unpackaged Windows must also refuse the Microsoft Store alias: a 0-byte
+// WindowsApps\python.exe on PATH, which `python` often resolves to. Spawning
+// it looks like a successful start, then the backend exits immediately with
+// "Backend exited before listening" and no useful cause.
+function isUsableWindowsPython(candidate) {
+  if (!candidate || typeof candidate !== "string") return false;
+  const normalized = path.win32.normalize(candidate).toLowerCase();
+  if (normalized.split(/[\\/]/).includes("windowsapps")) return false;
+  if (!fs.existsSync(candidate)) return false;
+  if (typeof fs.statSync !== "function") return true;
+  try {
+    const st = fs.statSync(candidate);
+    if (typeof st.isFile === "function" && !st.isFile()) return false;
+    if (st.size === 0) return false;
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+function windowsPythonCandidates() {
+  const pf = process.env.ProgramFiles || "C:\\Program Files";
+  const pf86 = process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
+  const local = process.env.LOCALAPPDATA
+    || (process.env.USERPROFILE && path.win32.join(process.env.USERPROFILE, "AppData", "Local"))
+    || "";
+  const versions = ["Python313", "Python312", "Python311", "Python310", "Python39"];
+  const out = [];
+  // Sidecar copies used by unpackaged test checkouts (repo/tools/python, or
+  // <checkout>/tools/python next to src/desktop — the Xbox Ally layout).
+  out.push(path.join(DESKTOP_DIR, "..", "tools", "python", "python.exe"));
+  out.push(path.join(DESKTOP_DIR, "..", "..", "tools", "python", "python.exe"));
+  for (const ver of versions) {
+    out.push(path.win32.join(pf, ver, "python.exe"));
+    out.push(path.win32.join(pf86, ver, "python.exe"));
+    if (local) out.push(path.win32.join(local, "Programs", "Python", ver, "python.exe"));
+  }
+  for (const dir of (process.env.PATH || "").split(path.delimiter)) {
+    if (!dir) continue;
+    out.push(path.win32.join(dir, "python.exe"));
+  }
+  return out;
+}
+
 function pythonExe() {
   const windows = process.platform === "win32";
-  if (process.env.ROMM_PYTHON && (!PACKAGED || !windows)) {
-    return process.env.ROMM_PYTHON;
+  const requested = process.env.ROMM_PYTHON;
+  if (requested && (!PACKAGED || !windows)) {
+    if (!windows || isUsableWindowsPython(requested)) return requested;
+    throw new Error(
+      `ROMM_PYTHON points at ${requested}, which is not a usable Python `
+      + "interpreter (the Windows `python` command is often a 0-byte Microsoft "
+      + "Store placeholder under WindowsApps). Set ROMM_PYTHON to a real "
+      + "python.exe, or unset it and install Python 3 from python.org.");
   }
 
   if (PACKAGED) {
@@ -216,9 +267,19 @@ function pythonExe() {
     const venv = windows
       ? path.join(root, ".venv", "Scripts", "python.exe")
       : path.join(root, ".venv", "bin", "python");
-    if (fs.existsSync(venv)) return venv;
+    if (windows ? isUsableWindowsPython(venv) : fs.existsSync(venv)) return venv;
   }
-  return windows ? "python" : "python3";
+  if (!windows) return "python3";
+  for (const candidate of windowsPythonCandidates()) {
+    if (isUsableWindowsPython(candidate)) return candidate;
+  }
+  throw new Error(
+    "No usable Python interpreter was found. On Windows the `python` command "
+    + "is often a Microsoft Store placeholder (a 0-byte WindowsApps\\python.exe) "
+    + "that cannot start the Ludo backend.\n\n"
+    + "Install Python 3 from https://www.python.org/downloads/windows/ and tick "
+    + '"Add python.exe to PATH", or create a virtual environment at '
+    + "desktop\\.venv, or set ROMM_PYTHON to a real python.exe.");
 }
 
 // Mirroring the backend's output is a convenience for terminal launches. When

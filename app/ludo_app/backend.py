@@ -4675,36 +4675,47 @@ class LudoBackend:
                 self._settings.set(section, key, value)
                 changed.append(f'{section}.{key}')
             if not changed:
-                status = self._retroarch.emulator_status() if self._retroarch else {}
-                return {'success': True, 'changed': [], **status}
+                # Finish re-submits the folders already saved on the previous
+                # step. Re-running emulator_status() here would block the
+                # asyncio handler (and the wizard's "Connecting…" button)
+                # while cores and standalone emulators are rediscovered.
+                return {'success': True, 'changed': []}
 
             logging.info(f"Library paths changed: {changed}")   # set() persists
             # Save/state watchers were bound to the old directories, and cores /
             # BIOS discovery ran against the old emulator path — the same restart
             # save_config and repair_emulator_paths do after touching these.
-            self._stop_sync()
-            time.sleep(0.5)
-            self._start_sync()
-            # _start_sync normally rebuilds _retroarch with a fresh
-            # SettingsManager, but it early-returns if the retry thread is still
-            # alive — and a RetroArchInterface caches its own settings instance,
-            # so the status we return would then still describe the OLD paths.
-            # Re-read explicitly rather than depending on that path.
-            ra = self._retroarch
-            status = {}
-            if ra:
-                try:
-                    ra.settings.load_settings()
-                except Exception:
-                    pass
-                # A save folder is only half a decision — RetroArch has to be
-                # told, or it keeps writing next to the ROM.
-                if save_directory is not None:
+            # Run off the event loop: _stop_sync joins worker threads and
+            # refresh_installation rediscovers emulators; doing that inline
+            # stalled every other RPC, including get_library_games.
+            def apply():
+                self._stop_sync()
+                time.sleep(0.5)
+                self._start_sync()
+                # _start_sync normally rebuilds _retroarch with a fresh
+                # SettingsManager, but it early-returns if the retry thread is
+                # still alive — and a RetroArchInterface caches its own
+                # settings instance, so the status we return would then still
+                # describe the OLD paths. Re-read explicitly rather than
+                # depending on that path.
+                ra = self._retroarch
+                status = {}
+                if ra:
                     try:
-                        ra.align_retroarch_config()
-                    except Exception as e:
-                        logging.warning(f"could not point RetroArch at the save folder: {e}")
-                status = ra.refresh_installation()
+                        ra.settings.load_settings()
+                    except Exception:
+                        pass
+                    # A save folder is only half a decision — RetroArch has to
+                    # be told, or it keeps writing next to the ROM.
+                    if save_directory is not None:
+                        try:
+                            ra.align_retroarch_config()
+                        except Exception as e:
+                            logging.warning(
+                                f"could not point RetroArch at the save folder: {e}")
+                    status = ra.refresh_installation()
+                return status
+            status = await asyncio.to_thread(apply)
             return {'success': True, 'changed': changed, **status}
         except Exception as e:
             logging.error(f"set_library_paths error: {e}", exc_info=True)
@@ -9034,12 +9045,25 @@ class LudoBackend:
             logging.warning(f"Could not fold variant entries: {e}")
 
     def _is_offline(self):
-        """True when the server isn't reachable. Mirrors get_service_status:
-        RomMClient.authenticated is sticky, so the reachability latch (_online)
-        must also be consulted. When offline the library is filtered to
-        downloaded-only — everything shown is actually playable."""
-        return not (self._romm_client and self._romm_client.authenticated
-                    and self._online is not False)
+        """True when the server isn't reachable.
+
+        Mirrors get_service_status's offline/disconnected cases, not the
+        mid-reconnect 'connecting' window. RomMClient.authenticated is sticky,
+        so the reachability latch (_online) must also be consulted. When
+        offline the library is filtered to downloaded-only — everything shown
+        is actually playable.
+
+        _stop_sync() clears the client and _connection_attempted. That restart
+        is not offline: a hydrated snapshot is still the browseable library.
+        Treating the window as offline hid every not-yet-downloaded game
+        behind "No games in this group."
+        """
+        if self._online is False:
+            return True
+        if self._connection_attempted and not (
+                self._romm_client and self._romm_client.authenticated):
+            return True
+        return False
 
     # File types RetroArch can boot directly. .m3u is the multi-disc playlist
     # (RomM generates one inside the download zip); listing it lets the user
