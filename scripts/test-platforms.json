@@ -65,6 +65,7 @@
       "test_restore_folder.py",
       "test_retroarch_process_detect.py",
       "test_retroarch_roundtrips.py",
+      "test_retrobat_bundled_retroarch.py",
       "test_retrobat_core_saves.py",
       "test_retrobat_export.py",
       "test_retrobat_inventory.py",

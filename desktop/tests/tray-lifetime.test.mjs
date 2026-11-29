@@ -10,7 +10,7 @@ import { bootShell } from "./support/backend-shell.mjs";
 
 const { loginSettings } = createRequire(import.meta.url)("../electron/login-settings.cjs");
 const settings = { packaged: false, resources: "", desktop: "/fixture/desktop",
-  paths: path.posix, env: { ROMM_PORT: "8723" } };
+  paths: path.posix, env: { ROMM_PORT: "8723" }, existsSync: () => true };
 
 for (const [platform, keepRunningInTray] of [["win32", true], ["win32", false], ["linux", true], ["linux", false]]) {
   test(`${platform} tray=${keepRunningInTray}: close policy and owned backend shutdown`, async () => {
