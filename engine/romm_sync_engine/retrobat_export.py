@@ -15,6 +15,7 @@ import xml.etree.ElementTree as ET
 from PIL import Image
 import psutil
 
+from .paths import canonical_fs_path
 from .process_lock import ProcessLock
 
 
@@ -92,7 +93,7 @@ def relative_rom_path(root, path):
     if isinstance(root, PureWindowsPath) and not isinstance(root, Path):
         root, path = _windows_path(root), _windows_path(path)
     else:
-        root, path = Path(root).resolve(), Path(path).resolve()
+        root, path = canonical_fs_path(root), canonical_fs_path(path)
         if os.name == "nt":
             root, path = _windows_path(root), _windows_path(path)
     relative = path.relative_to(root)

@@ -1913,7 +1913,12 @@ class SettingsManager:
         """The account this process runs as — from the uid, not the environment,
         so the desktop app and the Decky plugin derive the same key."""
         if sys.platform == 'win32':
-            return os.getlogin()
+            try:
+                return os.getlogin()
+            except OSError:
+                # No controlling terminal (CI, services, tests that patch
+                # sys.platform to win32 on a Unix host). Fall back to env.
+                return SettingsManager._env_user()
         try:
             import pwd
             return pwd.getpwuid(os.getuid()).pw_name
@@ -1932,7 +1937,10 @@ class SettingsManager:
             # getlogin is available on Windows; importing pwd here would make
             # encryption setup mistake a missing Unix module for cryptography
             # being unavailable and fall back to plaintext storage.
-            return os.getlogin()
+            try:
+                return os.getlogin()
+            except OSError:
+                raise RuntimeError('cannot determine the Windows account name')
         import pwd
         return pwd.getpwuid(os.getuid()).pw_name
 

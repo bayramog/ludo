@@ -88,7 +88,9 @@ class CleanUserStartupTests(unittest.TestCase):
                         child.wait(timeout=10)
                     if child.stdin is not None:
                         child.stdin.close()
-                    sys.stdout.write((home / "startup.log").read_text(encoding="utf-8"))
+                    log = (home / "startup.log").read_text(encoding="utf-8")
+                    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+                    sys.stdout.write(log.encode(encoding, errors="replace").decode(encoding, errors="replace"))
 
 
 if __name__ == "__main__":

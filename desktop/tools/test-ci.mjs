@@ -4,6 +4,11 @@ import { platform, release, arch, tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { resolve, dirname, join } from "node:path";
 
+function toPath(file) {
+  if (typeof file === "string" && file.startsWith("file:")) return fileURLToPath(file);
+  return file;
+}
+
 const HERE = dirname(fileURLToPath(import.meta.url));
 
 export function testCounts(output) {
@@ -82,7 +87,7 @@ export async function runTests(files, { cwd = resolve(HERE, ".."), timeout = 15 
     }
     report.counts = testCounts(stdout);
     const canonical = (file) => {
-      const path = realpathSync(file);
+      const path = realpathSync(toPath(file));
       return process.platform === "win32" ? path.toLowerCase() : path;
     };
     const raw = Object.fromEntries(Object.entries(JSON.parse(readFileSync(evidence, "utf8")))
