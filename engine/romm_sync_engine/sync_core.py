@@ -8876,7 +8876,29 @@ class RetroArchInterface:
             on_path = shutil.which('retroarch')
             if on_path and not any(c['command'] == on_path for c in retroarch_candidates):
                 retroarch_candidates.append({'type': 'path', 'command': on_path,
-                                             'priority': 6})
+                                             'priority': 7})
+            # RetroBat ships a portable RetroArch at
+            # <drive>:\RetroBat\emulators\retroarch\retroarch.exe. Official
+            # installers still win; PATH is a last resort. Library rom/save/BIOS
+            # folders already pointing at a RetroBat tree are also considered,
+            # so a nonstandard root the user typed in still counts.
+            try:
+                from . import retrobat as _retrobat
+                lib_paths = []
+                if getattr(self, 'settings', None):
+                    lib_paths = [
+                        self.settings.get('Download', 'rom_directory', '') or '',
+                        self.settings.get('Download', 'save_directory', '') or '',
+                        self.settings.get('BIOS', 'custom_path', '') or '',
+                    ]
+                for exe in _retrobat.discover_bundled_retroarch(roots=lib_paths):
+                    command = str(exe)
+                    if any(c['command'] == command for c in retroarch_candidates):
+                        continue
+                    retroarch_candidates.append({
+                        'type': 'retrobat', 'command': command, 'priority': 6})
+            except Exception as exc:
+                print(f"RetroBat RetroArch discovery skipped: {exc}")
             if retroarch_candidates:
                 best = min(retroarch_candidates, key=lambda x: x['priority'])
                 print(f"🎮 Selected RetroArch: {best['type']} - {best['command']}")
@@ -11456,6 +11478,14 @@ class RetroArchInterface:
             except Exception:
                 return None
 
+        from . import retrobat as _retrobat
+        bundled_exe = self.retroarch_executable or ''
+
+        def _not_retrobat(path):
+            # RetroBat owns this tree; never drop a downloaded core into it.
+            return path and not _retrobat.path_is_in_bundled_retroarch_tree(
+                path, bundled_exe)
+
         configured = self.get_retroarch_config_setting('libretro_directory', '')
         if configured and configured not in (':', 'default'):
             # RetroArch writes ":\cores"-style paths relative to its own install.
@@ -11464,12 +11494,12 @@ class RetroArchInterface:
                 cfg_dir = self.find_retroarch_config_dir()
                 configured = str(cfg_dir / configured) if cfg_dir else ''
             hit = _usable(configured)
-            if hit:
+            if hit and _not_retrobat(hit):
                 return hit
 
         # Existing read location, if we may write to it (native Windows/Steam/
         # AppImage installs usually qualify; /usr/lib/libretro won't).
-        if self.cores_dir and os.access(self.cores_dir, os.W_OK):
+        if self.cores_dir and os.access(self.cores_dir, os.W_OK) and _not_retrobat(self.cores_dir):
             return Path(self.cores_dir)
 
         exe = (self.retroarch_executable or '').lower()
