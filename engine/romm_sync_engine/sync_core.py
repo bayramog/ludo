@@ -1797,6 +1797,18 @@ def detect_retrodeck():
     return None
 
 
+
+def default_device_platform():
+    """Platform string stored in settings and sent to RomM as device metadata.
+
+    Windows is reported as 'Windows'. Every other OS keeps the historical
+    'Linux' default (Steam Deck, Linux desktop, and today's macOS behaviour).
+    """
+    if sys.platform == 'win32':
+        return 'Windows'
+    return 'Linux'
+
+
 class SettingsManager:
     """Handle saving and loading application settings
 
@@ -2020,7 +2032,7 @@ class SettingsManager:
             self.config['Device'] = {
                 'device_id': '',
                 'device_name': socket.gethostname(),
-                'device_platform': 'Linux',
+                'device_platform': default_device_platform(),
                 'client': client_name(),
                 'client_version': '1.6',
                 'sync_enabled': 'true'
@@ -2070,7 +2082,7 @@ class SettingsManager:
         device_defaults = {
             'device_id': '',
             'device_name': socket.gethostname(),
-            'device_platform': 'Linux',
+            'device_platform': default_device_platform(),
             'client': client_name(),
             'client_version': '1.6',
             'sync_enabled': 'true'
@@ -2081,6 +2093,16 @@ class SettingsManager:
             if key not in self.config['Device']:
                 self.config['Device'][key] = default_value
                 modified = True
+
+        # Older first-run files hardcoded device_platform to 'Linux'. On
+        # Windows, rewrite only that exact stored default. Any other value,
+        # including a user-set 'SteamOS', is left untouched. Idempotent:
+        # a later load already sees 'Windows' and does nothing.
+        if (sys.platform == 'win32'
+                and self.config['Device'].get('device_platform') == 'Linux'):
+            self.config['Device']['device_platform'] = 'Windows'
+            logging.info('Migrated Device.device_platform from Linux to Windows')
+            modified = True
 
         # Ensure Steam section exists (added in v1.5+)
         if 'Steam' not in self.config:
