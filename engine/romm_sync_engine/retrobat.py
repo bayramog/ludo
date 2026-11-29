@@ -89,6 +89,117 @@ def windows_drives() -> list[Path]:
             if mask & (1 << i)]
 
 
+# GetDriveTypeW values. windows_drives() itself does not filter on type:
+# a RetroBat install on a removable volume (SD card, Ally's D:) must stay
+# visible to discovery. The bundled-RetroArch probe below only skips
+# network and optical drives so a disconnected share cannot stall
+# emulator detection on every status poll.
+DRIVE_UNKNOWN, DRIVE_NO_ROOT_DIR = 0, 1
+DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_REMOTE = 2, 3, 4
+DRIVE_CDROM, DRIVE_RAMDISK = 5, 6
+_QUICK_PROBE_DRIVE_TYPES = (DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_RAMDISK)
+
+BUNDLED_RETROARCH_RELATIVE = Path("emulators") / "retroarch" / "retroarch.exe"
+
+
+def windows_drive_ok_for_quick_probe(drive: Path, kind: int | None = None) -> bool:
+    """Accept fixed, removable, and ramdisk volumes; fail open if type is unknown.
+
+    `kind` is the GetDriveTypeW result. Tests pass it directly; production
+    queries the volume. Removable is included on purpose — do not treat an
+    SD card as missing.
+    """
+    if kind is None:
+        if os.name != "nt":
+            return True
+        try:
+            kind = ctypes.windll.kernel32.GetDriveTypeW(str(drive))
+        except Exception:
+            return True
+    if kind in (DRIVE_UNKNOWN, DRIVE_NO_ROOT_DIR):
+        return True
+    return kind in _QUICK_PROBE_DRIVE_TYPES
+
+
+def retrobat_roots_from_paths(paths) -> list[Path]:
+    """Walk configured rom/save/BIOS paths up to a folder named RetroBat."""
+    found, seen = [], set()
+    for raw in paths or []:
+        if not raw:
+            continue
+        path = Path(raw)
+        for candidate in (path, *path.parents):
+            if candidate.name.lower() != "retrobat":
+                continue
+            key = str(candidate).casefold()
+            if key not in seen:
+                seen.add(key)
+                found.append(candidate)
+            break
+    return found
+
+
+def bundled_retroarch(root: str | Path) -> Path | None:
+    """Portable RetroArch shipped at <RetroBat>/emulators/retroarch/retroarch.exe."""
+    exe = Path(root) / BUNDLED_RETROARCH_RELATIVE
+    try:
+        return exe if exe.is_file() else None
+    except OSError:
+        return None
+
+
+def retrobat_root_for_bundled_exe(exe: str | Path | None) -> Path | None:
+    if not exe:
+        return None
+    path = Path(exe)
+    if len(path.parts) < 4:
+        return None
+    tail = tuple(part.lower() for part in path.parts[-3:])
+    if tail != ("emulators", "retroarch", "retroarch.exe"):
+        return None
+    if path.parts[-4].lower() != "retrobat":
+        return None
+    return path.parents[2]
+
+
+def path_is_in_bundled_retroarch_tree(path: str | Path, exe: str | Path | None) -> bool:
+    root = retrobat_root_for_bundled_exe(exe)
+    if root is None or not path:
+        return False
+    try:
+        return Path(path).resolve() == root.resolve() or Path(path).resolve().is_relative_to(root.resolve())
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def discover_bundled_retroarch(roots: list[str] | None = None,
+                               drives: list[Path] | None = None) -> list[Path]:
+    """Return bundled retroarch.exe paths under known or standard RetroBat roots.
+
+    When `drives` is omitted on Windows, letters come from windows_drives()
+    (no type filter there) and only then network/optical letters are skipped.
+    Tests pass an explicit drive list and are not typed.
+    """
+    candidates = list(retrobat_roots_from_paths(roots or []))
+    if drives is None:
+        scan = [d for d in windows_drives() if windows_drive_ok_for_quick_probe(d)]
+    else:
+        scan = list(drives)
+    for drive in scan:
+        candidates.append(Path(drive) / "RetroBat")
+    exes, seen = [], set()
+    for root in candidates:
+        exe = bundled_retroarch(root)
+        if exe is None:
+            continue
+        key = str(exe).casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        exes.append(exe)
+    return exes
+
+
 def _volume_identity(path: Path) -> str:
     if os.name != "nt":
         return str(path.stat().st_dev)

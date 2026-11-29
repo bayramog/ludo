@@ -8,7 +8,7 @@ import vm from "node:vm";
 const main = new URL("../../electron/main.cjs", import.meta.url);
 const requireMain = createRequire(main);
 
-export function bootShell({ packaged, resources, desktop, paths, platform = "win32", env, spawn, existsSync = fs.existsSync, timers = {}, singleInstance = true, argv = [], keepRunningInTray = true, saveTraySetting = v => v }) {
+export function bootShell({ packaged, resources, desktop, paths, platform = "win32", env, spawn, existsSync = fs.existsSync, statSync, timers = {}, singleInstance = true, argv = [], keepRunningInTray = true, saveTraySetting = v => v }) {
   const events = new EventEmitter();
   const windows = [];
   const trays = [];
@@ -56,7 +56,19 @@ export function bootShell({ packaged, resources, desktop, paths, platform = "win
       ipcMain: ipc, dialog: { showErrorBox(_title, detail) { events.emit("dialog", detail); } },
       protocol: { registerSchemesAsPrivileged() {}, handle() {} },
     },
-    path: paths, fs: { existsSync }, child_process: { spawn },
+    path: paths, fs: {
+      existsSync,
+      statSync: statSync || (existsSync === fs.existsSync
+        ? fs.statSync
+        : (candidate) => {
+          if (!existsSync(candidate)) {
+            const err = new Error(`ENOENT: ${candidate}`);
+            err.code = "ENOENT";
+            throw err;
+          }
+          return { isFile: () => true, size: 1 };
+        }),
+    }, child_process: { spawn },
     "./native-input.cjs": { startNativeInput() {} },
     "./login-settings.cjs": { loginSettings: () => ({
       get: () => false, set: v => v, reconcile() {},

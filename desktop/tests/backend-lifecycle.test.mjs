@@ -87,7 +87,7 @@ test("readiness buffered after process exit cannot open a dead backend", async (
     stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(),
     pid: 1703, exitCode: null, signalCode: null,
   });
-  const { events } = bootShell({ ...settings, packaged: false, spawn: () => child });
+  const { events } = bootShell({ ...settings, packaged: false, existsSync: () => true, spawn: () => child });
   let loaded = false;
   events.on("load", () => { loaded = true; });
   const dialog = once(events, "dialog");
@@ -156,7 +156,7 @@ test("occupied port detail reaches the startup dialog after stderr closes", asyn
   const child = Object.assign(new EventEmitter(), {
     stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(),
   });
-  const { events } = bootShell({ ...settings, packaged: false, spawn: () => child });
+  const { events } = bootShell({ ...settings, packaged: false, existsSync: () => true, spawn: () => child });
   const dialog = once(events, "dialog");
   await new Promise(resolve => setImmediate(resolve));
   child.emit("exit", 1);
@@ -232,4 +232,83 @@ test("force-stop errors remain bounded and never escape the timer callback", asy
   [...timers.values()].find(t => t.ms === 13000).fn();
   await quit;
   assert.ok(![...timers.values()].some(t => t.ms === 11000 || t.ms === 13000));
+});
+
+const storePython = String.raw`C:\Users\bayra\AppData\Local\Microsoft\WindowsApps\python.exe`;
+const officialPython = String.raw`C:\Program Files\Python313\python.exe`;
+const toolsPython = path.win32.join(desktop, "..", "..", "tools", "python", "python.exe");
+
+test("unpackaged Windows refuses the Microsoft Store python alias and explains it", async () => {
+  let spawned = false;
+  const { events } = bootShell({
+    ...settings, packaged: false,
+    env: { ...settings.env, PATH: path.win32.dirname(storePython) },
+    existsSync: p => p === storePython,
+    statSync: p => {
+      if (p !== storePython) { const e = new Error("ENOENT"); e.code = "ENOENT"; throw e; }
+      return { isFile: () => true, size: 0 };
+    },
+    spawn() { spawned = true; assert.fail("Store alias must not be launched"); },
+  });
+  const [message] = await once(events, "dialog");
+  assert.equal(spawned, false);
+  assert.match(message, /Microsoft Store placeholder|WindowsApps/i);
+  assert.match(message, /python\.org|ROMM_PYTHON|desktop\\.venv/i);
+});
+
+test("unpackaged Windows skips the Store alias and uses Program Files Python", async () => {
+  let spawned;
+  const { events } = bootShell({
+    ...settings, packaged: false,
+    env: {
+      ...settings.env,
+      ProgramFiles: String.raw`C:\Program Files`,
+      PATH: path.win32.dirname(storePython),
+    },
+    existsSync: p => p === storePython || p === officialPython,
+    statSync: p => {
+      if (p === storePython) return { isFile: () => true, size: 0 };
+      if (p === officialPython) return { isFile: () => true, size: 1024 };
+      const e = new Error("ENOENT"); e.code = "ENOENT"; throw e;
+    },
+    spawn(...args) { spawned = args; throw new Error("fixture launch failed"); },
+  });
+  const [message] = await once(events, "dialog");
+  assert.equal(spawned?.[0], officialPython);
+  assert.match(message, /fixture launch failed/);
+});
+
+test("unpackaged Windows finds a tools/python sidecar used by test checkouts", async () => {
+  let spawned;
+  const { events } = bootShell({
+    ...settings, packaged: false,
+    env: { ...settings.env, PATH: "" },
+    existsSync: p => p === toolsPython,
+    spawn(...args) { spawned = args; throw new Error("fixture launch failed"); },
+  });
+  assert.equal((await once(events, "dialog")) && spawned?.[0], toolsPython);
+});
+
+test("unpackaged ROMM_PYTHON pointing at the Store alias is rejected", async () => {
+  const { events } = bootShell({
+    ...settings, packaged: false,
+    env: { ...settings.env, ROMM_PYTHON: storePython },
+    existsSync: p => p === storePython,
+    statSync: () => ({ isFile: () => true, size: 0 }),
+    spawn() { assert.fail("Store ROMM_PYTHON must not be launched"); },
+  });
+  const [message] = await once(events, "dialog");
+  assert.match(message, /ROMM_PYTHON/);
+  assert.match(message, /WindowsApps|Store/i);
+});
+
+test("packaged Windows still ignores Program Files Python", async () => {
+  const { events } = bootShell({
+    ...settings, packaged: true,
+    env: { ...settings.env, ProgramFiles: String.raw`C:\Program Files` },
+    existsSync: p => p === officialPython,
+    spawn() { assert.fail("incomplete package must not launch"); },
+  });
+  const [message] = await once(events, "dialog");
+  assert.match(message, /Bundled Python runtime missing/);
 });

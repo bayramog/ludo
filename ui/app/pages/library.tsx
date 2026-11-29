@@ -1978,7 +1978,10 @@ export function LibraryGamesPage() {
   const cached0 = group ? _libGamesCache.get(cacheKey(group.key)) : undefined;
   const [games, setGames] = useState<LibGame[]>(cached0 || []);
   const [loading, setLoading] = useState(!cached0);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
   const [bgUri, setBgUri] = useState<string | null>(null);
+  const svcStatus = useServiceStatus();
 
   // Sibling groups (same mode) so the game grid can page prev/next with L1/R1.
   const heldGroups = getLibGroupsHolder();
@@ -2004,6 +2007,7 @@ export function LibraryGamesPage() {
     (async () => {
       if (!group) { setLoading(false); return; }
       setBgUri(null);
+      setLoadError(null);
       const ck = cacheKey(group.key);
       const hit = _libGamesCache.get(ck);
       if (hit) {
@@ -2017,23 +2021,38 @@ export function LibraryGamesPage() {
         (async () => {
           try {
             const res = await getLibraryGames(mode, group.key);
-            if (!alive || !res?.success) return;
+            if (!alive) return;
+            if (!res?.success) {
+              setLoadError(res?.message || 'Could not refresh this group.');
+              return;
+            }
             const fresh: LibGame[] = res.games || [];
             const changed = fresh.length !== hit.length ||
               fresh.some((g, i) => g.rom_id !== hit[i]?.rom_id ||
                                    !!g.is_downloaded !== !!hit[i]?.is_downloaded);
             if (changed) { libCacheSet(ck, fresh); setGames(fresh); }
+            setLoadError(null);
           } catch { /* offline / transient — keep the cached paint */ }
         })();
       } else {
         setLoading(true);
         try {
           const res = await getLibraryGames(mode, group.key);
-          if (res?.success) libCacheSet(ck, res.games || []);
-          if (alive) setGames(res?.success ? (res.games || []) : []);
+          if (!alive) return;
+          if (res?.success) {
+            libCacheSet(ck, res.games || []);
+            setGames(res.games || []);
+            setLoadError(null);
+          } else {
+            setGames([]);
+            setLoadError(res?.message || 'Could not load games in this group.');
+          }
         } catch (e) {
           console.error('get_library_games failed', e);
-          if (alive) setGames([]);
+          if (alive) {
+            setGames([]);
+            setLoadError('Could not load games in this group.');
+          }
         } finally {
           if (alive) setLoading(false);
         }
@@ -2047,7 +2066,10 @@ export function LibraryGamesPage() {
       }
     })();
     return () => { alive = false; };
-  }, [group?.key]);
+    // Re-fetch when connectivity flips or the first library walk lands: a
+    // mid-reconnect answer can be empty (or a failure), and without this the
+    // page sat on "No games in this group." with no retry.
+  }, [group?.key, reloadTick, svcStatus?.connection, svcStatus?.library_ready]);
 
   // Repaint from cache when a download/delete/refresh elsewhere flips a game's
   // state (libCacheSetDownloaded → _broadcastLibRefresh). Without this, a
@@ -2328,7 +2350,6 @@ export function LibraryGamesPage() {
   // OFF first (so the worker doesn't immediately re-download), then delete the
   // local files. The dots clear via the setGames update below; we deliberately
   // do NOT remount the grid (that would replay the slide/fade animation).
-  const [reloadTick] = useState(0);
   const doRemove = async () => {
     if (!group) return;
     const name = group.key;
@@ -2572,7 +2593,21 @@ export function LibraryGamesPage() {
       {loading ? (
         <GamesGridSkeleton />
       ) : games.length === 0 ? (
-        <div style={{ padding: '16px', color: V2.fgMuted, fontSize: '13px' }}>No games in this group.</div>
+        <div style={{ padding: '16px', color: V2.fgMuted, fontSize: '13px' }}>
+          <div>
+            {loadError
+              ? loadError
+              : svcStatus?.connection === 'connecting'
+                ? 'Still connecting to RomM. Your games will appear here when the library is ready.'
+                : 'No games in this group.'}
+          </div>
+          {(loadError || svcStatus?.connection === 'connecting') && (
+            <div style={{ marginTop: '10px' }}>
+              <GameActionButton variant="emphasized" label="Try again"
+                icon={<FaSync size={12} />} onClick={() => setReloadTick((n) => n + 1)} />
+            </div>
+          )}
+        </div>
       ) : (
         <div ref={grid.ref}><Focusable noFocusRing {...NAV_MAINTAIN_X} onButtonDown={(e: any) => grid.navigate(e, games)}
           key={`${group.key}:${reloadTick}`}
