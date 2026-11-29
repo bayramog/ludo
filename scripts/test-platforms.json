@@ -22,6 +22,7 @@
       "test_core_pin_slug.py",
       "test_core_romm_platform_names.py",
       "test_decky_stdlib_imports.py",
+      "test_device_platform.py",
       "test_display_name.py",
       "test_document_files.py",
       "test_download_resume.py",
