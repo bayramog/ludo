@@ -72,6 +72,7 @@
       "test_retrobat_inventory.py",
       "test_retrobat_runtime_saves.py",
       "test_retrobat_saves.py",
+      "test_retrobat_windows_scan.py",
       "test_rom_match_cache.py",
       "test_save_adapters.py",
       "test_save_channels.py",

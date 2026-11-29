@@ -6,6 +6,7 @@ import ntpath
 import os
 from pathlib import Path
 import stat
+import time
 import string
 import xml.etree.ElementTree as ET
 
@@ -352,19 +353,186 @@ def inspect_installation(root: str | Path, expected_id: str | None = None) -> Re
     return RetroBatInstallation(identity, str(candidate), version, str(launcher), str(home), paths)
 
 
+SCAN_BUDGET_SECONDS = 2.5
+WELL_KNOWN_RETROBAT_PARENTS = ("Games", "Emulation")
+
+
+def windows_installation_hints(environ=None) -> list[Path]:
+    """PATH and well-known Start Menu locations; registry when winreg is present.
+
+    Read-only. Failures are ignored so a missing Start Menu or registry key
+    cannot hide a folder the drive scan already found.
+    """
+    env = environ if environ is not None else os.environ
+    found, seen = [], set()
+
+    def _add(path: Path):
+        key = str(path).casefold()
+        if key in seen:
+            return
+        seen.add(key)
+        found.append(path)
+
+    for entry in (env.get("PATH") or "").split(os.pathsep):
+        if not entry:
+            continue
+        exe = Path(entry) / "RetroBat.exe"
+        try:
+            if not exe.is_file():
+                continue
+        except OSError:
+            continue
+        _add(exe.parent)
+        if exe.parent.name.lower() != "retrobat" and exe.parent.parent.name.lower() == "retrobat":
+            _add(exe.parent.parent)
+
+    programdata = env.get("PROGRAMDATA") or ""
+    appdata = env.get("APPDATA") or ""
+    for base in (
+        Path(programdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+    ):
+        for rel in (("RetroBat",), ("RetroBat", "RetroBat")):
+            folder = base.joinpath(*rel)
+            try:
+                if folder.is_dir() and folder.name.lower() == "retrobat":
+                    _add(folder)
+            except OSError:
+                continue
+
+    if os.name == "nt":
+        try:
+            import winreg
+        except ImportError:
+            winreg = None
+        if winreg is not None:
+            uninstall = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+            wow = r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
+            for hive, prefix in (
+                (winreg.HKEY_LOCAL_MACHINE, uninstall),
+                (winreg.HKEY_CURRENT_USER, uninstall),
+                (winreg.HKEY_LOCAL_MACHINE, wow),
+            ):
+                try:
+                    root = winreg.OpenKey(hive, prefix)
+                except OSError:
+                    continue
+                try:
+                    i = 0
+                    while i < 512:
+                        try:
+                            name = winreg.EnumKey(root, i)
+                        except OSError:
+                            break
+                        i += 1
+                        try:
+                            key = winreg.OpenKey(root, name)
+                        except OSError:
+                            continue
+                        try:
+                            display, _ = winreg.QueryValueEx(key, "DisplayName")
+                            location, _ = winreg.QueryValueEx(key, "InstallLocation")
+                        except OSError:
+                            continue
+                        finally:
+                            key.Close()
+                        if isinstance(display, str) and "retrobat" in display.lower() and location:
+                            _add(Path(location))
+                finally:
+                    root.Close()
+    return found
+
+
+def scan_windows_retrobat_candidates(
+    drives: list[Path],
+    *,
+    hints: list[Path] | None = None,
+    budget: float = SCAN_BUDGET_SECONDS,
+    listdir=None,
+    isdir=None,
+    clock=time.monotonic,
+    drive_ok=None,
+) -> tuple[list[Path], list[dict]]:
+    """Shallow, time-budgeted RetroBat roots on fixed and removable volumes.
+
+    Checks <drive>:/RetroBat, <drive>:/Games/RetroBat, <drive>:/Emulation/RetroBat
+    and one extra directory level (<drive>:/*/RetroBat). Network and optical
+    volumes are skipped. A hung listdir/stat is bounded only by the overall
+    budget; callers should keep isdir/listdir short in tests.
+    """
+    isdir = isdir or (lambda path: _is_directory(Path(path)))
+    listdir = listdir or (lambda path: os.listdir(path))
+    drive_ok = drive_ok or windows_drive_ok_for_quick_probe
+    deadline = clock() + max(0.0, float(budget))
+    found, errors, seen = [], [], set()
+
+    def remaining() -> bool:
+        return clock() < deadline
+
+    def accept(path: Path) -> None:
+        key = str(path).casefold()
+        if key in seen or not remaining():
+            return
+        try:
+            if not isdir(path):
+                return
+        except RetroBatError as exc:
+            errors.append({"root": str(path), "message": str(exc)})
+            return
+        except OSError:
+            return
+        if not remaining():
+            return
+        seen.add(key)
+        found.append(Path(path))
+
+    for hint in hints or []:
+        if not remaining():
+            break
+        accept(Path(hint))
+
+    skip_children = {"retrobat", *(name.lower() for name in WELL_KNOWN_RETROBAT_PARENTS)}
+    for drive in drives:
+        if not remaining():
+            break
+        try:
+            if not drive_ok(Path(drive)):
+                continue
+        except Exception:
+            continue
+        accept(Path(drive) / "RetroBat")
+        for parent in WELL_KNOWN_RETROBAT_PARENTS:
+            accept(Path(drive) / parent / "RetroBat")
+        if not remaining():
+            break
+        try:
+            names = listdir(Path(drive))
+        except RetroBatError as exc:
+            errors.append({"root": str(drive), "message": str(exc)})
+            names = []
+        except OSError:
+            names = []
+        for name in names:
+            if not remaining():
+                break
+            if str(name).lower() in skip_children:
+                continue
+            accept(Path(drive) / name / "RetroBat")
+    return found, errors
+
+
 def discover_installations(roots: list[str], drives: list[Path] | None = None) -> dict:
-    """Bounded candidates only; nonstandard portable folders are supplied explicitly."""
+    """Bounded candidates; nonstandard roots can also come from a shallow drive scan."""
     if not isinstance(roots, list) or any(not isinstance(root, str) for root in roots):
         raise RetroBatError("Installation roots must be a list of absolute paths")
     candidates = list(roots)
     installations, errors, seen = [], [], set()
-    for drive in windows_drives() if drives is None else drives:
-        candidate = drive / "RetroBat"
-        try:
-            if _is_directory(candidate):
-                candidates.append(str(candidate))
-        except RetroBatError as exc:
-            errors.append({"root": str(candidate), "message": str(exc)})
+    scan = windows_drives() if drives is None else list(drives)
+    hints = windows_installation_hints() if drives is None and os.name == "nt" else []
+    found, scan_errors = scan_windows_retrobat_candidates(scan, hints=hints)
+    errors.extend(scan_errors)
+    for path in found:
+        candidates.append(str(path))
     for candidate in candidates:
         try:
             installation = inspect_installation(candidate)

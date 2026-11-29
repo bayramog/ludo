@@ -63,7 +63,7 @@ export function InstallationSetupSection() {
           {result?.notice || 'Inspect RetroBat folders before choosing a diagnostic profile. No frontend files are changed.'}
         </div>
         {!busy && result?.success && !result.profiles?.length && (
-          <div>No installations found. Choose a folder or continue without one.</div>
+          <div>No installations found. If RetroBat is on an SD card or another drive, plug it in and use Refresh diagnostics, or choose the folder. You can continue without one.</div>
         )}
         <ScrollFade maxHeight="36vh" refresh={preview?.id || result?.profiles?.length || 0}>
           <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
