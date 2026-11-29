@@ -51,7 +51,10 @@ def _path_key(path):
 
 def _restore_lock(destination):
     key = hashlib.sha256(os.fsencode(_path_key(destination))).hexdigest()
-    return ProcessLock(Path(destination).parent / f'.ludo-restore-{key}.lock')
+    # These locks live next to user save files; remove them when the restore
+    # finishes or aborts so the save directory is not left with leftovers.
+    return ProcessLock(Path(destination).parent / f'.ludo-restore-{key}.lock',
+                       unlink_on_release=True)
 
 
 def _auxiliary_name(path):

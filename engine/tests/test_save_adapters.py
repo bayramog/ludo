@@ -209,7 +209,8 @@ class RetroBatEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(NotImplementedError, 'unknown'):
             self.adapter()
         (self.emulator / 'snes9x.conf').write_text(
-            '\ufeff[Settings\\Win\\Files]\nDir:Savestates=would-be-ignored-header\n')
+            '\ufeff[Settings\\Win\\Files]\nDir:Savestates=would-be-ignored-header\n',
+            encoding='utf-8')
         with self.assertRaisesRegex(NotImplementedError, 'BOM-prefixed'):
             self.adapter()
 

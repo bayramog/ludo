@@ -71,10 +71,11 @@ class ProcessLock:
     processes; do not pass an acquired instance through fork. Acquisition is
     nonblocking by default; blocking=True waits for ownership.
     """
-    def __init__(self, path):
+    def __init__(self, path, *, unlink_on_release=False):
         self.path = Path(path)
         self._fd = None
         self._guard = threading.Lock()
+        self._unlink_on_release = unlink_on_release
 
     def acquire(self, metadata=None, *, blocking=False):
         with self._guard:
@@ -113,6 +114,13 @@ class ProcessLock:
                 _unlock(fd)
             finally:
                 os.close(fd)
+            if self._unlink_on_release:
+                try:
+                    self.path.unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    pass
 
     close = release
 

@@ -332,6 +332,18 @@ class ProcessLockTests(unittest.TestCase):
         self.assertTrue(owner.done.is_set())
         self.assertTrue(self.child().acquired)
 
+    def test_unlink_on_release_removes_only_owned_lock_files(self):
+        kept = self.lock()
+        self.assertTrue(kept.acquire())
+        kept.release()
+        self.assertTrue(self.path.exists())
+        removable = ProcessLock(self.path.with_name('restore.lock'), unlink_on_release=True)
+        self.assertTrue(removable.acquire())
+        self.assertTrue(removable.path.exists())
+        removable.release()
+        self.assertFalse(removable.path.exists())
+        self.assertTrue(self.path.exists())
+
 
 class WindowsApiTests(unittest.TestCase):
     """Exercise Windows error classification on every host, not a native proof."""

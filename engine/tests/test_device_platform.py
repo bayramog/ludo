@@ -127,6 +127,16 @@ class DevicePlatformTests(unittest.TestCase):
             settings.load_settings()
         self.assertEqual(settings.get('Device', 'device_platform'), 'Linux')
 
+    def test_win32_getlogin_failure_falls_back_to_username(self):
+        env = patch.dict(os.environ, USERNAME='ci-user', USER='ci-user')
+        env.start(); self.addCleanup(env.stop)
+        denied = OSError(25, 'Inappropriate ioctl for device')
+        with patch.object(sys, 'platform', 'win32'),                 patch('os.getlogin', side_effect=denied):
+            settings = SettingsManager()
+        self.assertEqual(settings.get('Device', 'device_platform'), 'Windows')
+        self.assertIn('device_platform = Windows',
+                      settings.config_file.read_text(encoding='utf-8'))
+
 
 if __name__ == '__main__':
     unittest.main()

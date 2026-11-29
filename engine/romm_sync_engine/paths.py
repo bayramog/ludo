@@ -218,3 +218,67 @@ def cache_dir() -> Path:
 def machine_cache_dir() -> Path:
     """Cache shared by every profile: downloads of firmware and core data."""
     return installation_dir() / "cache"
+
+
+def canonical_fs_path(path):
+    """Return an existing path with Windows 8.3 short names expanded.
+
+    Path.resolve() does not always expand ``RUNNER~1``-style names, so
+    containment checks like Path.relative_to can fail when one side was
+    created with the long name and the other came from TEMP or a shortcut.
+    GetLongPathNameW is preferred; os.path.realpath is the fallback. A path
+    that does not exist is expanded at the longest existing prefix and the
+    remaining parts are appended. Non-Windows hosts just resolve().
+    """
+    path = Path(path)
+    if os.name != 'nt':
+        try:
+            return path.resolve()
+        except OSError:
+            return path
+    try:
+        expanded = _windows_long_path(path)
+    except OSError:
+        try:
+            expanded = Path(_strip_extended_path(os.path.realpath(path)))
+        except OSError:
+            return path
+    return Path(_strip_extended_path(expanded))
+
+
+def _strip_extended_path(path):
+    value = str(path)
+    prefix = '\\\\?\\'
+    unc = prefix + 'unc' + prefix[-1]
+    if value.casefold().startswith(unc.casefold()):
+        return '\\\\' + value[8:]
+    if value.startswith(prefix):
+        return value[4:]
+    return value
+
+
+def _windows_long_path(path):
+    import ctypes
+    from ctypes import wintypes
+
+    GetLongPathNameW = ctypes.windll.kernel32.GetLongPathNameW
+    GetLongPathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    GetLongPathNameW.restype = wintypes.DWORD
+
+    suffix = []
+    current = Path(path)
+    while True:
+        text = str(current)
+        size = GetLongPathNameW(text, None, 0)
+        if size:
+            buf = ctypes.create_unicode_buffer(size)
+            written = GetLongPathNameW(text, buf, size)
+            if written:
+                long_name = Path(buf.value)
+                return long_name.joinpath(*reversed(suffix)) if suffix else long_name
+        if current.parent == current:
+            break
+        suffix.append(current.name)
+        current = current.parent
+    return Path(path)
+

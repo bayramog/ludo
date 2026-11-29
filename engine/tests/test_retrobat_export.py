@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from PIL import Image
 from romm_sync_engine import retrobat_export as export
+from romm_sync_engine.paths import canonical_fs_path
 
 
 def png():
@@ -569,6 +570,41 @@ class RetroBatExportTests(unittest.TestCase):
                 f"<gameList><game><path>{path}</path></game></gameList>", encoding="utf-8")
             with self.subTest(path=path), self.assertRaises(ValueError):
                 self.exporter.preview([self.game])
+
+    def test_windows_short_and_long_frontend_paths_do_not_duplicate(self):
+        long_root = canonical_fs_path(self.root)
+        self.assertEqual(export.relative_rom_path(long_root, self.rom), "./" + self.rom.name)
+        if os.name != "nt":
+            return
+        short_root = _windows_short_path(self.root)
+        if short_root is None or Path(short_root) == long_root:
+            return
+        short_rom = str(Path(short_root) / self.rom.name)
+        tree = ET.Element("gameList")
+        node = ET.SubElement(tree, "game")
+        ET.SubElement(node, "path").text = short_rom
+        self.exporter.gamelist.write_bytes(ET.tostring(tree))
+        with patch.dict(os.environ, HOME=self.temp.name, USERPROFILE=self.temp.name):
+            self.apply()
+        self.assertEqual(len(ET.fromstring(self.exporter.gamelist.read_bytes()).findall("game")), 1)
+        self.assertEqual(export.relative_rom_path(long_root, short_rom), "./" + self.rom.name)
+        self.assertEqual(export.relative_rom_path(short_root, self.rom), "./" + self.rom.name)
+
+
+def _windows_short_path(path):
+    import ctypes
+    from ctypes import wintypes
+    GetShortPathNameW = ctypes.windll.kernel32.GetShortPathNameW
+    GetShortPathNameW.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    GetShortPathNameW.restype = wintypes.DWORD
+    text = str(path)
+    size = GetShortPathNameW(text, None, 0)
+    if not size:
+        return None
+    buf = ctypes.create_unicode_buffer(size)
+    if not GetShortPathNameW(text, buf, size):
+        return None
+    return buf.value
 
 
 if __name__ == "__main__":

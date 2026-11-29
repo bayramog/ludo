@@ -355,7 +355,7 @@ unittest.main()
         link, target = self.root / 'link', self.root / 'target'
         denied = OSError(1314, 'privilege not held')
         denied.winerror = 1314
-        with patch('link_support.os.name', 'nt'), \
+        with patch('link_support.windows_host', return_value=True), \
                 patch.object(Path, 'symlink_to', side_effect=denied), \
                 patch('sys.stdout', stdout):
             with self.assertRaises(unittest.SkipTest) as caught:

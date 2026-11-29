@@ -16,6 +16,10 @@ assert.equal(process.platform, "win32", "Run this native probe on Windows");
 const require = createRequire(import.meta.url);
 const executablePath = require("electron");
 const repo = fileURLToPath(new URL("../../", import.meta.url));
+function longPath(value) {
+  if (process.platform !== "win32") return value;
+  try { return fs.realpathSync.native(value); } catch { return value; }
+}
 const python = process.env.ROMM_PYTHON || "python";
 const probe = path.join(repo, "desktop/tests/windows_tray_probe.py");
 const py = (...args) => JSON.parse(execFileSync(python, [probe, ...args], { encoding: "utf8", timeout: 5000 }));
@@ -40,7 +44,7 @@ async function until(check, bound = 15000) {
 
 for (const mode of ["ON Quit", "ON kill Electron", "OFF close"]) {
   test(mode + ": live close policy and bounded owned-tree cleanup", { timeout: 120000 }, async () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "Ludo tray İzmir "));
+    const root = longPath(fs.mkdtempSync(path.join(longPath(os.tmpdir()), "Ludo tray İzmir ")));
     let application, owner, second, mainProcess, bodyError, tree = [];
     const desktop = path.join(root, "desktop");
     try {

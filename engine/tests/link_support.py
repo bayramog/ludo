@@ -19,6 +19,15 @@ from test_support import LINK_PROBE_SKIP_MARKER
 SYMLINK_PRIVILEGE_NOT_HELD = 1314
 
 
+def windows_host():
+    """Isolated so tests can simulate WinError 1314 without patching os.name.
+
+    pathlib.Path uses the process-wide os.name; patching that on Linux/macOS
+    makes Path() try to construct WindowsPath and raise NotImplementedError.
+    """
+    return os.name == 'nt'
+
+
 def make_link(test, link, target, *, directory=False):
     """Create ``link`` -> ``target``; return 'symlink' or 'junction'."""
     link, target = Path(link), Path(target)
@@ -26,7 +35,7 @@ def make_link(test, link, target, *, directory=False):
         link.symlink_to(target, target_is_directory=directory)
         return 'symlink'
     except OSError as error:
-        if os.name != 'nt' or getattr(error, 'winerror', None) != SYMLINK_PRIVILEGE_NOT_HELD:
+        if not windows_host() or getattr(error, 'winerror', None) != SYMLINK_PRIVILEGE_NOT_HELD:
             raise
     if directory:
         import _winapi
