@@ -35,6 +35,9 @@ export type EmuStatus = {
   // Emulators outside RetroArch that own a platform outright (Eden for Switch).
   // Independent of `installed` above: their games play with no RetroArch here.
   standalone: EmuStandalone[];
+  // When a RetroBat installation is bound, per-system readiness comes from
+  // es_systems + the emulators\ folder, not only RetroArch / Eden / Cemu.
+  retrobat?: EmuRetrobat | null;
   save_dirs: Record<string, string>;
   retroarch_save_dir?: string;
   bios_dir: string;
@@ -55,6 +58,21 @@ export type EmuStandalone = {
   key: string; name: string; installed: boolean; executable: string;
   // Lowercase tokens matched against a game's platform name and slug.
   platforms: string[];
+};
+
+export type EmuRetrobatSystem = {
+  name: string; emulator: string; core: string; playable: boolean;
+  reason?: string;
+};
+
+export type EmuRetrobat = {
+  root: string;
+  version: string;
+  launcher: boolean;
+  systems: EmuRetrobatSystem[];
+  emulators_installed: string[];
+  emulators_missing: string[];
+  playable_systems: string[];
 };
 
 // ── Emulator status ─────────────────────────────────────────────────────────
@@ -95,6 +113,7 @@ export async function loadEmulatorStatus(refresh = false): Promise<EmuStatus | n
           core_count: r.core_count || 0,
           stale_paths: r.stale_paths || [],
           standalone: r.standalone || [],
+          retrobat: r.retrobat || null,
           save_dirs: r.save_dirs || {},
           retroarch_save_dir: r.retroarch_save_dir || '',
           bios_dir: r.bios_dir || '',
@@ -234,6 +253,17 @@ export function standaloneFor(status: EmuStatus | null,
   const hay = `${platform || ''} ${slug || ''}`.toLowerCase();
   if (!hay.trim()) return null;
   return status.standalone.find((s) => s.platforms.some((p) => hay.includes(p))) || null;
+}
+
+export function retrobatSystemFor(status: EmuStatus | null,
+                           platform?: string | null,
+                           slug?: string | null): EmuRetrobatSystem | null {
+  const systems = status?.retrobat?.systems;
+  if (!systems?.length) return null;
+  const tokens = [slug, platform].filter(Boolean).map((s) => String(s).toLowerCase());
+  if (!tokens.length) return null;
+  return systems.find((s) => tokens.some((tok) => tok === s.name.toLowerCase()
+    || tok.includes(s.name.toLowerCase()) || s.name.toLowerCase().includes(tok))) || null;
 }
 
 // ─── Per-platform sync ───────────────────────────────────────────────────────

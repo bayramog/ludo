@@ -1086,6 +1086,7 @@ class LudoBackend:
         from romm_sync_engine.retrobat_launcher import RetroBatLauncher
         self._retrobat_launcher = (RetroBatLauncher(self._host.retrobat_root)
                                    if self._host.retrobat_root is not None else None)
+        self._retrobat_installation = None
         self._rpc_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix='ludo-rpc')
         self._rpc_jobs = {}
         self._rpc_jobs_lock = threading.RLock()
@@ -1295,6 +1296,7 @@ class LudoBackend:
 
         self._settings = SettingsManager()
         self._retroarch = RetroArchInterface()
+        self._bind_retrobat()
         self._steam_manager = SteamShortcutManager(
             retroarch_interface=self._retroarch,
             settings=self._settings,
@@ -2946,21 +2948,24 @@ class LudoBackend:
             # Auto-enable RetroArch settings if disabled (Option B: always-on approach)
             if self._retroarch:
                 try:
-                    network_ok, _ = self._retroarch.check_network_commands_config()
-                    if not network_ok:
-                        # Only claim it when it worked: this fails by design
-                        # until RetroArch has written a retroarch.cfg, and the
-                        # log said "Auto-enabled" on every poll regardless,
-                        # which hid the fact that it never took. Launches carry
-                        # the setting themselves via --appendconfig anyway.
-                        ok, why = self._retroarch.enable_retroarch_setting('network_commands')
-                        logging.info("Auto-enabled network commands" if ok
-                                     else f"Network commands not enabled yet: {why}")
-
-                    thumbnail_ok, _ = self._retroarch.check_savestate_thumbnail_config()
-                    if not thumbnail_ok:
-                        self._retroarch.enable_retroarch_setting('savestate_thumbnails')
-                        logging.info("Auto-enabled save state thumbnails")
+                    # RetroBat's emulatorLauncher owns retroarch.cfg per
+                    # launch. Do not rewrite the last-session paths or
+                    # settings under the selected installation.
+                    if getattr(self, '_retrobat_installation', None) is None:
+                        network_ok, _ = self._retroarch.check_network_commands_config()
+                        if not network_ok:
+                            # Only claim it when it worked: this fails by design
+                            # until RetroArch has written a retroarch.cfg, and the
+                            # log said "Auto-enabled" on every poll regardless,
+                            # which hid the fact that it never took. Launches carry
+                            # the setting themselves via --appendconfig anyway.
+                            ok, why = self._retroarch.enable_retroarch_setting('network_commands')
+                            logging.info("Auto-enabled network commands" if ok
+                                         else f"Network commands not enabled yet: {why}")
+                        thumbnail_ok, _ = self._retroarch.check_savestate_thumbnail_config()
+                        if not thumbnail_ok:
+                            self._retroarch.enable_retroarch_setting('savestate_thumbnails')
+                            logging.info("Auto-enabled save state thumbnails")
                 except Exception as e:
                     logging.debug(f"Auto-enable settings error: {e}")
 
@@ -4691,6 +4696,7 @@ class LudoBackend:
                 return {'success': True, 'changed': []}
 
             logging.info(f"Library paths changed: {changed}")   # set() persists
+            self._bind_retrobat()
             # Save/state watchers were bound to the old directories, and cores /
             # BIOS discovery ran against the old emulator path — the same restart
             # save_config and repair_emulator_paths do after touching these.
@@ -5738,7 +5744,17 @@ class LudoBackend:
             # stall get_config or the status poll on the desktop
             # backend's single asyncio loop.
             work = ra.refresh_installation if refresh else ra.emulator_status
-            status = await asyncio.to_thread(work)
+            def combined():
+                self._bind_retrobat()
+                status = work()
+                inst = getattr(self, '_retrobat_installation', None)
+                if inst is not None:
+                    from romm_sync_engine import retrobat_play as play
+                    status = {**status, 'retrobat': play.inventory(inst)}
+                    if status['retrobat'].get('launcher'):
+                        status['installed'] = True
+                return status
+            status = await asyncio.to_thread(combined)
             return {'success': True, **status}
         except Exception as e:
             logging.error(f"get_emulator_status error: {e}", exc_info=True)
@@ -12534,6 +12550,68 @@ class LudoBackend:
             logging.warning(f"could not resolve a state to resume: {e}")
             return None
 
+
+    def _library_paths_for_retrobat(self):
+        settings = getattr(self, '_settings', None)
+        get = settings.get if settings is not None else lambda *a, **k: ''
+        return [
+            get('Download', 'rom_directory', '') or '',
+            get('Download', 'save_directory', '') or '',
+            get('BIOS', 'custom_path', '') or '',
+            str(self._host.retrobat_root) if getattr(self._host, 'retrobat_root', None) else '',
+        ]
+
+    def _retrobat_gameinfo_dir(self):
+        try:
+            from romm_sync_engine import paths as _paths
+            base = Path(_paths.machine_dir()) / 'retrobat-gameinfo'
+        except Exception:
+            base = Path(getattr(self._host, 'download_dir', '.') or '.') / 'retrobat-gameinfo'
+        return base
+
+    def _bind_retrobat(self):
+        """Bind the selected/discovered RetroBat root for Play, status and saves.
+
+        Does not require LUDO_RETROBAT_ROOT. A missing or ambiguous root
+        leaves the existing RetroArch launcher in place. Once a root is
+        bound, Play never falls back to launching retroarch.exe directly.
+        """
+        from dataclasses import replace
+        from romm_sync_engine import retrobat_play as play
+        from romm_sync_engine.retrobat_launcher import RetroBatLauncher
+
+        root = play.discover_root(self._library_paths_for_retrobat())
+        if root is None:
+            # An explicit host root (LUDO_RETROBAT_ROOT / tests) still owns
+            # Play; we just cannot auto-resolve es_systems yet. Do not drop
+            # that launcher and silently fall back to retroarch.exe.
+            if getattr(self._host, 'retrobat_root', None) is not None:
+                self._retrobat_installation = None
+                return None
+            self._retrobat_launcher = None
+            self._retrobat_installation = None
+            return None
+        try:
+            installation = play.bind_installation(root)
+        except Exception as exc:
+            logging.warning('Could not bind RetroBat installation at %s: %s', root, exc)
+            self._retrobat_launcher = None
+            self._retrobat_installation = None
+            return None
+        same = (
+            self._retrobat_installation is not None
+            and os.path.normcase(str(self._retrobat_installation.root))
+            == os.path.normcase(str(installation.root))
+            and self._retrobat_launcher is not None
+        )
+        self._retrobat_installation = installation
+        self._host = replace(self._host, retrobat_root=Path(installation.root))
+        if not same:
+            self._retrobat_launcher = RetroBatLauncher(Path(installation.root))
+        if self._retroarch is not None:
+            play.apply_save_roots(self._retroarch, installation)
+        return installation
+
     async def launch_game(self, rom_id: int, disc: str = None, sibling_rom_id: int = None,
                           resume: bool = False, retrobat_context: dict = None):
         """Launch a downloaded game in RetroArch (A button on a downloaded card).
@@ -12618,7 +12696,8 @@ class LudoBackend:
                     pass
             if not g or not g.get('is_downloaded') or not g.get('local_path'):
                 return {'success': False, 'message': 'Game not downloaded'}
-            if self._host.retrobat_root is not None:
+            self._bind_retrobat()
+            if self._retrobat_launcher is not None:
                 return await self._launch_retrobat_game(
                     g, retrobat_context, disc=disc, resume=resume)
             if retrobat_context is not None:
@@ -12733,7 +12812,16 @@ class LudoBackend:
         if resume:
             return {'success': False, 'message': 'RetroBat state resume is not implemented; use normal Play'}
         def launch(work):
-            context = LaunchContext.from_dict(data)
+            if data is None:
+                from romm_sync_engine import retrobat_play as play
+                if self._retrobat_installation is None:
+                    raise ValueError('RetroBat needs a resolved frontend launch context')
+                context = play.build_launch_context(
+                    self._retrobat_installation, game['local_path'],
+                    self._platform_slug_for(game),
+                    gameinfo_dir=self._retrobat_gameinfo_dir())
+            else:
+                context = LaunchContext.from_dict(data)
             local = Path(game['local_path']).resolve(strict=True)
             rom = Path(context.rom)
             if not rom.is_absolute():

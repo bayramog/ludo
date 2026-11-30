@@ -8628,6 +8628,9 @@ class RetroArchInterface:
         Returns '' when no emulator is detected, since there is nothing to guess
         from.
         """
+        retrobat_saves = getattr(self, '_retrobat_saves_root', None)
+        if retrobat_saves:
+            return str(retrobat_saves)
         configured = self._retroarch_cfg_value('savefile_directory')
         if configured:
             return configured
@@ -12461,7 +12464,12 @@ class RetroArchInterface:
                 directories_to_scan = self._save_scan_dirs(directory)
                 
                 root_real = directory.resolve()
+                skip_root = getattr(self, '_retrobat_saves_root', None)
                 for scan_dir in directories_to_scan:
+                    if skip_root is not None:
+                        from .retrobat_play import should_skip_save_scan
+                        if should_skip_save_scan(scan_dir, skip_root):
+                            continue
                     for file_path in scan_dir.glob('*'):
                         # A link to a file that is itself in this save folder
                         # is the same save twice: Ludo's link for PCEE2 (see
@@ -12540,6 +12548,18 @@ class RetroArchInterface:
         local = (self.get_save_files() or {}).get(save_type, [])
         candidates = [f for f in local if f.get('name', '').startswith(base)]
         exact = [f for f in candidates if f.get('name') == tgt_name]
+        inst = getattr(self, '_retrobat_installation', None)
+        if inst is not None and default_dir is None and game:
+            from .retrobat_play import save_sync_policy, simple_save_dir, system_for_game
+            slug = (game.get('platform_slug')
+                    or (game.get('romm_data') or {}).get('platform_slug') or '')
+            local = game.get('local_path') or ''
+            try:
+                system = system_for_game(inst, local, slug) if local else slug
+            except Exception:
+                system = slug
+            if system and save_sync_policy(system) == 'simple-files':
+                default_dir = str(simple_save_dir(inst, system))
         if default_dir:
             dest_dir = Path(default_dir)
         elif exact:

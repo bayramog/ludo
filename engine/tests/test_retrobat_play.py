@@ -1,0 +1,157 @@
+"""Play-context, inventory, and save-policy helpers for a RetroBat root."""
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from romm_sync_engine import retrobat as R
+from romm_sync_engine import retrobat_play as P
+
+
+SYSTEMS = """<?xml version="1.0"?>
+<systemList>
+  <system>
+    <name>gb</name>
+    <path>~\\..\\roms\\gb</path>
+    <hardware>portable</hardware>
+    <emulators>
+      <emulator name="libretro"><cores><core>gambatte</core><core>sameboy</core></cores></emulator>
+    </emulators>
+  </system>
+  <system>
+    <name>snes</name>
+    <path>~\\..\\roms\\snes</path>
+    <hardware>console</hardware>
+    <emulators>
+      <emulator name="libretro"><cores><core>snes9x</core><core>bsnes</core></cores></emulator>
+      <emulator name="snes9x"><cores></cores></emulator>
+    </emulators>
+  </system>
+  <system>
+    <name>switch</name>
+    <path>~\\..\\roms\\switch</path>
+    <hardware>console</hardware>
+    <emulators>
+      <emulator name="libretro"><cores><core>yuzu</core></cores></emulator>
+      <emulator name="eden"><cores></cores></emulator>
+    </emulators>
+  </system>
+  <system>
+    <name>gamecube</name>
+    <path>~\\..\\roms\\gamecube</path>
+    <hardware>console</hardware>
+    <emulators>
+      <emulator name="dolphin"><cores></cores></emulator>
+    </emulators>
+  </system>
+</systemList>
+"""
+
+
+class RetroBatPlayTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix='.retrobat-play-')
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / 'RetroBat'
+        home = self.root / 'emulationstation'
+        settings = home / '.emulationstation'
+        settings.mkdir(parents=True)
+        (home / 'emulatorLauncher.cfg').write_text(
+            'home=.\\.emulationstation\nbios=.\\..\\bios\nsaves=.\\..\\saves\n'
+            'screenshots=.\\..\\screenshots\n', encoding='utf-8')
+        (home / 'emulatorLauncher.exe').write_bytes(b'MZ')
+        (settings / 'es_systems.cfg').write_text(SYSTEMS, encoding='utf-8')
+        (settings / 'es_settings.cfg').write_text(
+            '<?xml version="1.0"?><config>\n'
+            '<string name="switch.emulator" value="eden"/>\n'
+            '</config>\n', encoding='utf-8')
+        for name in ('roms', 'saves', 'bios', 'screenshots', 'emulators', 'system'):
+            (self.root / name).mkdir()
+        (self.root / 'system' / 'version.info').write_text('8.4.0', encoding='utf-8')
+        for emu in ('retroarch', 'eden', 'snes9x'):
+            folder = self.root / 'emulators' / emu
+            folder.mkdir()
+            (folder / f'{emu}.exe').write_bytes(b'MZ')
+        # Dolphin is listed in es_systems but not installed.
+        for system in ('gb', 'snes', 'switch', 'gamecube'):
+            (self.root / 'roms' / system).mkdir()
+            (self.root / 'saves' / system).mkdir()
+        self.gb = self.root / 'roms' / 'gb' / 'Tetris.gb'
+        self.gb.write_bytes(b'ROM')
+        self.snes = self.root / 'roms' / 'snes' / 'Game.sfc'
+        self.snes.write_bytes(b'ROM')
+        self.switch = self.root / 'roms' / 'switch' / 'Game.nsp'
+        self.switch.write_bytes(b'ROM')
+        self.gc = self.root / 'roms' / 'gamecube' / 'Game.iso'
+        self.gc.write_bytes(b'ROM')
+        self.inst = R.inspect_installation(self.root)
+
+    def test_discover_root_from_library_paths_without_env(self):
+        found = P.discover_root(
+            [str(self.root / 'roms'), str(self.root / 'saves')],
+            environ={})
+        self.assertEqual(found.resolve(), self.root.resolve())
+        self.assertIsNone(P.discover_root(['/tmp/elsewhere'], environ={}))
+
+    def test_env_root_wins_when_valid(self):
+        found = P.discover_root(['/tmp/elsewhere'], environ={
+            'LUDO_RETROBAT_ROOT': str(self.root)})
+        self.assertEqual(found.resolve(), self.root.resolve())
+
+    def test_play_defaults_to_first_es_systems_emulator_and_core(self):
+        ctx = P.build_launch_context(
+            self.inst, self.snes, 'snes',
+            gameinfo_dir=Path(self.temp.name) / 'info')
+        self.assertEqual(ctx.system, 'snes')
+        self.assertEqual(ctx.emulator, 'libretro')
+        self.assertEqual(ctx.core, 'snes9x')
+        self.assertEqual(Path(ctx.rom).resolve(), self.snes.resolve())
+        info = Path(ctx.gameinfo)
+        self.assertTrue(info.is_file())
+        self.assertFalse(str(info).startswith(str(self.root)))
+        xml = ET.parse(info).getroot()
+        self.assertEqual(len(xml.findall('game')), 1)
+        self.assertEqual(Path(xml.find('game/path').text).resolve(), self.snes.resolve())
+
+    def test_es_settings_per_system_override_selects_eden_without_a_core(self):
+        ctx = P.build_launch_context(
+            self.inst, self.switch, 'switch',
+            gameinfo_dir=Path(self.temp.name) / 'info')
+        self.assertEqual(ctx.emulator, 'eden')
+        self.assertEqual(ctx.core, '')
+
+    def test_inventory_marks_installed_and_missing_emulators(self):
+        status = P.inventory(self.inst)
+        self.assertTrue(status['launcher'])
+        self.assertEqual(status['version'], '8.4.0')
+        playable = {s['name']: s['playable'] for s in status['systems']}
+        self.assertTrue(playable['gb'])
+        self.assertTrue(playable['snes'])
+        self.assertTrue(playable['switch'])
+        self.assertFalse(playable['gamecube'])
+        self.assertIn('eden', status['emulators_installed'])
+        self.assertIn('dolphin', status['emulators_missing'])
+        self.assertTrue(P.system_is_playable(status, slug='gb'))
+        self.assertIs(P.system_is_playable(status, system='gamecube'), False)
+        self.assertIsNone(P.system_is_playable(status, slug='nope'))
+
+    def test_save_policy_keeps_simple_files_and_blocks_shared_containers(self):
+        self.assertEqual(P.save_sync_policy('gb', 'libretro'), 'simple-files')
+        self.assertEqual(P.save_sync_policy('snes', 'snes9x'), 'simple-files')
+        self.assertEqual(P.save_sync_policy('gamecube', 'dolphin'), 'shared-container')
+        self.assertEqual(P.save_sync_policy('switch', 'eden'), 'shared-container')
+        self.assertEqual(P.save_sync_policy('ps2', 'pcsx2'), 'shared-container')
+        self.assertEqual(P.save_sync_policy('msx1', 'openmsx'), 'unknown')
+        saves = Path(self.inst.paths['saves'])
+        self.assertTrue(P.should_skip_save_scan(saves / 'gamecube', saves))
+        self.assertTrue(P.should_skip_save_scan(saves / 'switch', saves))
+        self.assertFalse(P.should_skip_save_scan(saves / 'gb', saves))
+        self.assertEqual(P.simple_save_dir(self.inst, 'gb'), saves / 'gb')
+
+
+if __name__ == '__main__':
+    unittest.main()
