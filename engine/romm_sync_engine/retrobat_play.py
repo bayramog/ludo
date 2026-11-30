@@ -232,13 +232,22 @@ def write_gameinfo(rom_path: Path, dest_dir: Path) -> Path:
 
 def build_launch_context(installation: R.RetroBatInstallation, rom_path,
                          slug=None, *, gameinfo_dir: Path,
-                         controllers=()) -> LaunchContext:
-    """Frontend-equivalent Play context from es_systems / es_settings."""
+                         controllers=None) -> LaunchContext:
+    """Frontend-equivalent Play context from es_systems / es_settings.
+
+    When ``controllers`` is omitted, connected gamepads are enumerated in
+    EmulationStation order so emulatorLauncher receives the same -pN* pairs
+    ES would send. Pass an explicit tuple (including empty) to disable
+    enumeration, as tests do.
+    """
     rom = Path(rom_path).resolve(strict=True)
     system = system_for_game(installation, rom, slug)
     node = _system_nodes(installation)[system]
     emulator, core = _effective_choices(installation, system, rom, node)
     gameinfo = write_gameinfo(rom, Path(gameinfo_dir))
+    if controllers is None:
+        from .retrobat_controllers import enumerate_connected_controllers
+        controllers = enumerate_connected_controllers(installation)
     return LaunchContext(
         system=system, emulator=emulator, core=core, rom=str(rom),
         gameinfo=str(gameinfo), systems_file=str(_systems_file(installation)),

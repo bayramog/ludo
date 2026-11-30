@@ -312,6 +312,63 @@ class RetroBatPlayTests(unittest.TestCase):
         refreshed_names = [e['name'] for e in refreshed.get('saves', [])]
         self.assertIn('Other.srm', refreshed_names)
 
+    def test_retrobat_guid_clears_sdl_name_crc(self):
+        from romm_sync_engine.retrobat_controllers import retrobat_guid_string
+        # Live SDL 2.32 GUID for the Ally built-in pad includes a name CRC
+        # at bytes 2-3; RetroBat/ES zero that field (es_input.cfg / -p1guid).
+        live = bytes.fromhex('03001101050b00004c1b000002007200')
+        self.assertEqual(retrobat_guid_string(live),
+                         '03000000050b00004c1b000002007200')
+        already = bytes.fromhex('03000000050b00004c1b000002007200')
+        self.assertEqual(retrobat_guid_string(already), already.hex())
+        with self.assertRaises(ValueError):
+            retrobat_guid_string(b'short')
+
+    def test_build_launch_context_enumerates_connected_pads(self):
+        from romm_sync_engine.retrobat_launcher import Controller
+        pad = Controller(
+            player=1, index=0, guid='03000000050b00004c1b000002007200',
+            name='ASUSTeK Computer Inc.', nbbuttons=16, nbhats=1, nbaxes=6,
+            path=r'USB\VID_0B05&PID_1B4C&MI_05\7&1F2FAD3&0&0005')
+        with mock.patch(
+                'romm_sync_engine.retrobat_controllers.enumerate_connected_controllers',
+                return_value=(pad,)) as enum:
+            ctx = P.build_launch_context(
+                self.inst, self.gb, 'gb',
+                gameinfo_dir=Path(self.temp.name) / 'info-pads')
+        enum.assert_called_once_with(self.inst)
+        self.assertEqual(ctx.controllers, (pad,))
+        argv = pad.argv()
+        self.assertEqual(argv[argv.index('-p1guid') + 1], pad.guid)
+        self.assertEqual(argv[argv.index('-p1index') + 1], '0')
+        self.assertEqual(argv[argv.index('-p1name') + 1], pad.name)
+        self.assertEqual(argv[argv.index('-p1path') + 1], pad.path)
+        self.assertEqual(argv[argv.index('-p1nbbuttons') + 1], '16')
+        self.assertEqual(argv[argv.index('-p1nbhats') + 1], '1')
+        self.assertEqual(argv[argv.index('-p1nbaxes') + 1], '6')
+
+    def test_build_launch_context_keeps_explicit_empty_controllers(self):
+        with mock.patch(
+                'romm_sync_engine.retrobat_controllers.enumerate_connected_controllers') as enum:
+            ctx = P.build_launch_context(
+                self.inst, self.gb, 'gb',
+                gameinfo_dir=Path(self.temp.name) / 'info-empty',
+                controllers=())
+        enum.assert_not_called()
+        self.assertEqual(ctx.controllers, ())
+
+    def test_enumerate_connected_controllers_logs_when_unavailable(self):
+        from romm_sync_engine.retrobat_controllers import enumerate_connected_controllers
+        with self.assertLogs('romm_sync_engine.retrobat_controllers',
+                             level='INFO') as logged:
+            pads = enumerate_connected_controllers(self.inst)
+        self.assertEqual(pads, ())
+        self.assertTrue(any(
+            'emulatorLauncher will get no -pN* controller pairs' in line
+            for line in logged.output))
+
+
+
 
 if __name__ == '__main__':
     unittest.main()
