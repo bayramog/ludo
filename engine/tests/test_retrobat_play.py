@@ -3,6 +3,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
@@ -186,6 +187,19 @@ class RetroBatPlayTests(unittest.TestCase):
         self.assertNotIn('deep.srm', names)
         self.assertTrue(any(path.name == 'gb' or 'gb' in path.parts for path in walked))
         self.assertFalse(any('mame' in path.parts for path in walked))
+
+    def test_inventory_reads_es_settings_once_per_build(self):
+        calls = {'n': 0}
+        original = R._settings
+        def wrapped(path):
+            calls['n'] += 1
+            return original(path)
+        with mock.patch.object(R, '_settings', wrapped):
+            P._INVENTORY_CACHE.clear()
+            P.inventory(self.inst, refresh=True)
+            P.inventory(self.inst, refresh=True)
+        self.assertEqual(calls['n'], 2)
+
 
 
 if __name__ == '__main__':

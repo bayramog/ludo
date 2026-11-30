@@ -1192,6 +1192,26 @@ class LudoBackend:
 
     _RPC_DRAIN_TIMEOUT = 2.0
     _STARTUP_STATUS_TIMEOUT = 8.0
+    _EMULATOR_STATUS_TIMEOUT = 8.0
+
+    @staticmethod
+    def _run_timed(fn, timeout, name):
+        """Run fn in a throwaway thread; never occupy the default executor."""
+        box = {}
+        def run():
+            try:
+                box['ok'] = fn()
+            except Exception as exc:
+                box['err'] = exc
+        worker = threading.Thread(target=run, name=f'{name}-work', daemon=True)
+        worker.start()
+        worker.join(timeout)
+        if worker.is_alive():
+            raise TimeoutError(f'{name} did not finish within {timeout}s')
+        if 'err' in box:
+            raise box['err']
+        return box['ok']
+
 
     async def _run_rpc_io(self, function, *args):
         work = _RPCWork()
@@ -5794,7 +5814,10 @@ class LudoBackend:
                     "get_emulator_status: bind=%.3fs ra=%.3fs inventory=%.3fs refresh=%s",
                     t1 - t0, t2 - t1, time.perf_counter() - t2, refresh)
                 return status
-            status = await asyncio.to_thread(combined)
+            # A private thread, not the default executor: a stuck XML parse
+            # must not wedge get_config and every other to_thread RPC.
+            status = await asyncio.to_thread(
+                self._run_timed, combined, self._EMULATOR_STATUS_TIMEOUT, 'get_emulator_status')
             return {'success': True, **status}
         except Exception as e:
             logging.error(f"get_emulator_status error: {e}", exc_info=True)

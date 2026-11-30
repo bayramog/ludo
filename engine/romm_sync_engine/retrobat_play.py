@@ -9,6 +9,7 @@ adapters and are left as explicit extension points.
 from __future__ import annotations
 
 import os
+import threading
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -168,17 +169,19 @@ def _emulator_entries(node: ET.Element) -> list[tuple[str, list[str]]]:
 
 
 def _effective_choices(installation: R.RetroBatInstallation, system: str,
-                       rom_path: Path, node: ET.Element) -> tuple[str, str]:
+                       rom_path: Path, node: ET.Element, settings=None) -> tuple[str, str]:
     entries = _emulator_entries(node)
     if not entries:
         raise R.RetroBatError(f'No emulator inventory for {system}')
     default_emu, default_cores = entries[0]
     default_core = default_cores[0] if default_cores else ''
-    effective = {}
-    try:
-        effective = R._settings(_settings_file(installation))
-    except R.RetroBatError:
-        effective = {}
+    if settings is None:
+        try:
+            effective = R._settings(_settings_file(installation))
+        except R.RetroBatError:
+            effective = {}
+    else:
+        effective = settings
     game_key = rom_path.name.replace('=', '').replace('#', '').lower()
     merged = {}
     for prefix in ('global.', system.lower() + '.',
@@ -267,6 +270,7 @@ def emulator_is_installed(installation: R.RetroBatInstallation, emulator: str) -
 
 
 _INVENTORY_CACHE: dict[tuple, dict] = {}
+_INVENTORY_LOCK = threading.Lock()
 
 
 def _inventory_cache_key(installation: R.RetroBatInstallation):
@@ -287,7 +291,17 @@ def inventory(installation: R.RetroBatInstallation, *, refresh: bool = False) ->
     key = _inventory_cache_key(installation)
     if not refresh and key in _INVENTORY_CACHE:
         return _INVENTORY_CACHE[key]
+    with _INVENTORY_LOCK:
+        if not refresh and key in _INVENTORY_CACHE:
+            return _INVENTORY_CACHE[key]
+        return _inventory_uncached(installation, key)
+
+def _inventory_uncached(installation: R.RetroBatInstallation, key) -> dict:
     nodes = _system_nodes(installation)
+    try:
+        settings = R._settings(_settings_file(installation))
+    except R.RetroBatError:
+        settings = {}
     systems = []
     installed, missing = set(), set()
     for name, node in nodes.items():
@@ -299,7 +313,7 @@ def inventory(installation: R.RetroBatInstallation, *, refresh: bool = False) ->
         emulator, cores = entries[0]
         try:
             emulator, core = _effective_choices(
-                installation, name, Path('.'), node)
+                installation, name, Path('.'), node, settings=settings)
         except R.RetroBatError:
             core = cores[0] if cores else ''
         present = emulator_is_installed(installation, emulator)
