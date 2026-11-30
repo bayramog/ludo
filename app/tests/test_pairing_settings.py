@@ -107,3 +107,22 @@ def test_repairing_a_device_without_identifier_sends_its_id(unstarted, monkeypat
     unstarted._settings.set('Device', 'device_id', 'dev-b')
     unstarted._romm_client = _Client({'dev-b': {'id': 'dev-b', 'client_device_identifier': None}})
     assert _start_and_capture(unstarted, monkeypatch) == 'dev-b'
+
+
+def test_qr_pairing_sends_settings_device_platform(unstarted, monkeypatch):
+    """start_qr_pairing forwards Device.device_platform to device_auth_init."""
+    asyncio.run(unstarted.start_qr_pairing("https://romm.example.tv"))
+    unstarted._settings.set('Device', 'device_platform', 'Windows')
+    seen = {}
+
+    def init(self, ident, name, platform=None, client_version=None):
+        seen['platform'] = platform
+        seen['name'] = name
+        seen['client_version'] = client_version
+        return DEVICE_AUTH, None
+
+    monkeypatch.setattr(backend_mod.RomMClient, "device_auth_init", init)
+    result = asyncio.run(unstarted.start_qr_pairing("https://romm.example.tv"))
+    assert result["success"], result.get("message")
+    assert seen['platform'] == 'Windows'
+    assert seen['client_version'] == unstarted._host.version

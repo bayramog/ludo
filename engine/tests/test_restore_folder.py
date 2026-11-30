@@ -82,9 +82,9 @@ def main():
         ra.get_save_files = lambda: {'saves': [{'name': 'Chrono Trigger (USA) (En,Fr).srm',
                                                 'path': str(base / 'elsewhere' / 'Chrono Trigger (USA) (En,Fr).srm')}],
                                      'states': []}
-        check('a copy on disk still wins over the hint',
+        check('the effective directory wins over a stale local copy',
               ra.resolve_restore_dest(None, entry, 'saves', default_dir=saves / 'nds')[0],
-              base / 'elsewhere')
+              saves / 'nds')
 
     print(f"\n{len(FAILURES)} failure(s)" if FAILURES else "\nall passed")
     return 1 if FAILURES else 0

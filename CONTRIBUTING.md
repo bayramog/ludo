@@ -22,7 +22,7 @@ talks to the backend.
 and `decky_plugin/src/host/` each implement it, and both builds resolve the
 `@ludo/host` specifier to their own adapter. Nothing in `ui/app/` imports
 `@decky/*`, and nothing branches on which shell it is in — it asks what the shell
-*can do* (`host.capabilities.selfUpdate`, `.exit`, `.shortcutTile`,
+*can do* (`host.capabilities.updateStrategies`, `.exit`, `.shortcutTile`,
 `.toastPlacement`).
 
 Steam's library-tile machinery and its gamepad-focus internals sit behind their
@@ -33,14 +33,16 @@ version-fragile, and each belongs in one adapter.
 The same rule holds on the Python side. Both shells construct the same
 `LudoBackend`; **neither imports the other**. The handful of facts that genuinely
 differ — the running version, which release asset the updater pulls, where
-downloads may land — are passed in as a `HostProfile` (`app/ludo_app/host.py`)
+downloads may land, the release repository and update strategy — are passed in
+as a `HostProfile` (`app/ludo_app/host.py`)
 rather than read from the environment or patched onto module globals. Decky's
 `callable` IPC and the desktop's `POST /api/<method>` are two transports over
 that one class.
 
 ## Setting up
 
-Python 3.11+, Node.js 18+, and `pnpm` 9 for the Deck plugin.
+Python 3.11+ (use 3.13 for Windows work), Node.js 22+, and `pnpm` 10 for
+the Deck plugin's current CI build. Do not use Python 3.15 for this program.
 
 ```bash
 python3 -m venv .venv
@@ -61,19 +63,37 @@ dependency.
 
 ## Tests
 
+On native Windows, use the installed interpreter directly (no Bash bootstrap):
+
+```powershell
+python engine/tests/run.py --native
+python scripts/test_backend.py --native
+```
+
+The Windows/Linux CI matrix uses Python 3.11 and 3.13. The inventory and every
+platform exclusion/remediation are in `scripts/test-platforms.json`; unclassified
+files, zero-test runs and unexpected skips fail. See
+[`docs/windows/TESTING.md`](docs/windows/TESTING.md) for isolation and evidence.
+
 ```bash
 cd app     && pytest          # backend surface and the host-profile seam
-cd engine  && tests/run.sh    # the sync engine
+cd engine  && python tests/run.py  # or tests/run.sh for dependency bootstrap    # the sync engine
 cd desktop && npm test        # the host contract, and every route rendered
 ```
 
 Three things to know:
 
-- **The engine tests are not pytest.** Each file is a standalone script with its
-  own `check()` harness, so `pytest engine/tests/` collects nothing and exits 0 —
-  a green run that tested absolutely nothing. `tests/run.sh` is the supported way
-  in; it also builds `engine/.venv-tests` on demand if no interpreter on the
-  machine has the dependencies.
+- **The engine tests are not pytest.** Most files are standalone scripts with their
+  own `check()` harness; a few use unittest. Pytest collection does not exercise
+  the full engine suite. `python engine/tests/run.py` runs the actual scripts
+  with that interpreter, from the engine directory, in isolated user profiles.
+  It rejects empty selections, silent no-ops and unexpected skips.
+  `tests/run.sh` keeps its interpreter selection and builds `engine/.venv-tests`
+  on demand only if no usable interpreter is available. It applies `--native`:
+  Linux runs everything; macOS explicitly excludes two unavailable Sigil
+  integration files. Omit `--native` with the Python entrypoint to probe all files.
+  Direct Python execution never installs dependencies. See [the test coverage contract](docs/windows/TESTING.md)
+  for filters, platform exclusions and failure evidence.
 - **`routes.render.test.mjs` needs `npm run build` first.** It deliberately drives
   `dist/`, because `dist/` is what ships, and it skips itself loudly if Playwright
   or the build is missing.
@@ -81,6 +101,12 @@ Three things to know:
   plenty, but the render walk exists because a reply whose shape drifted, or an
   asset that stopped being packaged, shows up as a page that draws a header and
   nothing else — which a build and a typecheck both pass through happily.
+
+For Windows/Linux compatibility baselines, see
+[docs/windows/BASELINE.md](docs/windows/BASELINE.md). Its collector retains exact
+commit/runtime identities, structured per-file engine evidence and shell logs,
+with distinct test counts, without treating
+hosted runners or browser fixtures as live Windows 11/Steam Deck acceptance.
 
 ## Conventions
 
@@ -98,3 +124,10 @@ Three things to know:
 
 One tag builds both artifacts, always at the same version. That is enforced
 rather than agreed, and [RELEASING.md](RELEASING.md) explains why.
+
+## Windows fork program
+
+The Windows 11 x64 target is not a runtime support announcement. Follow the
+[fork support and evidence policy](docs/windows/README.md) for scope, deferred
+lifetime decisions, acceptance records and baseline verification. Existing
+Linux desktop and Decky contracts remain in force.

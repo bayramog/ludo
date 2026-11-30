@@ -13,13 +13,14 @@ TIMEOUT = 15
 
 
 class LockProcess:
-    def __init__(self, path, kind='plain'):
+    def __init__(self, path, kind='plain', *, deferred=False):
         self.output = []
         self.messages = queue.Queue()
         env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(ENGINE), str(ROOT / 'app'))),
                    PYTHONDONTWRITEBYTECODE='1')
         self.process = subprocess.Popen(
-            [sys.executable, '-u', str(Path(__file__).resolve()), kind, str(path)],
+            [sys.executable, '-u', str(Path(__file__).resolve()), kind, str(path),
+             'deferred' if deferred else 'acquire'],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding='utf-8', env=env)
 
@@ -32,7 +33,9 @@ class LockProcess:
         self.reader = threading.Thread(target=read, daemon=True)
         self.reader.start()
         try:
-            self.acquired = self.receive()['acquired']
+            ready = self.receive()
+            self.acquired = ready['acquired']
+            self.pid = ready['pid']
         except BaseException:
             self.close()
             raise
@@ -72,19 +75,42 @@ def main():
     elif kind == 'install':
         from ludo_app import backend
         backend.CONFIG_DIR = path.parent
-        lock = backend.LudoBackend._take_install_lock()
-        acquire = lambda: lock is not None
+        lock = None
+        def acquire():
+            nonlocal lock
+            if lock is None:
+                lock = backend.LudoBackend._take_install_lock()
+                return lock is not None
+            return lock.acquire()
+    elif kind == 'mod':
+        from romm_sync_engine.switch_mods import Installer
+        installer = Installer(path.parent, path.parent / 'load',
+                              path.parent / 'sdmc', lambda: False)
+        lock = None
+        def acquire():
+            nonlocal lock
+            lock = installer._locked()
+            lock.__enter__()
+            return True
     else:
         lock = ProcessLock(path)
         acquire = lambda: lock.acquire(b'process-test\n')
-    print('LOCKTEST ' + json.dumps({'acquired': acquire()}), flush=True)
+    print('LOCKTEST ' + json.dumps({'acquired': False if sys.argv[3:] == ['deferred']
+                                  else acquire(), 'pid': os.getpid()}), flush=True)
     for command in sys.stdin:
         command = command.strip()
         if command == 'release':
             if lock:
-                lock.release()
+                if kind == 'mod':
+                    lock.__exit__(None, None, None)
+                else:
+                    lock.release()
+            if kind in ('install', 'mod'):
+                lock = None
             result = {'released': True}
         elif command == 'acquire':
+            if kind == 'mod':
+                print('LOCKTEST ' + json.dumps({'waiting': True}), flush=True)
             result = {'acquired': acquire()}
         elif command == 'discard':
             lock = None

@@ -36,6 +36,7 @@ PlaySessions and feeds it launches and emulator up/down observations.
 
 import json
 import logging
+import os
 import threading
 import time
 from datetime import datetime, timezone
@@ -88,15 +89,53 @@ def suspended_seconds():
     CLOCK_BOOTTIME counts suspend and CLOCK_MONOTONIC doesn't, so their
     difference grows by exactly the time asleep."""
     try:
+        if os.name == 'nt':
+            import ctypes
+            total, awake = ctypes.c_uint64(), ctypes.c_uint64()
+            # QueryInterruptTime is not exported by kernel32 on all Windows builds.
+            kernel = ctypes.WinDLL('kernelbase', use_last_error=True)
+            kernel.QueryInterruptTime.argtypes = [ctypes.POINTER(ctypes.c_uint64)]
+            kernel.QueryInterruptTime.restype = None
+            kernel.QueryUnbiasedInterruptTime.argtypes = [ctypes.POINTER(ctypes.c_uint64)]
+            kernel.QueryUnbiasedInterruptTime.restype = ctypes.c_int
+            kernel.QueryInterruptTime(ctypes.byref(total))
+            if not kernel.QueryUnbiasedInterruptTime(ctypes.byref(awake)):
+                logging.warning('Windows suspend clock unavailable: error %s', ctypes.get_last_error())
+                return None
+            return max(0, total.value - awake.value) / 10_000_000
         return time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC)
-    except (AttributeError, OSError):
+    except (AttributeError, OSError) as e:
+        if os.name == 'nt':
+            logging.warning('Windows suspend clock unavailable: %s', e)
         return None
 
 
 def boot_id():
     try:
+        if os.name == 'nt':
+            import ctypes
+            import uuid
+
+            # SystemBootEnvironmentInformation starts with the kernel's boot
+            # GUID. Wall-clock estimates of boot time can drift across restarts.
+            class BootEnvironment(ctypes.Structure):
+                _fields_ = [('guid', ctypes.c_ubyte * 16), ('firmware', ctypes.c_uint32),
+                            ('flags', ctypes.c_uint64)]
+
+            info = BootEnvironment()
+            query = ctypes.WinDLL('ntdll').NtQuerySystemInformation
+            query.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
+            query.restype = ctypes.c_long
+            status = query(
+                90, ctypes.byref(info), ctypes.sizeof(info), None)
+            if status == 0 and any(info.guid):
+                return str(uuid.UUID(bytes_le=bytes(info.guid)))
+            logging.warning('Windows boot identity unavailable: NTSTATUS %s', status)
+            return None
         return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-    except OSError:
+    except (AttributeError, OSError) as e:
+        if os.name == 'nt':
+            logging.warning('Windows boot identity unavailable: %s', e)
         return None
 
 

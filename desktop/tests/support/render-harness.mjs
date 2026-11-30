@@ -142,8 +142,8 @@ const PROBE = () => {
  * The caller must `close()`. Use this when a test needs to keep interacting;
  * `renderRoute` below is the open-probe-close shorthand.
  */
-export async function openRoute(browser, origin, path, { settleMs = 1200, waitUntil = "networkidle" } = {}) {
-  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+export async function openRoute(browser, origin, path, { settleMs = 1200, waitUntil = "networkidle", viewport = { width: 1280, height: 800 }, deviceScaleFactor = 1, locale, timezoneId } = {}) {
+  const page = await browser.newPage({ viewport, deviceScaleFactor, locale, timezoneId });
   const errors = [];
   const record = (text) => { if (!isBenign(text)) errors.push(text); };
 
@@ -174,9 +174,10 @@ export async function openRoute(browser, origin, path, { settleMs = 1200, waitUn
       const ok = await page.evaluate((text) => {
         // Deepest element carrying the text: every ancestor "contains" it too,
         // and only the innermost one is next to the control we want.
-        const holders = [...document.querySelectorAll("*")].filter((e) =>
-          e.textContent.includes(text),
-        );
+        const holders = [...document.querySelectorAll("*")].filter((e) => {
+          const target = e.closest('.desk-focusable[tabindex="0"]');
+          return e.textContent.includes(text) && e.checkVisibility() && target?.checkVisibility();
+        });
         const hit = holders.find(
           (e) => !holders.some((o) => o !== e && e.contains(o)),
         );

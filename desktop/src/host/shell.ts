@@ -28,6 +28,13 @@ import type {
  * of this adapter and the UI asks about capabilities instead.
  */
 type DesktopBridge = {
+  selfUpdate?: boolean;
+  loginAutostart?: boolean;
+  trayResidency?: boolean;
+  getKeepRunningInTray?: () => Promise<boolean>;
+  setKeepRunningInTray?: (enabled: boolean) => Promise<boolean>;
+  getOpenAtLogin?: () => Promise<boolean>;
+  setOpenAtLogin?: (enabled: boolean) => Promise<boolean>;
   quit?: () => void;
   restart?: () => void;
   reloadBackend?: () => void;
@@ -57,6 +64,26 @@ const keyboard: HostKeyboard = {
 // — whether this is an AppImage, a packaged binary or a dev checkout — so the
 // launch spec comes back over the bridge.
 const app: HostApp = {
+  async getKeepRunningInTray() {
+    const api = bridge();
+    if (!api?.trayResidency || !api.getKeepRunningInTray) throw new Error("Tray residency is unavailable");
+    return api.getKeepRunningInTray();
+  },
+  async setKeepRunningInTray(enabled) {
+    const api = bridge();
+    if (!api?.trayResidency || !api.setKeepRunningInTray) throw new Error("Tray residency is unavailable");
+    return api.setKeepRunningInTray(enabled);
+  },
+  async getOpenAtLogin() {
+    const api = bridge();
+    if (!api?.loginAutostart || !api.getOpenAtLogin) throw new Error("Login startup is unavailable");
+    return api.getOpenAtLogin();
+  },
+  async setOpenAtLogin(enabled) {
+    const api = bridge();
+    if (!api?.loginAutostart || !api.setOpenAtLogin) throw new Error("Login startup is unavailable");
+    return api.setOpenAtLogin(enabled);
+  },
   quit() {
     try {
       bridge()?.quit?.();
@@ -94,10 +121,23 @@ const app: HostApp = {
  * assumption.
  */
 const capabilities: HostCapabilities = {
+  get trayResidency() {
+    return !!bridge()?.trayResidency;
+  },
+  get loginAutostart() {
+    return !!bridge()?.loginAutostart;
+  },
   // The release asset is a single AppImage. We download it, swap the running
   // file, and the swap only takes effect on restart.
   get selfUpdate() {
-    return !!bridge()?.restart;
+    return !!bridge()?.restart && bridge()?.selfUpdate !== false;
+  },
+  get updateStrategies() {
+    return [
+      "manual" as const,
+      ...(bridge()?.restart ? ["appimage" as const] : []),
+      ...(bridge()?.quit ? ["windows-installer" as const] : []),
+    ];
   },
   get exit() {
     return !!bridge()?.quit;
@@ -122,6 +162,7 @@ export const host: HostShell = {
   launcher,
   focus,
   events,
+  updates: { installPlugin: async () => false },
   // One window, one document — the UI renders straight into it.
   uiDocument: () => document,
 };

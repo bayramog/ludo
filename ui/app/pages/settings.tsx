@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { applyAppImageUpdate, getPlayTime, setMostPlayedHome, checkForUpdate, clearRecentActivity, downloadUpdate, enablePlatform, refreshFromRomm, deleteOrphanGame, getAccountUsername, getCheckOnStartup, getConfig, getFetchBenchmark, getLibraryAutoUpdate, getLoggingEnabled, getOrphanGames, getPlatformSync, getPluginVersion, getRecentActivity, getResumeStateEnabled, getRetrodeckButtonEnabled, getSteamTileStatus, getUpdateChannel, getVirtualCollectionsVisible, getScreenshotMode, setScreenshotModeRpc, isDebugMode, logout, rebuildLibrary, setCheckOnStartup, setLibraryAutoUpdate, setResumeStateEnabled, setRetrodeckButtonEnabled, setSteamTile, setSyncIndicatorRpc, setUpdateChannel, setVirtualCollectionsVisibleRpc, timeColdFetch, updateLoggingEnabled, getSyncIndicator} from "../rpc";
+import { applyUpdate, getPlayTime, setMostPlayedHome, checkForUpdate, clearRecentActivity, downloadUpdate, enablePlatform, refreshFromRomm, deleteOrphanGame, getAccountUsername, getCheckOnStartup, getConfig, getFetchBenchmark, getLibraryAutoUpdate, getLoggingEnabled, getOrphanGames, getPlatformSync, getPluginVersion, getRecentActivity, getResumeStateEnabled, getRetrodeckButtonEnabled, getSteamTileStatus, getUpdateChannel, getVirtualCollectionsVisible, getScreenshotMode, setScreenshotModeRpc, isDebugMode, logout, rebuildLibrary, setCheckOnStartup, setLibraryAutoUpdate, setResumeStateEnabled, setRetrodeckButtonEnabled, setSteamTile, setSyncIndicatorRpc, setUpdateChannel, setVirtualCollectionsVisibleRpc, timeColdFetch, updateLoggingEnabled, getSyncIndicator} from "../rpc";
 import { getRegionOrder } from "../rpc";
 import { GameActionButton, UpdateActionBtn, V2Button, V2Segment, V2SettingsRow, V2SettingsSection, V2Switch, _gameLabel, V2CardRow, RSwitchTrack} from "../kit";
 import { V2, fmtAgo, fmtBytes, fmtPlayTime } from "../theme";
@@ -355,6 +355,38 @@ type ActivityEvent = { kind: string, title: string, detail: string, timestamp: n
 // Emulators, say), and a list that starts empty and fills a moment later pushes
 // every section below it down — a visible redraw. Start from this instead.
 let _activityCache: ActivityEvent[] = [];
+
+function LifetimeSettingRow({ title, subtitle, setting, defaultEnabled, read, write }: {
+  title: string; subtitle: string; setting: string; defaultEnabled: boolean;
+  read: () => Promise<boolean>; write: (enabled: boolean) => Promise<boolean>;
+}) {
+  const [enabled, setEnabled] = useState(defaultEnabled);
+  const [busy, setBusy] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    let alive = true;
+    read().then(value => {
+      if (alive) { setEnabled(value); setBusy(false); }
+    }).catch(reason => {
+      console.error(`Failed to read ${setting}:`, reason);
+      if (alive) setError(`Could not read ${setting} setting`);
+    });
+    return () => { alive = false; };
+  }, [read, setting]);
+  return <V2SettingsRow title={title} disabled={busy}
+      subtitle={error || subtitle}
+      right={<V2Switch checked={enabled} />}
+      onClick={async () => {
+        if (busy) return;
+        setBusy(true);
+        setError(null);
+        try { setEnabled(await write(!enabled)); }
+        catch (reason) {
+          console.error(`Failed to set ${setting}:`, reason);
+          setError(`Could not save ${setting} setting`);
+        } finally { setBusy(false); }
+      }} />;
+}
 
 export function RecentActivitySection() {
   const [events, setEventsState] = useState<ActivityEvent[]>(_activityCache);
@@ -916,10 +948,13 @@ export function SettingsPage() {
   };
 
   const applyCheckResult = (info: any, ch: string, checkedAt: number) => {
-    setUpdateInfo(info);
+    setUpdateInfo({ ...info, installerStarted: info?.installer_started,
+      restartRequired: info?.restart_required, backupPath: info?.backup_path });
     setLastChecked(checkedAt);
     if (!info?.success) {
       setStatusMsg({ kind: 'err', text: `Couldn't check for updates — ${info?.message ?? 'unknown error'}` });
+    } else if (info.installer_started || info.restart_required) {
+      setStatusMsg({ kind: 'ok', text: 'Update handed off — relaunch Ludo to confirm the version.' });
     } else if (!info.available) {
       setStatusMsg({ kind: 'ok', text: `Up to date — v${info.current} is the latest on ${ch}.` });
     } else {
@@ -976,15 +1011,22 @@ export function SettingsPage() {
 
   const handleInstallUpdate = async () => {
     if (!updateInfo?.url) return;
+    _updCheckCache = null;
     setUpdating(true);
     setStatusMsg(null);
     setInstallPct(0);
     try {
-      // A self-updating shell has no plugin loader behind it. The release asset
-      // is a single executable, so we download it and swap the running file; the
-      // swap only takes effect on restart, which a loader never needs since it
-      // reloads the code in place.
-      if (host.capabilities.selfUpdate) {
+      const strategy = updateInfo.strategy;
+      if (!host.capabilities.updateStrategies.includes(strategy)) {
+        throw new Error('This shell cannot dispatch the selected update strategy');
+      }
+      if (strategy === 'manual') {
+        setInstallPct(null);
+        setUpdating(false);
+        setStatusMsg({ kind: 'ok', text: 'Close Ludo, back up your settings and saves, then extract the portable ZIP into a new folder. Keep the old folder for rollback; do not replace your data.' });
+        return;
+      }
+      if (strategy === 'appimage' || strategy === 'windows-installer') {
         // No progress events on this path — the download is one long request,
         // so a percentage would sit at 0 for the whole ~170MB and read as
         // stalled. Use the busy state and say what is happening instead.
@@ -1000,7 +1042,7 @@ export function SettingsPage() {
           return;
         }
         setUpdatePhase('Installing…');
-        const applied = await applyAppImageUpdate(dl.path);
+        const applied = await applyUpdate(dl.path);
         if (!applied?.success) {
           setStatusMsg({ kind: 'err', text: `Install failed — ${applied?.message ?? 'unknown error'}` });
           setUpdatePhase(null);
@@ -1011,6 +1053,16 @@ export function SettingsPage() {
         setInstallPct(null);
         setUpdatePhase(null);
         setUpdating(false);
+        const pending = { ...updateInfo, available: false,
+          installer_started: applied.installer_started,
+          restart_required: applied.restart_required, backup_path: applied.backup_path };
+        _updCheckCache = { t: Date.now(), channel, info: pending };
+        if (applied.installer_started) {
+          setUpdateInfo({ ...updateInfo, available: false, installerStarted: true,
+            backupPath: applied.backup_path });
+          setStatusMsg({ kind: 'ok', text: 'Installer started — close Ludo to let it finish. The new version is confirmed only after relaunch.' });
+          return;
+        }
         // Clear `available`: the update is on disk, so offering "Install"
         // again is wrong. The action button becomes Restart instead.
         setUpdateInfo({ ...updateInfo, available: false, restartRequired: true });
@@ -1018,117 +1070,31 @@ export function SettingsPage() {
         return;
       }
 
-      // One-click install through the loader's WSRouter (window.DeckyBackend) —
-      // @decky/api's `call` namespaces routes to our own plugin, so it can't
-      // reach loader utilities/*. utilities/install_plugin only REGISTERS an
-      // install request and emits loader/add_plugin_install_prompt, which
-      // Decky's frontend turns into its own confirmation modal. The user already
-      // confirmed in OUR UI, so we suppress Decky's listener for that one event,
-      // catch the request_id ourselves, and confirm programmatically — no Decky
-      // modal. Progress/completion arrive as loader/plugin_download_* events.
-      try {
-        const backend = (window as any).DeckyBackend;
-        if (!backend?.call || !backend?.eventListeners?.get) throw new Error('DeckyBackend unavailable');
-        // The loader downloads the URL with its own (absent) credentials, so
-        // it can't fetch an asset that needs our release token. Fall through to
-        // the manual route below, which downloads through OUR backend.
-        if (!updateInfo.loader_url) throw new Error('asset requires authentication');
-
-        const PROMPT = 'loader/add_plugin_install_prompt';
-        const promptSet: Set<any> | undefined = backend.eventListeners.get(PROMPT);
-        const saved = promptSet ? Array.from(promptSet) : [];
-        promptSet?.clear();
-
-        let restored = false;
-        const restore = () => {
-          if (restored) return;
-          restored = true;
-          try {
-            backend.removeEventListener(PROMPT, onPrompt);
-            for (const l of saved) backend.addEventListener(PROMPT, l);
-            backend.removeEventListener('loader/plugin_download_info', onInfo);
-            backend.removeEventListener('loader/plugin_download_finish', onFinish);
-          } catch { /* ignore */ }
-        };
-
-        const onPrompt = (name: string, _version: string, request_id: string) => {
-          if (name !== 'Ludo') return;
-          // Put Decky's listeners back immediately — store installs must keep
-          // prompting normally; only OUR request skips the modal.
-          try {
-            backend.removeEventListener(PROMPT, onPrompt);
-            for (const l of saved) backend.addEventListener(PROMPT, l);
-          } catch { /* ignore */ }
-          backend.call('utilities/confirm_plugin_install', request_id).catch((e: any) => {
-            restore();
-            setUpdating(false);
-            setInstallPct(null);
-            setStatusMsg({ kind: 'err', text: `Install failed — ${String(e?.message ?? e)}` });
-          });
-        };
-        const onInfo = (percent: number) => {
-          if (typeof percent === 'number') setInstallPct(Math.max(0, Math.min(100, Math.round(percent))));
-        };
-        const onFinish = (name: string) => {
-          if (name !== 'Ludo') return;
-          restore();
-          setInstallPct(100);
-          toaster.toast({ title: `Updated to v${updateInfo.latest}`, body: '', duration: 5000 });
-          // Do NOT call loader/reload_plugin here: utilities/install_plugin
-          // ALREADY reloads us (its _install does stop() + import_plugin(), and
-          // import_plugin re-imports the frontend via the loader/import_plugin
-          // event). An extra reload stacked a 3× reload storm that left the UI
-          // orphaned at 100%. The loader's own single reload picks up the reopen
-          // breadcrumb set before the install call below.
-        };
-
-        backend.addEventListener(PROMPT, onPrompt);
-        backend.addEventListener('loader/plugin_download_info', onInfo);
-        backend.addEventListener('loader/plugin_download_finish', onFinish);
-        // Safety net: if no prompt/finish ever arrives, restore Decky's
-        // listeners and surface an error instead of hanging in "Installing…".
-        setTimeout(() => {
-          if (!restored) {
-            restore();
-            setUpdating(false);
-            setInstallPct(null);
-            setStatusMsg({ kind: 'err', text: 'Install timed out — try again or install from ZIP.' });
-          }
-        }, 90000);
-
-        // Set the reopen-home breadcrumb NOW, before install — the loader may
-        // tear the frontend down mid-install (import_plugin), so setting it in
-        // onFinish could be too late. Survives the reload (Chromium-origin
-        // localStorage); consumed once on the next startup.
-        try { localStorage.setItem(_LS_REOPEN_HOME, String(Date.now())); } catch { /* ignore */ }
-
-        await backend.call(
-          'utilities/install_plugin',
-          updateInfo.loader_url,
-          'Ludo',
-          updateInfo.latest,
-          '',
-        );
-        return; // stay in "Installing…" — the loader's install reloads us
-      } catch (loaderErr) {
-        console.warn('Loader install route unavailable, falling back to manual:', loaderErr);
-        // Clear the breadcrumb — no reload will happen on this path, so it must
-        // not hijack a later normal launch into reopening Home.
-        try { localStorage.removeItem(_LS_REOPEN_HOME); } catch { /* ignore */ }
-        setInstallPct(null);
+      const installed = await host.updates.installPlugin(updateInfo.loader_url, updateInfo.latest, {
+        beforeReload: () => {
+          try { localStorage.setItem(_LS_REOPEN_HOME, String(Date.now())); } catch { /* ignore */ }
+        },
+        progress: setInstallPct,
+      });
+      if (installed) {
+        setInstallPct(100);
+        toaster.toast({ title: `Updated to v${updateInfo.latest}`, body: '', duration: 5000 });
+        return;
       }
-
+      setInstallPct(null);
       // Fallback: download the zip ourselves and guide the user through Decky's
       // "Install plugin from ZIP" developer flow.
       const dl = await downloadUpdate(updateInfo.url, updateInfo.asset_name);
       if (!dl?.success) {
         setStatusMsg({ kind: 'err', text: `Download failed — ${dl?.message ?? 'unknown error'}` });
+        setUpdating(false);
         return;
       }
       setStatusMsg({ kind: 'ok', text: `v${updateInfo.latest} downloaded — install it via Decky ▸ gear ▸ Install plugin from ZIP.` });
       setUpdateInfo({ ...updateInfo, downloadedPath: dl.path });
       setUpdating(false);
     } catch (error) {
+      try { localStorage.removeItem(_LS_REOPEN_HOME); } catch { /* ignore */ }
       setStatusMsg({ kind: 'err', text: `Update failed — ${String(error)}` });
       setUpdating(false);
       setInstallPct(null);
@@ -1303,6 +1269,19 @@ export function SettingsPage() {
 
       <RemovedFromRomMSection />
 
+      {(host.capabilities.loginAutostart || host.capabilities.trayResidency) && (
+        <V2SettingsSection title="Startup">
+          {host.capabilities.trayResidency && <LifetimeSettingRow
+            title="Keep running in tray when window is closed"
+            subtitle="Continue background sync after closing the window. On by default."
+            setting="tray residency" defaultEnabled={true}
+            read={host.app.getKeepRunningInTray} write={host.app.setKeepRunningInTray} />}
+          {host.capabilities.loginAutostart && <LifetimeSettingRow
+            title="Start at login" subtitle="Launch Ludo when you sign in. Off by default."
+            setting="login startup" defaultEnabled={false}
+            read={host.app.getOpenAtLogin} write={host.app.setOpenAtLogin} />}
+        </V2SettingsSection>
+      )}
       <V2SettingsSection title="Gameplay">
         <div style={{
           borderRadius: V2.radiusCard, background: V2.surface,
@@ -1470,7 +1449,9 @@ export function SettingsPage() {
                   <>
                     <FaCheckCircle size={10} style={{ color: '#4ade80', flexShrink: 0 }} />
                     <span style={{ color: V2.fgMuted }}>
-                      Up to date{lastChecked != null && ` · checked ${Date.now() - lastChecked < 60000 ? 'just now' : `${Math.round((Date.now() - lastChecked) / 60000)}m ago`}`}
+                      {updateInfo?.installerStarted || updateInfo?.restartRequired
+                        ? 'Awaiting relaunch'
+                        : <>Up to date{lastChecked != null && ` · checked ${Date.now() - lastChecked < 60000 ? 'just now' : `${Math.round((Date.now() - lastChecked) / 60000)}m ago`}`}</>}
                     </span>
                   </>
                 ) : (
@@ -1488,13 +1469,17 @@ export function SettingsPage() {
           <UpdateActionBtn
             label={updating ? (updatePhase ?? `Installing…${installPct != null ? ` ${installPct}%` : ''}`)
               : checking ? 'Checking…'
+                : updateInfo?.installerStarted ? 'Close Ludo to finish installing'
                 : updateInfo?.restartRequired ? 'Restart to finish updating'
-                  : updateInfo?.available ? `Install v${updateInfo.latest}`
+                  : updateInfo?.available ? (updateInfo.strategy === 'manual'
+                    ? `Manual update to v${updateInfo.latest}` : `Install v${updateInfo.latest}`)
                     : 'Check for Updates'}
             icon={updateInfo?.restartRequired ? <FaSync size={13} />
               : updateInfo?.available && !updating ? <FaDownload size={13} />
                 : <FaSync size={13} />}
-            onClick={updateInfo?.restartRequired
+            onClick={updateInfo?.installerStarted
+              ? () => host.app.quit()
+              : updateInfo?.restartRequired
               ? () => host.app.restart()
               : updateInfo?.available ? handleInstallUpdate : handleCheckUpdate}
             disabled={checking || updating}
@@ -1502,6 +1487,27 @@ export function SettingsPage() {
             progress={updating ? installPct : null}
             busy={checking || updating}
           />
+          {statusMsg && (statusMsg.kind === 'err' || updateInfo?.available
+            || updateInfo?.installerStarted || updateInfo?.restartRequired) && (
+            <div style={{ fontSize: '12px', color: statusMsg.kind === 'err' ? V2.danger : V2.fgMuted }}>
+              {statusMsg.text}
+            </div>
+          )}
+          {updateInfo?.repository && (
+            <div style={{ fontSize: '11px', color: V2.fgMuted }}>
+              Release source: {updateInfo.repository} · Strategy: {updateInfo.strategy}
+            </div>
+          )}
+          {updateInfo?.strategy === 'manual' && updateInfo?.release_page && (
+            <V2Button variant="tonal" onClick={() => Navigation.NavigateToExternalWeb(updateInfo.release_page)}>
+              Open this release for the portable ZIP
+            </V2Button>
+          )}
+          {updateInfo?.backupPath && (
+            <div style={{ fontSize: '11px', color: V2.fgMuted, wordBreak: 'break-all' }}>
+              Settings rollback backup: {updateInfo.backupPath}
+            </div>
+          )}
           {updateInfo?.downloadedPath && (
             <div style={{ fontSize: '11px', color: V2.fgMuted, wordBreak: 'break-all' }}>
               Downloaded to: {updateInfo.downloadedPath}

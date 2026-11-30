@@ -30,7 +30,7 @@ def check(name, got, want):
 
 
 def layouts_match_header():
-    cc = shutil.which('cc') or shutil.which('gcc') or shutil.which('clang')
+    cc = shutil.which('cc') or shutil.which('gcc') or shutil.which('clang') or shutil.which('cl')
     if not cc or not (HERE / 'sigil.h').exists():
         print('skip: no C compiler or tests/sigil.h')
         return
@@ -42,9 +42,12 @@ def layouts_match_header():
             lines.append(f'printf("{cname}.{field} %zu\\n", offsetof({cname}, {field}));')
     lines.append('return 0; }')
     with tempfile.TemporaryDirectory() as d:
-        src, exe = Path(d) / 'l.c', Path(d) / 'l'
+        src, exe = Path(d) / 'l.c', Path(d) / ('l.exe' if os.name == 'nt' else 'l')
         src.write_text('\n'.join(lines))
-        subprocess.run([cc, '-I', str(HERE), str(src), '-o', str(exe)], check=True)
+        command = ([cc, '/nologo', f'/I{HERE}', str(src), f'/Fe{exe}', f'/Fo{Path(d) / "l.obj"}']
+                   if Path(cc).stem.lower() == 'cl' else
+                   [cc, '-I', str(HERE), str(src), '-o', str(exe)])
+        subprocess.run(command, check=True)
         want = dict(line.rsplit(' ', 1) for line in
                     subprocess.run([str(exe)], capture_output=True, text=True,
                                    check=True).stdout.splitlines())
@@ -123,7 +126,7 @@ def _ps1_card(saves):
 
 
 def _files(root):
-    return sorted(str(p.relative_to(root)) for p in root.rglob('*') if p.is_file())
+    return sorted(p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file())
 
 
 def ps1_converts_between_cores():

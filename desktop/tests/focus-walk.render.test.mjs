@@ -25,6 +25,27 @@ const PLAY_TIME = JSON.parse(readFileSync(new URL("./support/play-time.fixture.j
 const RECAP = JSON.parse(readFileSync(new URL("./support/recap.fixture.json", import.meta.url)));
 const FIXTURES = { ...POPULATED_FIXTURES, get_play_time: PLAY_TIME, get_monthly_recap: RECAP };
 
+const LAST_MONTH = Symbol("last month");
+const MONTH_CONTEXTS = [
+  {},
+  { locale: "en-US", timezoneId: "America/Los_Angeles" },
+  { locale: "tr-TR", timezoneId: "Europe/Istanbul" },
+];
+function withMonthContexts(walks) {
+  return walks.flatMap((walk) => (walk.includes(LAST_MONTH) ? MONTH_CONTEXTS : [{}])
+    .map((context) => [...walk, context]));
+}
+const contextLabel = ({ locale, timezoneId }) => locale ? ` (${locale}, ${timezoneId})` : "";
+
+// The fixture fixes the month, not its spelling: format the expected label in
+// the browser's locale and local timezone, just as the Last month card does.
+async function rowLabel(page, label) {
+  if (label !== LAST_MONTH) return label;
+  return page.evaluate((month) =>
+    new Date(month + "T00:00:00").toLocaleDateString([], { month: "long", year: "numeric" }),
+    PLAY_TIME.last_month.month);
+}
+
 // The d-pad is not a button here: the native shell calls direction(), as
 // electron/preload.cjs does for a real pad, then releases it with null.
 async function padDirection(r, dir) {
@@ -45,7 +66,7 @@ const WALKS = [
   ["play time", "/romm-sync-playtime", null],
   ["play time › top games", "/romm-sync-playtime", "Top games"],
   ["play time › by platform", "/romm-sync-playtime", "By platform"],
-  ["play time › monthly recap", "/romm-sync-playtime", "September 2026"],
+  ["play time › monthly recap", "/romm-sync-playtime", LAST_MONTH],
   ["emulators", "/romm-sync-emulators", null],
   ["cores", "/romm-sync-cores", null],
   ["bios", "/romm-sync-bios", null],
@@ -64,7 +85,7 @@ const STEPS = 10;
 // [label, Start-menu entry, row to open first (or null), the row to walk to]
 const ROUND_TRIPS = [
   ["play time → top games", "Play time", null, "Top games"],
-  ["play time → last month", "Play time", null, "September 2026"],
+  ["play time → last month", "Play time", null, LAST_MONTH],
   ["play time › top games → game page", "Play time", "Top games", "Biker Mice"],
   ["settings → play time", "Settings", null, "Play time"],
   ["settings → emulators", "Settings", null, "Emulators"],
@@ -112,13 +133,13 @@ describe("focus walk", { skip: SKIP }, () => {
   before(async () => { server = await startServer({ fixtures: FIXTURES }); browser = await launchBrowser(playwright); });
   after(async () => { await browser?.close(); await server?.close(); });
 
-  for (const [label, path, open] of WALKS) {
+  for (const [label, path, open, context] of withMonthContexts(WALKS)) {
     for (const [input, move] of Object.entries(INPUTS)) {
-      test(`${label} — ${input}: one highlight at a time`, async () => {
-        const r = await openRoute(browser, server.origin, path);
+      test(`${label} — ${input}: one highlight at a time${contextLabel(context)}`, async () => {
+        const r = await openRoute(browser, server.origin, path, context);
         try {
           await r.page.mouse.move(0, 0);   // no hover in play
-          if (open) await r.activateText(open, { settleMs: 800 });
+          if (open) await r.activateText(await rowLabel(r.page, open), { settleMs: 800 });
           const scrollOf = () => r.page.evaluate(() => {
             const sc = [...document.querySelectorAll(".romm-ui")]
               .filter((e) => e.offsetParent !== null && e.scrollHeight > e.clientHeight).pop();
@@ -160,15 +181,15 @@ describe("focus walk", { skip: SKIP }, () => {
     }
   }
 
-  for (const [label, path, open, steps] of ROUND_TRIPS) {
+  for (const [label, path, open, steps, context] of withMonthContexts(ROUND_TRIPS)) {
     for (const [input, move] of Object.entries(INPUTS)) {
-      test(`${label} — ${input}: Back returns to the row you left`, async () => {
-        const target = steps;
-        const r = await openRoute(browser, server.origin, "/romm-sync-library");
+      test(`${label} — ${input}: Back returns to the row you left${contextLabel(context)}`, async () => {
+        const r = await openRoute(browser, server.origin, "/romm-sync-library", context);
         // A real backend takes a moment: a page that re-fetches on the way back
         // shows whatever it draws in the meantime.
         await delayRpc(r.page, "get_play_time", 400);
         try {
+          const target = await rowLabel(r.page, steps);
           await r.page.mouse.move(0, 0);
           await r.pressPad(PAD.START, { settleMs: 600 });
           await r.activateText(path, { settleMs: 1200 });

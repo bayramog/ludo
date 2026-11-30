@@ -1,0 +1,36 @@
+name: EmuDeck Windows discovery
+
+on:
+  push:
+    branches: ['**']
+    tags-ignore: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  discovery:
+    name: EmuDeck fixtures (${{ matrix.os }}, Python ${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.11', '3.13']
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Record native runtime (not live emulator acceptance)
+        run: python -c "import platform, sys; print(platform.platform()); print(sys.version)"
+      - name: Install shared engine and backend tests
+        run: |
+          python -m pip install -e engine
+          python -m pip install -e "app[test]"
+      - name: Manager state, custom storage, migration and read-only snapshots
+        run: python engine/tests/test_emudeck_windows.py
+      - name: Shared preview RPC and profile isolation
+        run: python -m pytest -q app/tests/test_emudeck_preview.py

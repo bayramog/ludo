@@ -3,6 +3,8 @@ token's device once the server stops serving the other (RomM 5.5, #5460).
 
 Before 5.5 a mismatch only cost web-UI installs; from 5.5 every sync route
 answers the token 404 for any other device, so save sync stopped."""
+from types import SimpleNamespace
+
 from ludo_app.backend import LudoBackend
 
 
@@ -77,3 +79,26 @@ def test_password_session_never_asks():
     c.client_token = None
     b = _backend(c)
     assert b._ensure_device_registered() == 'fresh'
+
+
+def test_register_device_receives_settings_platform():
+    """_ensure_device_registered forwards Device.device_platform, not a hardcoded OS."""
+    c = _Client(bound=None, serves=set())
+    b = _backend(c, device_name='XboxAllyX20', device_platform='Windows')
+    b._settings.set('Device', 'client', 'Ludo')
+    b._host = SimpleNamespace(version='1.0.0-beta.35')
+    assert b._ensure_device_registered() == 'fresh'
+    assert c.registered == [{
+        'device_name': 'XboxAllyX20',
+        'platform': 'Windows',
+        'client': 'Ludo',
+        'client_version': '1.0.0-beta.35',
+    }]
+
+
+def test_register_device_falls_back_to_steamos_when_platform_missing():
+    c = _Client(bound=None, serves=set())
+    b = _backend(c, device_name='host')
+    b._host = SimpleNamespace(version='1.0.0-beta.35')
+    assert b._ensure_device_registered() == 'fresh'
+    assert c.registered[0]['platform'] == 'SteamOS'

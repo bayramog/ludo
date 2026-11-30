@@ -14,6 +14,8 @@ import assert from "node:assert/strict";
 import { build } from "esbuild";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
+import fs from "node:fs";
+import vm from "node:vm";
 
 let cacheBust = 0;
 
@@ -83,6 +85,127 @@ async function loadShell(entry, { deckyUi } = {}) {
 const DESKTOP = "desktop/src/host/shell.ts";
 const DECKY = "decky_plugin/src/host/shell.ts";
 
+test("tray residency is capability-gated per shell and forwards live get/set failures", async () => {
+  let enabled = true;
+  globalThis.window = { __rommDesktop: {
+    trayResidency: true,
+    getKeepRunningInTray: async () => enabled,
+    setKeepRunningInTray: async value => { enabled = value; return value; },
+  } };
+  const { host } = await loadShell(DESKTOP);
+  assert.equal(host.capabilities.trayResidency, true);
+  assert.equal(await host.app.getKeepRunningInTray(), true);
+  assert.equal(await host.app.setKeepRunningInTray(false), false);
+  assert.equal(await host.app.getKeepRunningInTray(), false);
+  window.__rommDesktop.setKeepRunningInTray = async () => { throw new Error("disk denied"); };
+  await assert.rejects(host.app.setKeepRunningInTray(true), /disk denied/);
+  globalThis.window = { __rommDesktop: { trayResidency: false } };
+  assert.equal(host.capabilities.trayResidency, false);
+  await assert.rejects(host.app.getKeepRunningInTray(), /unavailable/);
+  await assert.rejects(host.app.setKeepRunningInTray(true), /unavailable/);
+  const decky = (await loadShell(DECKY, { deckyUi: true })).host;
+  assert.equal(decky.capabilities.trayResidency, false);
+  await assert.rejects(decky.app.getKeepRunningInTray(), /unavailable/);
+  await assert.rejects(decky.app.setKeepRunningInTray(true), /unavailable/);
+});
+
+for (const platform of ["win32", "linux"]) {
+  test(`${platform} preload advertises tray residency only on Windows`, async () => {
+    const calls = [];
+    const window = { addEventListener() {} };
+    const ipcRenderer = {
+      on() {}, invoke: async (...args) => { calls.push(args); return false; },
+    };
+    vm.runInNewContext(fs.readFileSync(resolve(REPO, "desktop/electron/preload.cjs"), "utf8"), {
+      require: () => ({ ipcRenderer }), window, process: { platform, env: {}, argv: [] },
+      document: { readyState: "loading", addEventListener() {} },
+    });
+    assert.equal(window.__rommDesktop.trayResidency, platform === "win32");
+    assert.equal(await window.__rommDesktop.getKeepRunningInTray(), false);
+    await window.__rommDesktop.setKeepRunningInTray(false);
+    assert.deepEqual(calls.map(args => Array.from(args)), [
+      ["romm:get-keep-running-in-tray"], ["romm:set-keep-running-in-tray", false],
+    ]);
+  });
+}
+
+test("login startup is capability-gated, forwards persistence and rejects unavailable hosts", async () => {
+  let enabled = false;
+  globalThis.window = { __rommDesktop: {
+    loginAutostart: true,
+    getOpenAtLogin: async () => enabled,
+    setOpenAtLogin: async value => { enabled = value; return value; },
+  } };
+  const { host } = await loadShell(DESKTOP);
+  assert.equal(host.capabilities.loginAutostart, true);
+  assert.equal(await host.app.getOpenAtLogin(), false);
+  assert.equal(await host.app.setOpenAtLogin(true), true);
+  assert.equal(await host.app.getOpenAtLogin(), true);
+  globalThis.window = {};
+  assert.equal(host.capabilities.loginAutostart, false);
+  await assert.rejects(host.app.getOpenAtLogin(), /unavailable/);
+  const decky = (await loadShell(DECKY, { deckyUi: true })).host;
+  assert.equal(decky.capabilities.loginAutostart, false);
+  await assert.rejects(decky.app.setOpenAtLogin(true), /unavailable/);
+});
+
+for (const failure of [false, true]) {
+  test(`decky: loader ${failure ? "rejection" : "completion"} releases listeners without duplicate installs`, async () => {
+    const events = new Map();
+    const calls = [], prompts = [], progress = [];
+    const original = (...args) => prompts.push(args);
+    const prompt = "loader/add_plugin_install_prompt";
+    events.set(prompt, new Set([original]));
+    const emit = (event, ...args) => {
+      for (const fn of Array.from(events.get(event) ?? [])) fn(...args);
+    };
+    globalThis.window = { DeckyBackend: {
+      eventListeners: events,
+      addEventListener: (event, fn) => {
+        if (!events.has(event)) events.set(event, new Set());
+        events.get(event).add(fn);
+      },
+      removeEventListener: (event, fn) => events.get(event)?.delete(fn),
+      call: async (route, ...args) => {
+        calls.push([route, ...args]);
+        if (failure) throw new Error("loader rejected");
+        if (route === "utilities/install_plugin") {
+          emit(prompt, "Other", "1.0.0", "other-id");
+          emit(prompt, "Ludo", "1.1.0", "request-id");
+        } else {
+          emit("loader/plugin_download_info", 57);
+          emit("loader/plugin_download_finish", "Ludo");
+        }
+      },
+    } };
+    const { host } = await loadShell(DECKY, { deckyUi: true });
+    let beforeReload = 0;
+    const install = host.updates.installPlugin("https://fixture.invalid/plugin.zip", "1.1.0", {
+      beforeReload: () => beforeReload++,
+      progress: (percent) => progress.push(percent),
+    });
+    if (failure) await assert.rejects(install, /loader rejected/);
+    else {
+      assert.equal(await install, true);
+      assert.deepEqual(progress, [57]);
+      assert.deepEqual(prompts, [["Other", "1.0.0", "other-id"]]);
+    }
+    assert.equal(beforeReload, 1);
+    assert.equal(calls.filter(([route]) => route === "utilities/install_plugin").length, 1);
+    assert.deepEqual(Array.from(events.get(prompt)), [original]);
+    assert.equal(events.get("loader/plugin_download_info").size, 0);
+    assert.equal(events.get("loader/plugin_download_finish").size, 0);
+  });
+}
+
+test("decky: authenticated assets use the manual path without contacting the loader", async () => {
+  globalThis.window = {};
+  const { host } = await loadShell(DECKY, { deckyUi: true });
+  assert.equal(await host.updates.installPlugin(null, "1.1.0", {
+    beforeReload: () => assert.fail("no handoff"), progress: () => assert.fail("no download"),
+  }), false);
+});
+
 // ── The PC shell ────────────────────────────────────────────────────────────
 
 test("desktop: with no preload bridge, it claims nothing it cannot do", async () => {
@@ -92,6 +215,7 @@ test("desktop: with no preload bridge, it claims nothing it cannot do", async ()
   assert.equal(host.name, "desktop");
   assert.equal(host.capabilities.exit, false);
   assert.equal(host.capabilities.selfUpdate, false);
+  assert.deepEqual(host.capabilities.updateStrategies, ["manual"]);
   assert.equal(host.capabilities.shortcutTile, false);
   assert.equal(host.app.launchSpec(), null);
   // ...and calling through anyway must not throw. The UI gates on capabilities,
@@ -114,6 +238,7 @@ test("desktop: the bridge turns capabilities on, and calls reach it", async () =
   const { host } = await loadShell(DESKTOP);
   assert.equal(host.capabilities.exit, true);
   assert.equal(host.capabilities.selfUpdate, true);
+  assert.deepEqual(host.capabilities.updateStrategies, ["manual", "appimage", "windows-installer"]);
   assert.equal(host.capabilities.shortcutTile, true);
   assert.deepEqual(host.app.launchSpec(), spec);
   host.app.quit();
@@ -129,6 +254,16 @@ test("desktop: a PC has a real keyboard, so there is none to summon", async () =
   assert.equal(host.keyboard.isOpen(), false);
   assert.doesNotThrow(() => host.keyboard.show());
   assert.doesNotThrow(() => host.keyboard.hide());
+});
+
+test("desktop: Windows keeps exit and profile reload without offering AppImage updates", async () => {
+  globalThis.window = {
+    __rommDesktop: { selfUpdate: false, restart() {}, quit() {}, reloadBackend() {} },
+  };
+  globalThis.document = {};
+  const { host } = await loadShell(DESKTOP);
+  assert.equal(host.capabilities.selfUpdate, false);
+  assert.equal(host.capabilities.exit, true);
 });
 
 test("desktop: toasts are ours to place, and there is one document", async () => {
@@ -172,6 +307,7 @@ test("decky: as a plugin, it owns no process and updates in place", async () => 
   assert.equal(host.capabilities.exit, false);
   // Decky Loader swaps the plugin; there is no executable to replace.
   assert.equal(host.capabilities.selfUpdate, false);
+  assert.deepEqual(host.capabilities.updateStrategies, ["decky"]);
   // Steam is right here — tiles go through its live API, not shortcuts.vdf.
   assert.equal(host.capabilities.shortcutTile, false);
   // SteamOS owns toast presentation.

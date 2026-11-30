@@ -32,7 +32,7 @@ jobs:
           python -m pip install -e "app[test]"
       # Narrow #6 contracts; the full portable runner belongs to #11.
       # Each entry point isolates user roots before importing the checkout.
-      - name: Paths, profiles, UTF-8 and failed-write recovery
+      - name: Paths, profiles, UTF-8, failed-write recovery and backup rollback
         run: python engine/tests/test_windows_paths.py
       - name: Existing credential key compatibility
         run: python engine/tests/test_settings_key.py

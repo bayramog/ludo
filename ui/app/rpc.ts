@@ -93,6 +93,25 @@ export const emulatorInstallState = callable<[], any>("emulator_install_state");
 export const setLibraryPaths = callable<[string?, string?, string?, string?], any>("set_library_paths");
 export const getDownloadableCores = callable<[boolean], any>("get_downloadable_cores");
 export const getConfig = callable<[], any>("get_config");
+export type InstallationPreview = {
+  id: string; name: string; root: string; identity: string;
+  frontend: string; runtime: string; installer_owner: string; version?: string;
+  availability: 'available' | 'partial' | 'missing';
+  paths: Record<string, { path: string; exists: boolean }>;
+  warnings: string[];
+  capabilities: Record<string, { state: 'unknown' | 'available' | 'unsupported'; evidence: 'none' | 'automated' | 'live'; reason: string }>;
+  scope: string; effect: string;
+};
+export type InstallationSetup = {
+  success: boolean; enabled?: boolean; message?: string; notice?: string;
+  profiles?: InstallationPreview[]; selected_root?: string;
+};
+export const getInstallationSetup =
+  callable<[string[], string?], InstallationSetup>("get_installation_setup");
+export const getInstallationSetupEnabled =
+  callable<[], boolean>("get_installation_setup_enabled");
+export const selectInstallationSetup =
+  callable<[string, string], { success: boolean; message?: string; selected_root?: string }>("select_installation_setup");
 export const logout = callable<[boolean], any>("logout");
 export const getAccountUsername = callable<[], any>("get_account_username");
 export const getAvatar = callable<[], any>("get_avatar");
@@ -202,9 +221,10 @@ export const getUpdateChannel = callable<[], string>("get_update_channel");
 export const setUpdateChannel = callable<[string], string>("set_update_channel");
 export const checkForUpdate = callable<[string], any>("check_for_update");
 export const downloadUpdate = callable<[string, string?], any>("download_update");
-// Desktop-only: swaps the running AppImage. No-ops on Decky, which
-// updates through the loader instead.
-export const applyAppImageUpdate = callable<[string], any>("apply_appimage_update");
+export const applyUpdate = callable<[string], {
+  success: boolean; message?: string; restart_required?: boolean;
+  installer_started?: boolean; backup_path?: string; version?: string;
+}>("apply_update");
 export const getCheckOnStartup = callable<[], boolean>("get_check_on_startup");
 export const setCheckOnStartup = callable<[boolean], boolean>("set_check_on_startup");
 export const getMonthlyRecap = callable<[string], any>("get_monthly_recap");

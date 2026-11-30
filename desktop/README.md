@@ -1,8 +1,8 @@
 # Ludo — desktop client
 
 A generic build of the sync app, for people running RetroArch **without** a
-Steam Deck / Decky. Only Linux is built and shipped (an AppImage); the shell
-source is Windows-portable but no Windows artifact is produced or tested.
+Steam Deck / Decky. Linux ships as an AppImage. Windows x64 installer and ZIP
+builds are defined; device acceptance is still open, not a support claim.
 
 It shares the UI, the backend and the sync engine with the Decky plugin, and
 differs only in the shell around them — see [CONTRIBUTING.md](../CONTRIBUTING.md).
@@ -63,16 +63,50 @@ Then open <http://127.0.0.1:8723> (built) or <http://127.0.0.1:5173> (dev).
 
 `electron/main.cjs` is the desktop window, replacing an earlier Linux-only
 GTK3/WebKit2GTK shell. It spawns `backend/server.py` on a free localhost port at
-launch, loads a `BrowserWindow` at it, and stops the backend cleanly on window
-close — no background daemon.
+launch and loads a `BrowserWindow` at it. Linux stops the backend on window
+close. Windows defaults to tray residency until explicit Quit or session end;
+Settings can disable residency so window close stops the backend and exits.
 
 ```bash
 npm run electron       # build the UI, then launch the window
 npm run electron:dev   # launch against the Vite dev server (hot reload)
 ```
 
-The interpreter is `desktop/.venv/bin/python` (or `.venv/Scripts/python.exe` on
-Windows) if present, else `python3`/`python`; override with `ROMM_PYTHON`.
+From source the interpreter is `desktop/.venv/bin/python` (or `.venv/Scripts/python.exe` on
+Windows) if present, then the repository-root `.venv` from CONTRIBUTING.md,
+else `python3`/`python`; override with `ROMM_PYTHON`.
+
+Packaged Windows launches never use that override or fall back to system Python.
+External Eden must be closed by the player on Windows: `SIGTERM` is not a
+graceful emulator quit. Windows tray/session policy is recorded in
+[F0-03 status](../docs/windows/status/F0-03.md); no service or scheduled task is used.
+The [lifecycle workflow](../.github/workflows/backend-lifecycle.yml) exercises
+native interpreter/pipe/process-tree contracts; see
+[F1-03 status](../docs/windows/status/F1-03.md) for its evidence boundaries.
+
+A packaged Windows shell expects `resources/python/python.exe` and
+`resources/app-src/desktop/backend/{server,windows_lifetime}.py`. The shell
+starts the interpreter hidden and reports launch or bind errors in a dialog.
+Windows window close defaults to destroying only the UI; tray Open recreates it, and a second
+launch restores/reopens the existing instance without another backend.
+Choosing Quit/Exit waits for the backend. Switching
+profiles waits for the old backend to exit before reopening the port.
+
+On Windows the shell requests shutdown through the child's stdin. Losing the
+shell also closes that pipe. The backend gives the existing RPC drain time to
+finish, with a ten-second watchdog. A private Windows job contains the backend
+and its descendants; already-running external processes are not members.
+Games spawned by the backend are descendants too and stay contained until Quit.
+The verified update installer explicitly breaks away so its install lock remains
+owned until installation finishes. Existing external emulators are unaffected.
+The shell escalates after eleven seconds and waits up to two more for exit.
+POSIX shutdown uses SIGINT and retains the three-second escalation.
+Windows Settings offers **Keep running in tray when window is closed**, on by
+default and effective without restart. Turning it off makes window close use
+the same bounded stop as Quit, leaving no tray process. **Start at login** is
+independent and off by default; opt-in uses Electron's per-user registration.
+Login starts hidden only when tray residency is on; otherwise it opens the UI.
+See F0-03 for native commands covering both modes.
 
 ### Launch from the host, not from a container (NVIDIA)
 
@@ -147,6 +181,25 @@ together — see [RELEASING.md](../RELEASING.md). Don't publish an AppImage to a
 GitHub release by hand: the two front-ends share an updater that skips releases
 missing either asset.
 
+## Packaging (Windows x64)
+
+On a native Windows x64 builder with Python 3.13 and Node 22:
+
+```powershell
+npm ci
+npm run dist:windows
+python tools/check-windows-packages.py
+```
+
+The outputs are `release/Ludo-v<version>-win-x64-setup.exe` (per-user NSIS)
+and `release/Ludo-v<version>-win-x64-portable.zip` (unzip, run `Ludo.exe`).
+Neither needs Python, Node or Git at runtime. Both retain settings in the
+existing per-user paths, not beside the executable; the ZIP does not transport
+credentials. Windows does not offer the AppImage updater.
+See [the layout and migration contract](../docs/windows/PACKAGING.md) and
+[F1-05 status](../docs/windows/status/F1-05.md) before treating these as accepted
+Windows releases.
+
 ## Button-hint legend
 
 `src/host/footer.tsx` rebuilds the Deck's bottom hint bar, out of the glyphs in
@@ -216,8 +269,6 @@ inside text fields (the caret needs them) and when a modifier is held.
 The GTK shell's NVIDIA/Wayland `__NV_DISABLE_EXPLICIT_SYNC` workaround is
 deliberately **not** carried over — it's a WebKitGTK-specific bug.
 
-Installers/AppImage packaging are a separate follow-up.
-
 ## Steam library tile
 
 The setup wizard's last step ("Ready to go") offers this as an opt-in toggle, on
@@ -250,9 +301,10 @@ dir).
 Wired and working end-to-end: the engine boots, connects to RomM, and every
 `/api/<method>` dispatches to the real plugin backend. The Electron shell boots
 the backend, loads the UI, and the round-trip (window → shim `callable` → POST
-`/api` → engine) is verified. There is intentionally **no background daemon** —
-the engine runs only while the app is open (see the project discussion); sync
-catches up on next launch via the startup pass.
+`/api` → engine) is verified. Linux runs the engine only while the app is open;
+Windows keeps autosync/play-session workers alive while the UI is closed when
+tray residency is enabled.
+Windows device/tray/logoff acceptance remains separate from automated evidence.
 
 ## What is NOT here
 

@@ -483,33 +483,51 @@ export function V2Button({ children, onClick, variant = 'tonal', color, disabled
 export function useHoldPress(onHold: (() => void) | undefined, onTap: () => void) {
   const timer = useRef<any>(null);
   const fired = useRef(false);
+  const keyboardCleanup = useRef<(() => void) | null>(null);
   const start = () => {
     fired.current = false;
     if (timer.current) clearTimeout(timer.current);
     timer.current = setTimeout(() => { timer.current = null; fired.current = true; onHold?.(); }, 500);
   };
-  const release = () => {
+  const release = (cancelled = false) => {
+    keyboardCleanup.current?.();
+    keyboardCleanup.current = null;
     if (!timer.current) return;
     clearTimeout(timer.current); timer.current = null;
-    if (!fired.current) onTap();
+    if (!cancelled && !fired.current) onTap();
   };
-  useEffect(() => () => { if (timer.current) clearTimeout(timer.current); }, []);
+  useEffect(() => () => {
+    keyboardCleanup.current?.();
+    if (timer.current) clearTimeout(timer.current);
+  }, []);
   return {
     onButtonDown: (e: any) => { if (onHold && e?.detail?.button === GamepadButton.OK) start(); },
-    onButtonUp: (e: any) => { if (onHold && e?.detail?.button === GamepadButton.OK) release(); },
+    onButtonUp: (e: any) => { if (onHold && e?.detail?.button === GamepadButton.OK) release(!!e?.detail?.is_cancelled); },
     onActivate: (e: any): boolean => {
       if (!onHold) return false;
       // The keyboard has no onButtonUp behind it: Enter / Space time the hold
       // on their own key release. A pointer click (detail > 0) is a tap.
       if (e?.type === 'keydown') {
         if (e.repeat || timer.current) return true;
+        keyboardCleanup.current?.();
         const key = e.key;
+        const target = e.currentTarget;
+        const cancel = () => release(true);
+        const hidden = () => { if (document.hidden) cancel(); };
         const up = (ke: KeyboardEvent) => {
           if (ke.key !== key) return;
-          window.removeEventListener('keyup', up, true);
           release();
         };
+        keyboardCleanup.current = () => {
+          window.removeEventListener('keyup', up, true);
+          window.removeEventListener('blur', cancel);
+          target?.removeEventListener('blur', cancel);
+          document.removeEventListener('visibilitychange', hidden);
+        };
         window.addEventListener('keyup', up, true);
+        window.addEventListener('blur', cancel);
+        target?.addEventListener('blur', cancel);
+        document.addEventListener('visibilitychange', hidden);
         start();
         return true;
       }

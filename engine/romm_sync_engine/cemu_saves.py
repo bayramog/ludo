@@ -445,14 +445,14 @@ def _zip_components(names, pid):
     return found
 
 
-def restore(zip_path, mlc, title_id, pid, backup_dir=None):
+def restore(zip_path, mlc, title_id, pid, backup_dir=None, writing=lambda: False):
     """Replace this account's save for ``title_id`` with the pack's.
 
     Each part the pack carries replaces the local one; the others, and every
-    other account's folder, are left alone. Whatever is replaced is moved to
-    ``backup_dir`` first. Returns the parts restored.
+    other account's folder, are left alone. Whatever is replaced is copied to
+    a unique backup first. Returns the parts restored.
     """
-    from . import folder_saves
+    from .save_adapters import restore_roots
     u = unit(mlc, title_id, pid)
     with zipfile.ZipFile(zip_path) as z:
         names = [i.filename for i in z.infolist() if not i.is_dir()]
@@ -460,8 +460,9 @@ def restore(zip_path, mlc, title_id, pid, backup_dir=None):
         if 'account' not in parts and 'common' not in parts:
             raise ValueError(f'not a Wii U save: {sorted({n.split("/")[0] for n in names})}')
         backup = Path(backup_dir) / title_id.upper() / time.strftime('%Y%m%d-%H%M%S') if backup_dir else None
-        for part, prefix in sorted(parts.items()):
-            folder_saves._replace_with_root(z, prefix, u[part], backup / part if backup else None)
+        # The pack may carry other accounts; never extract or replace them.
+        restore_roots(z, {prefix: u[part] for part, prefix in parts.items()},
+                      backup, writing, selected_only=True)
     return sorted(parts)
 
 

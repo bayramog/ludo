@@ -47,15 +47,26 @@ _MACHINE_KEYS = {'Download': ('rom_directory',)}
 
 
 def _file():
-    return paths.machine_dir() / 'profiles.json'
+    directory = paths.installation_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory / 'profiles.json'
 
 
 def load():
+    installation = paths.installation()
+    if installation is not None:
+        installation.require_connected()
     try:
         data = json.loads(_file().read_text(encoding='utf-8'))
         if not isinstance(data, dict):
+            if installation is not None and installation.id != 'legacy':
+                raise ValueError('invalid account registry')
             data = {}
+    except FileNotFoundError:
+        data = {}
     except (OSError, ValueError):
+        if installation is not None and installation.id != 'legacy':
+            raise
         data = {}
     profiles = [p for p in data.get('profiles', []) if isinstance(p, dict) and valid_id(p.get('id'))]
     if not any(p['id'] == DEFAULT for p in profiles):
@@ -92,6 +103,14 @@ def save_dirs(profile_id):
     other profile gets its own pair, which Ludo hands to the emulator at
     launch so two people's saves never meet.
     """
+    installation = paths.installation()
+    if installation is not None:
+        installation.require_connected()
+    if installation is not None and installation.id != 'legacy':
+        # Each account within an installation also has independent destinations.
+        paths._validate_profile(profile_id)
+        return {'saves': Path(installation.saves) / profile_id,
+                'states': Path(installation.states) / profile_id}
     if profile_id == DEFAULT:
         return None
     root = paths.library_dir() / 'profiles' / profile_id
@@ -520,7 +539,11 @@ def _drop_discarded(data, ids):
         ids.discard(gone)
         shutil.rmtree(paths.profile_dir(gone), ignore_errors=True)
         dirs = save_dirs(gone)
-        for d in (dirs['saves'], dirs['states'], dirs['saves'].parent):
+        empty_dirs = [dirs['saves'], dirs['states']]
+        installation = paths.installation()
+        if installation is None or installation.id == 'legacy':
+            empty_dirs.append(dirs['saves'].parent)
+        for d in empty_dirs:
             try:
                 d.rmdir()   # only if empty: a never-used profile left nothing
             except OSError:
@@ -577,8 +600,23 @@ def remove(profile_id, delete_saves=False):
     data = load()
     if not get(data, profile_id):
         raise ValueError('No such profile')
+    installation = paths.installation()
+    if delete_saves and installation is not None and installation.id != 'legacy':
+        for directory in save_dirs(profile_id).values():
+            try:
+                shutil.rmtree(directory)
+            except FileNotFoundError:
+                pass
+    if installation is not None and installation.id != 'legacy':
+        try:
+            shutil.rmtree(paths.profile_dir(profile_id))
+        except FileNotFoundError:
+            pass
     _forget(data, profile_id)
     save(data)
-    shutil.rmtree(paths.profile_dir(profile_id), ignore_errors=True)
+    if installation is None or installation.id == 'legacy':
+        shutil.rmtree(paths.profile_dir(profile_id), ignore_errors=True)
     if delete_saves:
-        shutil.rmtree(save_dirs(profile_id)['saves'].parent, ignore_errors=True)
+        dirs = save_dirs(profile_id)
+        if installation is None or installation.id == 'legacy':
+            shutil.rmtree(dirs['saves'].parent, ignore_errors=True)

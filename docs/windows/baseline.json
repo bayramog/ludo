@@ -1,0 +1,30 @@
+{
+  "recorded_on": "2026-11-28",
+  "fork_dev": "2d6d04444f4dd8e5e9bed88ea29eee8134b75a02",
+  "upstream_dev": "879a0b53270e8c42b1e380770fc02057fd4ae5bf",
+  "upstream_beta33": "01724585ac8e7ba8c17c8e4f030f60ab573716f6",
+  "integration_base": "6c316a64925ce86b9601eed6c03e7982af39b7a9",
+  "historical_beta33_merge": {
+    "commit": "31241658d409fd2a3f669d4edaf1ed68f1d17435",
+    "parents": [
+      "2388ed4d56d8d8ff04c6252c7c3d87174a3b8d55",
+      "01724585ac8e7ba8c17c8e4f030f60ab573716f6"
+    ]
+  },
+  "merges": [
+    {
+      "commit": "2d6d04444f4dd8e5e9bed88ea29eee8134b75a02",
+      "parents": [
+        "99d4252e40d77f0a3d877c8af67eeecd5accaf9b",
+        "babccc3ffcb266bac20deb6602b0b4bc6c202732"
+      ]
+    },
+    {
+      "commit": "6c316a64925ce86b9601eed6c03e7982af39b7a9",
+      "parents": [
+        "2d6d04444f4dd8e5e9bed88ea29eee8134b75a02",
+        "879a0b53270e8c42b1e380770fc02057fd4ae5bf"
+      ]
+    }
+  ]
+}

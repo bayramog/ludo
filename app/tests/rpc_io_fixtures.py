@@ -90,8 +90,8 @@ class Loopback:
                     payload = {"items": owner.roms if owner.pages is None else owner.pages.get(offset, [])}
                 elif parsed.path.startswith("/releases"):
                     rel = {"tag_name": "v1.0.0", "body": "Notes", "prerelease": False,
-                           "assets": [{"name": "ludo-decky.zip",
-                                       "browser_download_url": owner.url + "/asset"}]}
+                           "assets": [{"name": "Ludo-v1.0.0-decky.zip",
+                                       "browser_download_url": "https://github.com/bayramog/ludo/releases/download/v1.0.0/Ludo-v1.0.0-decky.zip"}]}
                     payload = rel if parsed.path.endswith("latest") else [rel]
                 else:
                     payload = {}
@@ -155,6 +155,13 @@ def configure_backend(backend, server, root):
     backend._cover_paths = {}
     backend._stop_sync = lambda: None
     backend._detach_sync = lambda: (lambda: None)
+    # Download worker tests exercise I/O after the separately tested release
+    # selection step, with an explicitly offered loopback artifact.
+    backend._update_offers = {
+        (server.url + "/asset", name): {
+            "name": name, "version": "1.1.0", "repository": "bayramog/ludo",
+        } for name in ("release.zip", "ludo-decky.zip")
+    }
     return backend
 
 

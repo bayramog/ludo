@@ -9,6 +9,7 @@ stayed local until some other game's save triggered a sync.
 import sys
 import types
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -32,14 +33,15 @@ class Proc:
         self.info = {'pid': 4242, 'name': name, 'cmdline': cmdline, 'status': 'sleeping'}
 
 
-def running(procs):
+def running(procs, platform='linux'):
     fake = types.ModuleType('psutil')
     fake.process_iter = lambda attrs: iter(procs)
     for err in ('NoSuchProcess', 'AccessDenied', 'ZombieProcess'):
         setattr(fake, err, type(err, (Exception,), {}))
     sys.modules['psutil'] = fake
     m = AutoSyncManager.__new__(AutoSyncManager)
-    return m.is_retroarch_running()
+    with patch.object(sys, 'platform', platform):
+        return m.is_retroarch_running()
 
 
 ARGV = ['/app/retrodeck/components/retroarch/bin/retroarch', '-L',
@@ -50,6 +52,14 @@ ARGV = ['/app/retrodeck/components/retroarch/bin/retroarch', '-L',
 
 def main():
     check('plain retroarch process', running([Proc('retroarch', ARGV)]), True)
+    with patch('romm_sync_engine.sync_core.os', types.SimpleNamespace(name='nt', getpid=lambda: 1)), \
+            patch.object(sys, 'platform', 'win32'):
+        check('Windows executable name', running([Proc('RetroArch.exe', [])], 'win32'), True)
+        check('renamed Windows emulator thread',
+              running([Proc('EmuThread', [r'C:\Oyun Alanı\RetroArch.exe', '--appendconfig',
+                                         r'C:\Users\player\ludo-launch.cfg'])], 'win32'), True)
+        check('Windows helper is not the emulator', running([Proc('retroarch-helper.exe', [])], 'win32'), False)
+        check('missing process name', running([Proc(None, [])], 'win32'), False)
     check('thread renamed by the core', running([Proc('EmuThread', ARGV)]), True)
     check('our own process is still skipped',
           running([Proc('python3', ['python3', '-m', 'ludo_app', '--retroarch-content'])]),

@@ -35,6 +35,7 @@ def check(label, got, want):
 def _retroarch(info_dir):
     ra = RetroArchInterface.__new__(RetroArchInterface)
     ra.get_retroarch_config_setting = lambda key, default='': str(info_dir)
+    ra.find_retroarch_config_dir = lambda: None
     ra.emulator_directory_map = {}
     return ra
 
@@ -68,10 +69,12 @@ class Sync:
 
 def _manager(states_dir, info_dir):
     m = AutoSyncManager.__new__(AutoSyncManager)
+    m.is_retroarch_running = lambda: False
     m.retroarch = _retroarch(info_dir)
     m.retroarch.save_dirs = {'states': str(states_dir)}
     m.retroarch.get_save_subdir_mode = lambda kind: 'core'
     m._launch_stems = {1: 'Game (Track 1)'}
+    m.is_retroarch_running = lambda: False
     m.log = lambda *a, **k: None
     return m
 

@@ -53,6 +53,8 @@ cli/*
 cli/decky
 
 # Vendored Python dependencies in py_modules
+# Platform wheels, one directory per arch (see decky-build.sh).
+py_modules/_native/
 py_modules/bin/
 py_modules/certifi/
 py_modules/certifi-*.dist-info/
@@ -92,3 +94,7 @@ py_modules/simple_websocket/
 py_modules/wsproto/
 py_modules/h11/
 py_modules/bidict/
+py_modules/py7zr/
+py_modules/multivolumefile/
+py_modules/texttable.py
+py_modules/_dependency_licenses/

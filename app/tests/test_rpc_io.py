@@ -604,6 +604,71 @@ def load_module(name, path):
     return module
 
 
+def test_desktop_startup_error_is_reported_without_waiting_for_timeout(monkeypatch):
+    root = Path(__file__).resolve().parents[2]
+    server = load_module("ludo_startup_test_desktop", root / "desktop/backend/server.py")
+
+    unloaded = threading.Event()
+
+    class BrokenBackend:
+        def __init__(self, **kwargs):
+            pass
+
+        async def _main(self):
+            raise ValueError("fixture startup failure")
+
+        async def _unload(self):
+            unloaded.set()
+
+    monkeypatch.setattr(server, "LudoBackend", BrokenBackend)
+    engine = server.Engine()
+    with pytest.raises(RuntimeError, match="engine startup failed") as error:
+        engine.start()
+    assert isinstance(error.value.__cause__, ValueError)
+    assert unloaded.is_set(), "partial startup must release backend resources"
+
+
+def test_desktop_startup_timeout_cancels_initialization_and_unloads(monkeypatch):
+    root = Path(__file__).resolve().parents[2]
+    server = load_module("ludo_timeout_test_desktop", root / "desktop/backend/server.py")
+    cancelled = threading.Event()
+    unloaded = threading.Event()
+
+    class StuckBackend:
+        def __init__(self, **kwargs):
+            pass
+
+        async def _main(self):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+
+        async def _unload(self):
+            unloaded.set()
+
+    monkeypatch.setattr(server, "LudoBackend", StuckBackend)
+    with pytest.raises(RuntimeError, match="did not complete in time"):
+        server.Engine().start(timeout=.1)
+    assert cancelled.is_set()
+    assert unloaded.is_set()
+
+
+def test_desktop_occupied_port_does_not_start_engine(monkeypatch):
+    root = Path(__file__).resolve().parents[2]
+    server = load_module("ludo_bind_test_desktop", root / "desktop/backend/server.py")
+
+    def unexpected_engine():
+        pytest.fail("occupied port must fail before starting workers")
+
+    monkeypatch.setattr(server, "Engine", unexpected_engine)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        with pytest.raises(OSError):
+            server.serve("127.0.0.1", listener.getsockname()[1])
+
+
 def test_decky_discovers_inherited_coroutine_rpcs(monkeypatch):
     import sys
     monkeypatch.setattr(sys, "path", list(sys.path))

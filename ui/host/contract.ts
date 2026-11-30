@@ -31,6 +31,16 @@ export type LaunchSpec = {
   args?: string;
 };
 
+export type UpdateStrategy = "appimage" | "windows-installer" | "manual" | "decky";
+
+export type HostUpdates = {
+  /** False means unavailable; a rejected handoff must not start a second install. */
+  installPlugin(url: string | null, version: string, hooks: {
+    beforeReload(): void;
+    progress(percent: number): void;
+  }): Promise<boolean>;
+};
+
 /**
  * What this shell can do that another might not.
  *
@@ -46,12 +56,18 @@ export type HostCapabilities = {
    * loader swaps the code in place and no restart is involved.
    */
   selfUpdate: boolean;
+  /** Update mechanisms this shell can dispatch; deployment selects one. */
+  updateStrategies: readonly UpdateStrategy[];
 
   /**
    * The UI can quit the whole application. True in a standalone window; false
    * inside a plugin host, where quitting would mean closing someone else's app.
    */
   exit: boolean;
+  /** Optional per-user login startup, owned by the shell. */
+  loginAutostart: boolean;
+  /** User-configurable residency after closing the last application window. */
+  trayResidency: boolean;
 
   /**
    * Steam library tiles are created by writing `shortcuts.vdf` (which needs a
@@ -103,6 +119,12 @@ export type HostApp = {
   reloadBackend(): void;
   /** How to start this shell again, or null if it cannot be determined. */
   launchSpec(): LaunchSpec | null;
+  /** Unavailable shells reject; callers gate on capabilities.loginAutostart. */
+  getOpenAtLogin(): Promise<boolean>;
+  setOpenAtLogin(enabled: boolean): Promise<boolean>;
+  /** Unavailable shells reject; callers gate on capabilities.trayResidency. */
+  getKeepRunningInTray(): Promise<boolean>;
+  setKeepRunningInTray(enabled: boolean): Promise<boolean>;
 };
 
 /**
@@ -278,6 +300,7 @@ export type HostShell = {
   readonly launcher: HostLauncher;
   readonly focus: HostFocus;
   readonly events: HostEvents;
+  readonly updates: HostUpdates;
 
   /**
    * The document the UI's focused element actually lives in.

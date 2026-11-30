@@ -27,9 +27,12 @@ import os
 import re
 import shutil
 import signal
+import sys
 import time
 import zipfile
 from pathlib import Path
+
+import psutil
 
 from . import title_ids
 from .paths import machine_cache_dir
@@ -900,8 +903,7 @@ def install_keys_file(path, extra_data_dir=None, dry_run=False,
 def eden_pids():
     """PIDs of the Eden processes that are really running (zombies excluded).
 
-    Cheap /proc scan rather than a dependency -- a false negative only costs
-    the caller its guard, and a false positive only defers what it guards.
+    Windows uses psutil; Linux keeps its /proc scan.
     """
     return _pids_named('eden')
 
@@ -914,6 +916,8 @@ def cemu_is_running():
 
 def _pids_named(prefix):
     """PIDs whose process name starts with `prefix`, zombies excluded."""
+    if os.name == 'nt':
+        return runtime_pids(prefix, strict=False)
     pids = []
     try:
         for entry in Path('/proc').iterdir():
@@ -950,6 +954,36 @@ def _pids_named(prefix):
     return pids
 
 
+def runtime_pids(prefix, strict=True):
+    """Native process guard; scan errors are not evidence that writes are safe."""
+    pids = []
+    for proc in psutil.process_iter(['pid', 'name', 'cmdline', 'status']):
+        try:
+            info = proc.info
+            if info['pid'] == os.getpid() or info['status'] in ('zombie', 'dead'):
+                continue
+            if info.get('name') is None:
+                if strict:
+                    raise RuntimeError('Cannot establish emulator write ownership: unreadable process')
+                continue
+            names = [info.get('name') or '']
+            if info.get('cmdline'):
+                names.append(str(info['cmdline'][0]).replace('\\', '/').rsplit('/', 1)[-1])
+            expected = {prefix.casefold(), prefix.casefold() + '.exe'}
+            if any(n.casefold() in expected if os.name == 'nt' else
+                   n.casefold().startswith(prefix.casefold()) for n in names):
+                if info.get('status') is None:
+                    raise RuntimeError('Cannot establish emulator write ownership: unreadable status')
+                pids.append(info['pid'])
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            continue
+        except psutil.AccessDenied as error:
+            if strict:
+                raise RuntimeError('Cannot establish emulator write ownership') from error
+            log.warning('Cannot inspect emulator process: %s', error)
+    return pids
+
+
 def eden_is_running():
     """True when an Eden process appears to be running.
 
@@ -967,6 +1001,10 @@ def close_eden(timeout=10.0):
     menu. Whatever game it was running loses unsaved progress either way,
     which is why callers ask the user first.
     """
+    if os.name == 'nt':
+        # SIGTERM on Windows is TerminateProcess, not an emulator save/quit
+        # request. Let the player close Eden before changing its settings.
+        return not eden_is_running()
     for pid in eden_pids():
         try:
             os.kill(pid, signal.SIGTERM)

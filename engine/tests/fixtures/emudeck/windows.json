@@ -1,0 +1,16 @@
+{
+  "source": "EmuDeck/emudeck-we@a64e0c3fcdff2b511820d9f77afc2382fdc2ac20",
+  "kind": "Synthetic Windows installation state; not a live installation",
+  "settings": [
+    "$emulationPath='{library}'",
+    "$romsPath=\"$emulationPath/roms\"",
+    "$storagePath=\"$emulationPath/storage\"",
+    "$savesPath=\"$emulationPath/saves\"",
+    "$biosPath=\"$emulationPath/bios\"",
+    "$toolsPath=\"$emulationPath/tools\"",
+    "$esdePath='{frontend}'",
+    "$emusPath='{emulators}'"
+  ],
+  "systems": "<systemList><system><name>gba</name><command label=\"RetroArch\">%EMULATOR_RETROARCH% -L %CORE_RETROARCH%/mgba_libretro.dll %ROM%</command></system></systemList>",
+  "custom_systems": "<systemList><system><name>gba</name><command label=\"Custom\">%EMULATOR_RETROARCH% -L %CORE_RETROARCH%/gpsp_libretro.dll %ROM%</command></system></systemList>"
+}

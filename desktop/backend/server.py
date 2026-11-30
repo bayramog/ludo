@@ -7,8 +7,8 @@ bridge the host adapter's `callable` targets: it constructs a LudoBackend — th
 same class the Decky plugin runs — and dispatches POST /api/<method> onto its
 coroutine methods.
 
-  browser  --POST /api/get_status {args:[...]}-->  this server
-                                                      -> await plugin.get_status(*args)
+  browser  --POST /api/get_profiles {args:[]}-->  this server
+                                                      -> await plugin.get_profiles()
                                                    <-- {"result": ...}
 
 The engine (sync_core, watchdog, the RomM client) and the backend above it are
@@ -22,11 +22,30 @@ import json
 import logging
 import mimetypes
 import os
+import platform
+import socket
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
+
+# Packaged Windows launches may omit this directory from sys.path.
+_BACKEND_DIR = Path(__file__).resolve().parent
+if str(_BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_DIR))
+from rpc_timeout import wait_rpc_result, RPC_CALL_TIMEOUT
+
+_owner_stop = None
+if __name__ == "__main__" and os.name == "nt" and os.environ.pop("LUDO_OWNER_PIPE", None) == "1":
+    # Embedded distributions can ignore PYTHONIOENCODING via their ._pth.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="backslashreplace")
+    # An embedded Python's ._pth may omit even the entry script's directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from windows_lifetime import watch_owner
+    _owner_stop = watch_owner()
+
 
 # ── The backend ─────────────────────────────────────────────────────────────
 #
@@ -38,15 +57,23 @@ from urllib.parse import parse_qs, unquote, urlparse
 # in as LUDO_PROFILE (the shell's --profile); otherwise the Steam account that
 # launched the app picks its own profile (see romm_sync_engine.profiles).
 from romm_sync_engine import paths as _paths, profiles as _profiles  # noqa: E402
+from romm_sync_engine.installations import InstallationStore, select  # noqa: E402
 _paths.set_app_id("ludo")
 _paths.set_library_dir_name("Ludo")
+if os.environ.get("LUDO_INSTALLATION"):
+    selected = os.environ["LUDO_INSTALLATION"]
+    inventory = InstallationStore(_paths.machine_dir()).load()
+    installation = next((p for p in inventory if p.id == selected), None)
+    if installation is None:
+        raise ValueError(f"Unknown installation: {selected}")
+    select(installation)
 _profiles.launch = _profiles.resolve(os.environ.get("LUDO_PROFILE") or None)
 _paths.set_profile(_profiles.launch["id"])
 _profiles.mark_used(_profiles.launch["id"])
 
 import ludo_app.backend  # noqa: E402
 from ludo_app.backend import LudoBackend  # noqa: E402
-from ludo_app.host import HostProfile, read_package_version  # noqa: E402
+from ludo_app.host import desktop_host, read_package_version, read_update_distribution  # noqa: E402
 
 DESKTOP_DIR = Path(__file__).resolve().parents[1]
 
@@ -54,12 +81,24 @@ DESKTOP_DIR = Path(__file__).resolve().parents[1]
 # want: Decky Loader unpacks a zip, the desktop swaps a single AppImage file.
 # The version comes from desktop/package.json, not the plugin's, so update
 # comparisons use the number this build actually ships as.
-DESKTOP_HOST = HostProfile(
+#
+# The AppImage is built once per architecture, and the bundled interpreter
+# is that architecture's, so its machine names the asset to update from.
+# x86_64 keeps the name every existing install already looks for.
+_distribution_file = DESKTOP_DIR / "update-distribution.json"
+_distribution = None
+if platform.system() == "Windows":
+    _distribution = read_update_distribution(
+        _distribution_file, read_package_version(DESKTOP_DIR / "package.json"))
+DESKTOP_HOST = desktop_host(
     version=read_package_version(DESKTOP_DIR / "package.json"),
-    asset_suffix="-x86_64.AppImage",
-    download_dir=Path.home() / ".config" / "ludo" / "updates",
-    name="desktop",
+    download_dir=(_paths.machine_dir() if os.name == "nt" else Path.home() / ".config" / "ludo") / "updates",
+    system=platform.system(), machine=platform.machine(),
+    distribution=_distribution,
 )
+if os.name == "nt" and os.environ.get("LUDO_RETROBAT_ROOT"):
+    from dataclasses import replace
+    DESKTOP_HOST = replace(DESKTOP_HOST, retrobat_root=Path(os.environ["LUDO_RETROBAT_ROOT"]))
 
 STATIC_ROOT = Path(__file__).resolve().parent.parent / "dist"
 
@@ -160,8 +199,15 @@ class Engine:
 
     def __init__(self):
         self.loop = asyncio.new_event_loop()
-        self.plugin = LudoBackend(host=DESKTOP_HOST)
+        try:
+            self.plugin = LudoBackend(host=DESKTOP_HOST)
+        except BaseException:
+            self.loop.close()
+            raise
         self._ready = threading.Event()
+        self._startup_error = None
+        self._startup_task = None
+        self._startup_cancelled = threading.Event()
         self._state_lock = threading.Lock()
         self._stopping = False
         self._thread = threading.Thread(target=self._run, name="engine-loop",
@@ -172,10 +218,27 @@ class Engine:
         # _main() constructs the sync managers and starts the watchdog threads,
         # exactly as Decky's load path does.
         try:
-            self.loop.run_until_complete(self.plugin._main())
-            self._ready.set()
+            try:
+                self._startup_task = self.loop.create_task(self.plugin._main())
+                self.loop.run_until_complete(self._startup_task)
+                if self._startup_cancelled.is_set():
+                    raise RuntimeError("engine startup was cancelled")
+            except BaseException as e:
+                self._startup_error = e
+                try:
+                    self.loop.run_until_complete(self.plugin._unload())
+                except Exception:
+                    logging.exception("Desktop cleanup after failed startup")
+                return
+            finally:
+                self._ready.set()
             self.loop.run_forever()
         finally:
+            if self._startup_cancelled.is_set() and self._startup_error is None:
+                try:
+                    self.loop.run_until_complete(self.plugin._unload())
+                except Exception:
+                    logging.exception("Desktop cleanup after late startup cancellation")
             pending = asyncio.all_tasks(self.loop)
             for task in pending:
                 task.cancel()
@@ -184,11 +247,58 @@ class Engine:
             # Running worker threads cannot be killed; never join the default
             # executor here. The backend owns and bounds its RPC worker drain.
             self.loop.close()
+            self._ready.set()
 
     def start(self, timeout=60):
-        self._thread.start()
-        if not self._ready.wait(timeout):
-            raise RuntimeError("engine _main() did not complete in time")
+        import faulthandler
+        import time
+        t0 = time.perf_counter()
+        logging.info("engine start: waiting up to %ss for _main", timeout)
+        trace_file = None
+        try:
+            local = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_STATE_HOME")
+            if local:
+                path = Path(local) / "ludo" / "startup-traceback.log"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                trace_file = open(path, "w", encoding="utf-8")
+                faulthandler.dump_traceback_later(20, repeat=True, file=trace_file)
+            else:
+                faulthandler.dump_traceback_later(20, repeat=True)
+        except OSError:
+            logging.debug("could not arm startup traceback dump", exc_info=True)
+        try:
+            self._thread.start()
+            if not self._ready.wait(timeout):
+                # Synchronous startup work can finish before queued cancellation runs.
+                self._startup_cancelled.set()
+                def cancel_startup():
+                    if self._ready.is_set():
+                        self.loop.stop()
+                    elif self._startup_task is not None:
+                        self._startup_task.cancel()
+                try:
+                    self.loop.call_soon_threadsafe(cancel_startup)
+                except RuntimeError:
+                    if not self.loop.is_closed():
+                        raise
+                self._thread.join(timeout=3)
+                if self._thread.is_alive():
+                    logging.warning("Desktop engine startup thread did not stop after cancellation")
+                raise RuntimeError("engine _main() did not complete in time")
+            if self._startup_error is not None:
+                self._thread.join(timeout=1)
+                raise RuntimeError("engine startup failed") from self._startup_error
+            logging.info("engine start: ready in %.3fs", time.perf_counter() - t0)
+        finally:
+            try:
+                faulthandler.cancel_dump_traceback_later()
+            except Exception:
+                pass
+            if trace_file is not None:
+                try:
+                    trace_file.close()
+                except OSError:
+                    pass
 
     def call(self, method: str, args: list):
         fn = getattr(self.plugin, method, None)
@@ -201,7 +311,7 @@ class Engine:
             if self._stopping or self.loop.is_closed():
                 raise RuntimeError('Ludo backend is stopping')
             fut = asyncio.run_coroutine_threadsafe(fn(*args), self.loop)
-        return fut.result()
+        return wait_rpc_result(fut, timeout=RPC_CALL_TIMEOUT, method=method)
 
     async def _shutdown(self):
         current = asyncio.current_task()
@@ -483,6 +593,16 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
+class DesktopHTTPServer(ThreadingHTTPServer):
+    # Windows SO_REUSEADDR can steal an occupied listener.
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 def serve(host="127.0.0.1", port=8723):
     """Start the engine + HTTP server and return (httpd, engine).
 
@@ -492,14 +612,21 @@ def serve(host="127.0.0.1", port=8723):
     backend in-process and know exactly when the UI can be loaded.
     """
     global ENGINE
-    ENGINE = Engine()
-    from romm_sync_engine import events as _engine_events
-    _engine_events.add_sink(EVENTS.push)
-    print("[server] starting engine…", flush=True)
-    ENGINE.start()
-    print("[server] engine ready", flush=True)
+    httpd = DesktopHTTPServer((host, port), Handler)
+    remove_sink = None
+    try:
+        ENGINE = Engine()
+        from romm_sync_engine import events as _engine_events
+        remove_sink = _engine_events.add_sink(EVENTS.push)
+        print("[server] starting engine…", flush=True)
+        ENGINE.start()
+        print("[server] engine ready", flush=True)
+    except BaseException:
+        httpd.server_close()
+        if remove_sink is not None:
+            remove_sink()
+        raise
 
-    httpd = ThreadingHTTPServer((host, port), Handler)
     print(f"[server] listening on http://{host}:{port}", flush=True)
     return httpd, ENGINE
 
@@ -531,10 +658,16 @@ def main():
     port = int(os.environ.get("ROMM_PORT", "8723"))
     httpd, engine = serve(host, port)
     try:
-        httpd.serve_forever()
+        if _owner_stop is None:
+            httpd.serve_forever()
+        else:
+            httpd.timeout = .2
+            while not _owner_stop.is_set():
+                httpd.handle_request()
     except KeyboardInterrupt:
         pass
     finally:
+        httpd.server_close()
         engine.stop()
 
 

@@ -1,7 +1,7 @@
 import { LibGame, LibGroup } from "../types";
 import { viewerOpen } from "../glass";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { deleteCollectionRoms, getConfig, getMostPlayed, getRecapDue, dismissRecap, playTimeSyncIfDue, getHomeData, getLibraryGames, getLibraryGroups, getResumeStateEnabled, getServiceStatus, repairEmulatorPaths, searchGames, toggleCollectionSync, checkLibraryStale, refreshFromRomm} from "../rpc";
+import { deleteCollectionRoms, getConfig, getMostPlayed, getRecapDue, dismissRecap, playTimeSyncIfDue, getHomeData, getLibraryGames, getLibraryGroups, getResumeStateEnabled, repairEmulatorPaths, searchGames, toggleCollectionSync, checkLibraryStale, refreshFromRomm} from "../rpc";
 import { CardRow, CollectionTile, GameTile, PlatformTile, _resumeStatesPref, _setResumeStatesPref, _stateThumbListeners, _stateThumbs, loadStateThumbs, tileElFor} from "../tiles";
 import { _autoFocusFirstRef, _forceGamepadFocus, _gpFocusEl, playSteamSound, returnFocusRomId, setReturnFocusTarget, useAutoFocus } from "../shell";
 import { Bumper, GameActionButton, PickerModal, V2SearchField, useEtaFromPct, Shimmer} from "../kit";
@@ -1978,7 +1978,10 @@ export function LibraryGamesPage() {
   const cached0 = group ? _libGamesCache.get(cacheKey(group.key)) : undefined;
   const [games, setGames] = useState<LibGame[]>(cached0 || []);
   const [loading, setLoading] = useState(!cached0);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
   const [bgUri, setBgUri] = useState<string | null>(null);
+  const svcStatus = useServiceStatus();
 
   // Sibling groups (same mode) so the game grid can page prev/next with L1/R1.
   const heldGroups = getLibGroupsHolder();
@@ -2004,6 +2007,7 @@ export function LibraryGamesPage() {
     (async () => {
       if (!group) { setLoading(false); return; }
       setBgUri(null);
+      setLoadError(null);
       const ck = cacheKey(group.key);
       const hit = _libGamesCache.get(ck);
       if (hit) {
@@ -2017,23 +2021,38 @@ export function LibraryGamesPage() {
         (async () => {
           try {
             const res = await getLibraryGames(mode, group.key);
-            if (!alive || !res?.success) return;
+            if (!alive) return;
+            if (!res?.success) {
+              setLoadError(res?.message || 'Could not refresh this group.');
+              return;
+            }
             const fresh: LibGame[] = res.games || [];
             const changed = fresh.length !== hit.length ||
               fresh.some((g, i) => g.rom_id !== hit[i]?.rom_id ||
                                    !!g.is_downloaded !== !!hit[i]?.is_downloaded);
             if (changed) { libCacheSet(ck, fresh); setGames(fresh); }
+            setLoadError(null);
           } catch { /* offline / transient — keep the cached paint */ }
         })();
       } else {
         setLoading(true);
         try {
           const res = await getLibraryGames(mode, group.key);
-          if (res?.success) libCacheSet(ck, res.games || []);
-          if (alive) setGames(res?.success ? (res.games || []) : []);
+          if (!alive) return;
+          if (res?.success) {
+            libCacheSet(ck, res.games || []);
+            setGames(res.games || []);
+            setLoadError(null);
+          } else {
+            setGames([]);
+            setLoadError(res?.message || 'Could not load games in this group.');
+          }
         } catch (e) {
           console.error('get_library_games failed', e);
-          if (alive) setGames([]);
+          if (alive) {
+            setGames([]);
+            setLoadError('Could not load games in this group.');
+          }
         } finally {
           if (alive) setLoading(false);
         }
@@ -2047,7 +2066,10 @@ export function LibraryGamesPage() {
       }
     })();
     return () => { alive = false; };
-  }, [group?.key]);
+    // Re-fetch when connectivity flips or the first library walk lands: a
+    // mid-reconnect answer can be empty (or a failure), and without this the
+    // page sat on "No games in this group." with no retry.
+  }, [group?.key, reloadTick, svcStatus?.connection, svcStatus?.library_ready]);
 
   // Repaint from cache when a download/delete/refresh elsewhere flips a game's
   // state (libCacheSetDownloaded → _broadcastLibRefresh). Without this, a
@@ -2253,27 +2275,19 @@ export function LibraryGamesPage() {
   const [autoProg, setAutoProg] = useState<{ done: number; total: number; speed: number; pct: number | null } | null>(null);
   useEffect(() => {
     if (!isCollection || isVirtual || !group) { setAutoProg(null); return; }
-    let alive = true;
-    const tick = async () => {
-      try {
-        const st = await getServiceStatus();
-        const col = (st?.collections || []).find((c: any) => c.name === group.key);
-        if (!alive) return;
-        if (col && col.sync_state === 'syncing' && typeof col.total === 'number') {
-          setAutoProg({
-            done: col.downloaded || 0, total: col.total, speed: col.speed || 0,
-            pct: typeof col.downloaded_pct === 'number' ? col.downloaded_pct : null,
-          });
-        } else {
-          // Just finished a backend auto-sync pass → refresh the dots once.
-          setAutoProg((prev) => { if (prev) refreshGames(); return null; });
-        }
-      } catch { /* transient */ }
-    };
-    tick();
-    const id = setInterval(tick, 1500);
-    return () => { alive = false; clearInterval(id); };
-  }, [isCollection, group?.key]);
+    // Ride the shared status poller; do not start another get_service_status
+    // interval on top of the 1.5s heartbeat.
+    const col = (svcStatus?.collections || []).find((c: any) => c.name === group.key);
+    if (col && col.sync_state === 'syncing' && typeof col.total === 'number') {
+      setAutoProg({
+        done: col.downloaded || 0, total: col.total, speed: col.speed || 0,
+        pct: typeof col.downloaded_pct === 'number' ? col.downloaded_pct : null,
+      });
+    } else {
+      // Just finished a backend auto-sync pass → refresh the dots once.
+      setAutoProg((prev) => { if (prev) refreshGames(); return null; });
+    }
+  }, [isCollection, isVirtual, group?.key, svcStatus]);
 
   // Fine-grained fill for the one-shot batch: poll the in-flight downloads (≤
   // concurrency) and sum their percentages AND speeds, so the bar advances
@@ -2328,7 +2342,6 @@ export function LibraryGamesPage() {
   // OFF first (so the worker doesn't immediately re-download), then delete the
   // local files. The dots clear via the setGames update below; we deliberately
   // do NOT remount the grid (that would replay the slide/fade animation).
-  const [reloadTick] = useState(0);
   const doRemove = async () => {
     if (!group) return;
     const name = group.key;
@@ -2572,7 +2585,21 @@ export function LibraryGamesPage() {
       {loading ? (
         <GamesGridSkeleton />
       ) : games.length === 0 ? (
-        <div style={{ padding: '16px', color: V2.fgMuted, fontSize: '13px' }}>No games in this group.</div>
+        <div style={{ padding: '16px', color: V2.fgMuted, fontSize: '13px' }}>
+          <div>
+            {loadError
+              ? loadError
+              : svcStatus?.connection === 'connecting'
+                ? 'Still connecting to RomM. Your games will appear here when the library is ready.'
+                : 'No games in this group.'}
+          </div>
+          {(loadError || svcStatus?.connection === 'connecting') && (
+            <div style={{ marginTop: '10px' }}>
+              <GameActionButton variant="emphasized" label="Try again"
+                icon={<FaSync size={12} />} onClick={() => setReloadTick((n) => n + 1)} />
+            </div>
+          )}
+        </div>
       ) : (
         <div ref={grid.ref}><Focusable noFocusRing {...NAV_MAINTAIN_X} onButtonDown={(e: any) => grid.navigate(e, games)}
           key={`${group.key}:${reloadTick}`}

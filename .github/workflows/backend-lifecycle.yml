@@ -1,0 +1,83 @@
+name: Backend lifecycle
+
+on:
+  push:
+    branches: ['**']
+    tags-ignore: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lifecycle:
+    name: Backend lifecycle (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - name: Record native runtime
+        run: |
+          python -c "import platform, sys; print(platform.platform()); print(sys.version)"
+          node --version
+      - name: Install shared engine, backend and shell tests
+        run: |
+          python -m pip install -e engine
+          python -m pip install -e "app[test]"
+          npm ci --prefix desktop
+      - name: Stage Windows embedded CPython fixture
+        if: runner.os == 'Windows'
+        shell: python
+        run: |
+          import os, pathlib, subprocess, sys, tempfile, urllib.request, zipfile
+          root = pathlib.Path(tempfile.mkdtemp(prefix="ludo-embedded-", dir=os.environ["RUNNER_TEMP"]))
+          archive = root / "python.zip"
+          # A test runtime, not a release artifact or a Windows support claim.
+          version = "3.13.9"
+          urllib.request.urlretrieve(
+              f"https://www.python.org/ftp/python/{version}/python-{version}-embed-amd64.zip", archive)
+          runtime = root / "python"
+          with zipfile.ZipFile(archive) as bundle:
+              bundle.extractall(runtime)
+          subprocess.run([sys.executable, "-m", "pip", "install", "--target",
+                          str(runtime / "site-packages"), "./engine", "./app"], check=True)
+          (runtime / "python313._pth").write_text(
+              "python313.zip\n.\nsite-packages\nimport site\n", encoding="utf-8")
+          print(f"Embedded CPython {version}, Windows x64")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"LUDO_TEST_EMBEDDED_PYTHON={runtime}\n")
+      - name: Runtime probe simulations
+        run: |
+          python engine/tests/test_windows_lifecycle.py
+          python engine/tests/test_retroarch_process_detect.py
+      - name: Shared RPC drain and startup failures
+        run: python -m pytest -q app/tests/test_rpc_io.py app/tests/test_windows_lifetime.py app/tests/test_device_installs.py app/tests/test_autosync_restart.py
+      - name: Shell launch, output, stale timers and bounded quit
+        working-directory: desktop
+        run: node --test tests/backend-env.test.mjs tests/backend-lifecycle.test.mjs tests/tray-lifetime.test.mjs tests/host-shell.test.mjs
+      - name: Windows real Electron tray/session lifetime
+        if: runner.os == 'Windows'
+        working-directory: desktop
+        run: |
+          npm run typecheck
+          npm run build
+          node --test tests/windows-tray.native.mjs
+      - name: Real interpreter launch, Unicode layout, port collision and profile restart
+        working-directory: desktop
+        run: node --test tests/backend.native.mjs
+      - name: Windows Job Object descendants, owner loss and external emulator
+        if: runner.os == 'Windows'
+        run: python desktop/tests/windows_process_tree.py

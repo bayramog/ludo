@@ -15,7 +15,8 @@
     "electron": "npm run build && node electron/launch.cjs",
     "electron:dev": "node electron/launch.cjs --dev",
     "prepare-runtime": "bash tools/prepare-runtime.sh",
-    "dist": "npm run build && npm run prepare-runtime && electron-builder --linux AppImage"
+    "dist": "npm run build && npm run prepare-runtime && bash tools/dist-appimage.sh",
+    "dist:windows": "npm run build && python tools/prepare-windows-runtime.py && electron-builder --config electron-builder.windows.cjs --win nsis --x64 --publish never && electron-builder --config electron-builder.windows.cjs --win zip --x64 --publish never"
   },
   "devDependencies": {
     "@fontsource-variable/inter": "^5.3.0",

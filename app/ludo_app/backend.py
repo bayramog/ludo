@@ -35,8 +35,12 @@ from urllib.parse import quote, urljoin
 from romm_sync_engine.process_lock import ProcessLock
 from romm_sync_engine.settings_file import read_settings, write_settings
 from romm_sync_engine.owned_tasks import OwnedTasks
+from romm_sync_engine.installations import InstallationStore, InstallationProfile, capabilities
+from romm_sync_engine import retrobat
+from romm_sync_engine.frontend_metadata import MetadataExporter
 
-from .host import HostProfile
+from .host import HostProfile, RELEASE_REPOSITORY
+from .updates import backup_state, is_release_version, locked_state, sha256_file, validate_asset, validate_windows_installer
 from .install_socket import InstallSocket, ScanSocket
 from .release_token import release_token
 
@@ -45,6 +49,7 @@ from .release_token import release_token
 from romm_sync_engine import paths as _paths  # noqa: E402
 from romm_sync_engine import events as _events  # noqa: E402
 from romm_sync_engine import profiles as _profiles  # noqa: E402
+from romm_sync_engine.platform_extensions import extensions_for  # noqa: E402
 _paths.set_app_id("ludo")
 _paths.set_client_name("Ludo")
 # Downloads, covers and generated icons go under ~/Ludo rather than the GTK
@@ -79,6 +84,7 @@ except ImportError as e:
 try:
     from romm_sync_engine.sync_core import (
         SettingsManager, RomMClient, RetroArchInterface, DEVICE_CAPABILITIES,
+        DownloadCancelledException,
         AutoSyncManager, CollectionSyncManager, filename_region_rank, ALL_REGION_NAMES,
         BiosTrackingManager, ROM_TRIM_FIELDS, LIBRARY_PAGE_SIZE,
         SteamShortcutManager, CoverArtManager,
@@ -416,6 +422,29 @@ _DISC_IMAGE_EXTS = ('.cue', '.bin', '.iso', '.chd', '.gdi', '.cdi',
 _DISC_DESCRIPTOR_EXTS = ('.cue', '.gdi', '.ccd', '.nrg')
 
 
+def _prefer_platform_games(games, folder, platform_slug):
+    """Narrow a folder's candidate games to the platform's own ROM files.
+
+    A homebrew release zip can carry its build kit beside the game -- Apotris
+    ships Apotris.gba with tools/Apotris-base.gba, Linux binaries, .exe tools
+    and .wav samples -- and every one of those is a "standalone game" to the
+    generic filter, so the first by name (tools/ape.aarch64) was booted. Keep
+    the files whose extension the platform's cores take, then the ones at the
+    top of the folder, as Argosy picks (findPrimaryRomInFolder). Unknown
+    platform, or nothing matching: the list is returned unchanged. Without a
+    slug the platform is read off the folder a download lands in
+    ("<roms>/gba/<game>/"), which is a RomM slug or an ES-DE folder name.
+    """
+    exts = extensions_for(platform_slug or folder.parent.name)
+    if not exts or not games:
+        return games
+    own = [f for f in games if f.suffix.lower() in exts]
+    if not own:
+        return games
+    top = [f for f in own if f.parent == folder]
+    return top or own
+
+
 def _list_standalone_games(folder):
     """Return the standalone game files inside a folder (regional/multi-file ROM).
 
@@ -548,7 +577,7 @@ def _detect_multi_disc(local_path, is_downloaded):
         if len(launchable) > 1:
             return True, len(launchable)
         # No disc set — fall back to standalone game files (regional variants).
-        games = _list_standalone_games(p)
+        games = _prefer_platform_games(_list_standalone_games(p), p, None)
         # Except on Switch, where several containers in a folder are a game
         # plus its update and DLC. Those are not variants to pick between —
         # only the base boots — so the badge and the picker must not appear.
@@ -563,7 +592,7 @@ def _detect_multi_disc(local_path, is_downloaded):
 # ---------------------------------------------------------------------------
 # Version + auto-update
 # ---------------------------------------------------------------------------
-GITHUB_OWNER = "rommapp"
+GITHUB_OWNER = "bayramog"
 GITHUB_REPO = "ludo"
 GITHUB_API = f"https://api.github.com/repos/{GITHUB_OWNER}/{GITHUB_REPO}"
 
@@ -605,6 +634,33 @@ def _version_key(v):
         else:
             ids.append((1, 0, x))
     return (core_t, (0, tuple(ids)))
+
+
+# ELF e_machine values for the architectures an AppImage is built for.
+_ELF_MACHINES = {0x3E: 'x86_64', 0xB7: 'aarch64'}
+
+
+def _elf_arch_mismatch(header: bytes):
+    """Why an ELF header can't run on this machine, or None if it can.
+
+    Reads e_machine (bytes 18-19, in the byte order EI_DATA names).
+    An unrecognised or truncated executable must not replace a working image.
+    """
+    import platform
+    if len(header) < 20 or header[4] != 2 or header[5] not in (1, 2):
+        return 'Downloaded AppImage has an invalid ELF header'
+    order = 'little' if header[5] == 1 else 'big'
+    built_for = _ELF_MACHINES.get(int.from_bytes(header[18:20], order))
+    if built_for is None:
+        return 'Downloaded AppImage has an unsupported architecture'
+    here = platform.machine().lower()
+    here = {'amd64': 'x86_64', 'arm64': 'aarch64'}.get(here, here)
+    if here not in _ELF_MACHINES.values():
+        return f'AppImage updates are not supported on {here}'
+    if built_for != here:
+        return (f'Downloaded AppImage is built for {built_for}, '
+                f'but this machine is {here}')
+    return None
 
 
 def _release_asset(rel, suffix):
@@ -655,7 +711,12 @@ def _check_rpc_cancel():
         work.check()
 
 
-def _iter_releases(max_pages=5, per_page=100):
+def _release_api(repository=None):
+    return (GITHUB_API if repository in (None, RELEASE_REPOSITORY)
+            else f"https://api.github.com/repos/{repository}")
+
+
+def _iter_releases(max_pages=5, per_page=100, repository=None):
     """Yield non-draft releases, newest pages first.
 
     Paginated because a fast beta cadence can push the newest *stable* release
@@ -667,7 +728,7 @@ def _iter_releases(max_pages=5, per_page=100):
     headers = _api_headers()
     for page in range(1, max_pages + 1):
         _check_rpc_cancel()
-        resp = requests.get(f"{GITHUB_API}/releases", headers=headers,
+        resp = requests.get(f"{_release_api(repository)}/releases", headers=headers,
                             params={'per_page': per_page, 'page': page}, timeout=15)
         if resp.status_code == 404:
             # No releases published yet, or the repo is private (GitHub answers
@@ -689,7 +750,7 @@ def _iter_releases(max_pages=5, per_page=100):
             return
 
 
-def select_release(channel: str, asset_suffix: str):
+def select_release(channel: str, asset_suffix: str, repository=None):
     """Newest release on `channel` that actually carries `asset_suffix`.
 
     Releases lacking the asset are skipped during selection rather than picked
@@ -700,28 +761,10 @@ def select_release(channel: str, asset_suffix: str):
     Suffix is a parameter so other front-ends can reuse this with their own
     artifact naming.
     """
-    import requests
-    if channel == 'stable':
-        # Fast path: GitHub's "latest" is correct whenever it carries the asset.
-        try:
-            _check_rpc_cancel()
-            resp = requests.get(f"{GITHUB_API}/releases/latest",
-                                headers=_api_headers(), timeout=15)
-            resp.raise_for_status()
-            _check_rpc_cancel()
-            rel = resp.json()
-            if _release_asset(rel, asset_suffix):
-                return rel
-            logging.info("[UPDATE] /releases/latest lacks "
-                         f"{asset_suffix}; enumerating releases")
-        except Exception as e:
-            if getattr(getattr(e, 'response', None), 'status_code', None) == 404:
-                logging.info("[UPDATE] no published 'latest' release; enumerating")
-            else:
-                logging.warning(f"[UPDATE] /releases/latest failed ({e}); enumerating")
-
-    candidates = [r for r in _iter_releases()
-                  if (channel == 'beta' or not r.get('prerelease'))
+    candidates = [r for r in _iter_releases(repository=repository)
+                  if is_release_version(r.get('tag_name'))
+                  and (channel == 'beta' or (not r.get('prerelease')
+                       and '-' not in r['tag_name'].split('+', 1)[0]))
                   and _release_asset(r, asset_suffix)]
     # GitHub's /releases order is NOT newest-first by version — tags sort
     # roughly lexicographically, so v1.7.0-beta.10 lists BELOW beta.9
@@ -733,7 +776,7 @@ def select_release(channel: str, asset_suffix: str):
 
 
 def release_notes_between(channel: str, asset_suffix: str,
-                          current: str, latest: str):
+                          current: str, latest: str, repository=None):
     """Notes of every release an update from `current` to `latest` passes.
 
     [{'version', 'notes'}], newest first: each release on `channel` above
@@ -745,8 +788,11 @@ def release_notes_between(channel: str, asset_suffix: str,
     """
     lo, hi = _version_key(current), _version_key(latest)
     out = []
-    for r in _iter_releases():
-        if channel != 'beta' and r.get('prerelease'):
+    for r in _iter_releases(repository=repository):
+        if not is_release_version(r.get('tag_name')):
+            continue
+        if channel != 'beta' and (r.get('prerelease')
+                                 or '-' in r['tag_name'].split('+', 1)[0]):
             continue
         if not _release_asset(r, asset_suffix):
             continue
@@ -1037,13 +1083,34 @@ class LudoBackend:
         # site. The desktop backend passes one directly.
         if host is not None:
             self._host = host
+        from romm_sync_engine.retrobat_launcher import RetroBatLauncher
+        self._retrobat_launcher = (RetroBatLauncher(self._host.retrobat_root)
+                                   if self._host.retrobat_root is not None else None)
+        self._retrobat_installation = None
         self._rpc_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix='ludo-rpc')
+        # Heavy RetroBat inventory / emulator detection. Isolated from the
+        # default asyncio executor so a hung parse cannot starve get_config.
+        self._emu_work_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ludo-emu')
+        self._emu_status_cache = None
+        self._emu_status_future = None
+        self._emu_status_guard = threading.Lock()
+        # Save scans and get_service_status. Isolated from the default
+        # asyncio executor so a slow SD walk cannot starve get_config.
+        self._io_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ludo-io')
+        self._service_status_future = None
+        self._service_status_guard = threading.Lock()
+        self._pending_saves_lock = threading.Lock()
         self._rpc_jobs = {}
         self._rpc_jobs_lock = threading.RLock()
         self._rpc_closed = False
         self._rpc_state_lock = threading.RLock()
         self._auto_sync_handoff = None
-        self._update_locks = {}
+        self._update_lock = threading.Lock()
+        self._update_apply_lock = asyncio.Lock()
+        self._update_handoff = None
+        self._update_check_generation = 0
+        self._update_offers = {}
+        self._verified_updates = {}
         try:
             from romm_sync_engine.sync_core import set_toasts_over_games
             set_toasts_over_games(self._host.name == 'decky')
@@ -1079,10 +1146,39 @@ class LudoBackend:
         self._platform_slug_to_name = {}
         self._syncing_steam_collections = set()
         logging.info("Ludo starting...")
+        t0 = time.perf_counter()
         self._start_sync()
+        logging.info("startup: sync managers ready in %.3fs", time.perf_counter() - t0)
         # After _start_sync: the settings manager it builds is what the prefs
         # are read from.
         self._apply_notification_prefs()
+        # A slow first status must not take the whole engine down. The
+        # desktop shell waits 60s for _main(); canceling that used to
+        # unload a running backend. Status can finish in the background.
+        if getattr(self._host, 'name', '') == 'desktop':
+            t1 = time.perf_counter()
+            try:
+                status = await asyncio.wait_for(
+                    self.get_service_status(),
+                    timeout=self._STARTUP_STATUS_TIMEOUT)
+                logging.info("startup: first status in %.3fs", time.perf_counter() - t1)
+                return status
+            except asyncio.TimeoutError:
+                logging.warning(
+                    "startup: first status exceeded %.1fs; engine stays up",
+                    self._STARTUP_STATUS_TIMEOUT)
+                return {
+                    'status': 'running',
+                    'connection': 'connecting',
+                    'message': 'Starting…',
+                    'pending_saves': 0,
+                    'save_activity': {'active': False, 'state': None,
+                                      'game': None, 'rom_id': None, 'games': 0},
+                    'details': {},
+                    'collections': [],
+                    'collection_count': 0,
+                    'actively_syncing_count': 0,
+                }
         return await self.get_service_status()
 
     async def _unload(self):
@@ -1096,6 +1192,8 @@ class LudoBackend:
         thread = threading.Thread(target=stop, name='ludo-stop-sync', daemon=True)
         thread.start()
         self._rpc_executor.shutdown(wait=False, cancel_futures=True)
+        self._emu_work_executor.shutdown(wait=False, cancel_futures=True)
+        self._io_executor.shutdown(wait=False, cancel_futures=True)
         deadline = asyncio.get_running_loop().time() + self._RPC_DRAIN_TIMEOUT
         while asyncio.get_running_loop().time() < deadline:
             with self._rpc_jobs_lock:
@@ -1107,6 +1205,27 @@ class LudoBackend:
                         "running threads cannot be forcibly killed", remaining, thread.is_alive())
 
     _RPC_DRAIN_TIMEOUT = 2.0
+    _STARTUP_STATUS_TIMEOUT = 8.0
+    _EMULATOR_STATUS_TIMEOUT = 8.0
+
+    @staticmethod
+    def _run_timed(fn, timeout, name):
+        """Run fn in a throwaway thread; never occupy the default executor."""
+        box = {}
+        def run():
+            try:
+                box['ok'] = fn()
+            except Exception as exc:
+                box['err'] = exc
+        worker = threading.Thread(target=run, name=f'{name}-work', daemon=True)
+        worker.start()
+        worker.join(timeout)
+        if worker.is_alive():
+            raise TimeoutError(f'{name} did not finish within {timeout}s')
+        if 'err' in box:
+            raise box['err']
+        return box['ok']
+
 
     async def _run_rpc_io(self, function, *args):
         work = _RPCWork()
@@ -1192,17 +1311,56 @@ class LudoBackend:
             self._settings = SettingsManager()
         return self._settings
 
+    async def get_installations(self):
+        store = InstallationStore(_paths.machine_dir())
+        return {
+            'active': _paths.installation().id if _paths.installation() else 'legacy',
+            'profiles': [
+                {**vars(profile), 'connected': Path(profile.root).is_dir(),
+                 'capabilities': capabilities(profile)}
+                for profile in store.load()
+            ],
+        }
+
+    async def register_installation(self, profile: dict):
+        """Inventory only; selecting a new installation requires a restart."""
+        entry = InstallationProfile(**profile)
+        store = InstallationStore(_paths.machine_dir())
+        store.register(entry)
+        return {'success': True}
+
+    async def migrate_installation_settings(self):
+        if _paths.installation() is not None and _paths.installation().id != 'legacy':
+            raise RuntimeError('Legacy migration must run from the legacy installation')
+        store = InstallationStore(_paths.machine_dir())
+        store.migrate_legacy(self._require_settings(), Path.home())
+        return await self.get_installations()
+
+    async def rollback_installation_settings(self):
+        if _paths.installation() is not None:
+            raise RuntimeError('Restart without an explicit installation before rollback')
+        InstallationStore(_paths.machine_dir()).rollback()
+        return {'success': True}
+
     def _start_sync(self):
         if self._rpc_closed:
             return
         if not SYNC_CORE_AVAILABLE:
             logging.error("sync_core not available, cannot start sync")
             return
+        installation = _paths.installation()
+        if installation is not None:
+            installation.require_connected()
+        if installation is not None and installation.id != 'legacy':
+            raise NotImplementedError(
+                f'{installation.id}: sync adapter has not been implemented; '
+                'no legacy emulator fallback is permitted')
         if self._retry_thread and self._retry_thread.is_alive():
             return
 
         self._settings = SettingsManager()
         self._retroarch = RetroArchInterface()
+        self._bind_retrobat()
         self._steam_manager = SteamShortcutManager(
             retroarch_interface=self._retroarch,
             settings=self._settings,
@@ -2688,19 +2846,29 @@ class LudoBackend:
         Drives the offline sync-queue indicator ("N saves waiting to sync").
         Best-effort: 0 when auto-sync isn't up or anything goes wrong.
         """
-        # Walks every save and state folder on disk; the status poll asks every
-        # 1.5-2s, so reuse the answer for a few seconds.
+        # The on-disk inventory is cached until a watcher dirties it;
+        # this short TTL only avoids recounting a warm cache.
         now = time.monotonic()
-        cached = getattr(self, '_pending_saves_cache', None)
-        if cached and now - cached[0] < 5.0:
-            return cached[1]
+        dirty = False
+        ra = getattr(self, '_retroarch', None)
+        if ra is not None:
+            dirty = bool(getattr(ra, '_save_files_dirty', False))
+        with self._pending_saves_lock:
+            cached = getattr(self, '_pending_saves_cache', None)
+            if cached and not dirty and now - cached[0] < 5.0:
+                return cached[1]
         n = 0
+        t0 = time.perf_counter()
         try:
             if self._auto_sync and hasattr(self._auto_sync, 'count_pending_saves'):
                 n = self._auto_sync.count_pending_saves()
         except Exception as e:
             logging.debug(f"_count_pending_saves failed: {e}")
-        self._pending_saves_cache = (now, n)
+        dt = time.perf_counter() - t0
+        if dt >= 0.5:
+            logging.info("startup: count_pending_saves took %.3fs n=%s", dt, n)
+        with self._pending_saves_lock:
+            self._pending_saves_cache = (time.monotonic(), n)
         return n
 
     def _save_activity(self):
@@ -2744,8 +2912,20 @@ class LudoBackend:
         reply. When the list hasn't changed since, it is left out and
         ``collections_unchanged`` is set, so the steady-state poll is a few
         hundred bytes instead of the whole list.
+
+        The builder is synchronous (RetroArch config probes, AutoSync
+        locks, pending-save counts). Run it on the dedicated I/O
+        executor, never the default asyncio pool: a slow save walk
+        must not starve get_config. Overlapping polls share one run.
         """
-        st = await self._service_status()
+        with self._service_status_guard:
+            fut = self._service_status_future
+            if fut is not None and not fut.done():
+                inflight = fut
+            else:
+                inflight = self._io_executor.submit(self._service_status)
+                self._service_status_future = inflight
+        st = await asyncio.shield(asyncio.wrap_future(inflight))
         if not isinstance(st, dict):
             return st
         if lite:
@@ -2759,7 +2939,7 @@ class LudoBackend:
                 st['collections_unchanged'] = True
         return st
 
-    async def _service_status(self):
+    def _service_status(self):
         try:
             if not (self._retry_thread and self._retry_thread.is_alive()):
                 return {
@@ -2849,21 +3029,24 @@ class LudoBackend:
             # Auto-enable RetroArch settings if disabled (Option B: always-on approach)
             if self._retroarch:
                 try:
-                    network_ok, _ = self._retroarch.check_network_commands_config()
-                    if not network_ok:
-                        # Only claim it when it worked: this fails by design
-                        # until RetroArch has written a retroarch.cfg, and the
-                        # log said "Auto-enabled" on every poll regardless,
-                        # which hid the fact that it never took. Launches carry
-                        # the setting themselves via --appendconfig anyway.
-                        ok, why = self._retroarch.enable_retroarch_setting('network_commands')
-                        logging.info("Auto-enabled network commands" if ok
-                                     else f"Network commands not enabled yet: {why}")
-
-                    thumbnail_ok, _ = self._retroarch.check_savestate_thumbnail_config()
-                    if not thumbnail_ok:
-                        self._retroarch.enable_retroarch_setting('savestate_thumbnails')
-                        logging.info("Auto-enabled save state thumbnails")
+                    # RetroBat's emulatorLauncher owns retroarch.cfg per
+                    # launch. Do not rewrite the last-session paths or
+                    # settings under the selected installation.
+                    if getattr(self, '_retrobat_installation', None) is None:
+                        network_ok, _ = self._retroarch.check_network_commands_config()
+                        if not network_ok:
+                            # Only claim it when it worked: this fails by design
+                            # until RetroArch has written a retroarch.cfg, and the
+                            # log said "Auto-enabled" on every poll regardless,
+                            # which hid the fact that it never took. Launches carry
+                            # the setting themselves via --appendconfig anyway.
+                            ok, why = self._retroarch.enable_retroarch_setting('network_commands')
+                            logging.info("Auto-enabled network commands" if ok
+                                         else f"Network commands not enabled yet: {why}")
+                        thumbnail_ok, _ = self._retroarch.check_savestate_thumbnail_config()
+                        if not thumbnail_ok:
+                            self._retroarch.enable_retroarch_setting('savestate_thumbnails')
+                            logging.info("Auto-enabled save state thumbnails")
                 except Exception as e:
                     logging.debug(f"Auto-enable settings error: {e}")
 
@@ -2983,6 +3166,38 @@ class LudoBackend:
         except Exception as e:
             logging.debug(f"drain_notifications error: {e}")
         return {'events': []}
+
+    async def preview_frontend_metadata(self, gamelist: str, source_id: str,
+                                        games: list, case_sensitive: bool | None = None):
+        """Preview a complete, normalized RomM set supplied by a metadata adapter.
+
+        Source and destination selection belong to installation profiles, not
+        the desktop/Decky transport. This never reads scraped values into RomM.
+        """
+        def preview(work):
+            work.check()
+            return MetadataExporter(gamelist, case_sensitive=case_sensitive).preview(source_id, games)
+        return await self._run_rpc_io(preview)
+
+    async def apply_frontend_metadata(self, gamelist: str, source_id: str,
+                                      games: list, token: str,
+                                      frontend_closed: bool = False,
+                                      case_sensitive: bool | None = None):
+        def apply(work):
+            result = {}
+            exporter = MetadataExporter(gamelist, case_sensitive=case_sensitive)
+            work.commit(lambda: result.update(exporter.apply(
+                source_id, games, token, frontend_closed=frontend_closed)))
+            return result
+        return await self._run_rpc_io(apply)
+
+    async def recover_frontend_metadata(self, gamelist: str, frontend_closed: bool = False):
+        def recover(work):
+            result = {}
+            exporter = MetadataExporter(gamelist)
+            work.commit(lambda: result.update(exporter.recover(frontend_closed=frontend_closed)))
+            return result
+        return await self._run_rpc_io(recover)
 
     async def get_recent_activity(self, limit: int = 10):
         """Recent plugin activity (downloads, syncs, save events) newest-first
@@ -4286,8 +4501,104 @@ class LudoBackend:
             logging.error(f"delete_collection_roms error: {e}", exc_info=True)
             return False
 
+    async def get_installation_setup_enabled(self):
+        return sys.platform == 'win32'
+
+    async def get_installation_setup(self, roots=None, reselect_root: str = ''):
+        """Inspect installation candidates without touching settings/frontends."""
+        import configparser
+        from .installation_setup import installation_setup, read_selection
+        try:
+            if self._settings is None:
+                config = configparser.ConfigParser(interpolation=None)
+                await asyncio.to_thread(
+                    read_settings, config, _paths.profile_dir(_paths.profile_id()) / 'settings.ini')
+                selection = config.get('InstallationSetup', 'selection', fallback='')
+            else:
+                selection = self._settings.get('InstallationSetup', 'selection', '')
+            registered = await asyncio.to_thread(InstallationStore(_paths.machine_dir()).load)
+            return await asyncio.to_thread(
+                installation_setup, [] if roots is None else roots,
+                read_selection(selection), sys.platform == 'win32',
+                registered, reselect_root)
+        except configparser.Error:
+            logging.warning("Installation preview failed: invalid Ludo settings format")
+            return {'success': False, 'enabled': sys.platform == 'win32',
+                    'message': 'Could not read Ludo settings. Restore a valid settings backup and retry.'}
+        except (OSError, ValueError) as e:
+            logging.warning("Installation preview failed: %s", e)
+            return {'success': False, 'enabled': sys.platform == 'win32', 'message': str(e)}
+
+    async def select_installation_setup(self, root: str, identity: str = ''):
+        """Remember a reviewed diagnostic root, not an active emulator adapter."""
+        import configparser
+        from .installation_setup import preview_installation
+        try:
+            if not isinstance(root, str):
+                raise ValueError('Choose an installation folder.')
+            registered = await asyncio.to_thread(InstallationStore(_paths.machine_dir()).load)
+            canonical = os.path.normcase(str(Path(root).expanduser().resolve()))
+            profile = next((entry for entry in registered
+                            if os.path.normcase(str(Path(entry.root).resolve())) == canonical), None)
+            preview = await asyncio.to_thread(preview_installation, root, identity, profile)
+            if preview['availability'] != 'available':
+                raise ValueError('Installation is incomplete or missing. '
+                                 'Review the paths and retry; existing settings are unchanged.')
+            settings = self._require_settings()
+            # Keep disk and the shared parser unchanged on a failed replace.
+            with SettingsManager._lock:
+                config = settings.config
+                had_section = config.has_section('InstallationSetup')
+                previous = config.get('InstallationSetup', 'selection', fallback=None)
+                try:
+                    settings.set('InstallationSetup', 'selection', json.dumps(
+                        {'root': preview['root'], 'identity': preview['identity']}, ensure_ascii=False))
+                except OSError:
+                    if not had_section:
+                        config.remove_section('InstallationSetup')
+                    elif previous is None:
+                        config.remove_option('InstallationSetup', 'selection')
+                    else:
+                        config.set('InstallationSetup', 'selection', previous)
+                    raise
+            return {'success': True, 'selected_root': preview['root']}
+        except configparser.Error:
+            logging.warning("Installation selection failed: invalid Ludo settings format")
+            return {'success': False,
+                    'message': 'Could not read Ludo settings. Restore a valid settings backup and retry.'}
+        except (OSError, ValueError, RuntimeError) as e:
+            logging.warning("Installation selection failed: %s", e)
+            return {'success': False, 'message': str(e)}
+
+    async def preview_emudeck_installations(self, settings_path: str = None,
+                                            standalone_roots: list = None,
+                                            previous_revision: str = None):
+        """Fresh read-only manager/ES-DE inventory; never applies suggested paths."""
+        from romm_sync_engine.emudeck import preview
+        from romm_sync_engine.frontend_installations import DiscoveryError
+        try:
+            if settings_path is not None and (
+                    not isinstance(settings_path, str) or not settings_path):
+                raise DiscoveryError("settings_path must be a non-empty path")
+            if previous_revision is not None and not isinstance(previous_revision, str):
+                raise DiscoveryError("previous_revision must be a revision string")
+            if standalone_roots is not None and (
+                    not isinstance(standalone_roots, list)
+                    or not all(isinstance(root, str) and root for root in standalone_roots)):
+                raise DiscoveryError("standalone_roots must be a list of executable-root paths")
+            result = await asyncio.to_thread(
+                preview, settings_path, standalone_roots or (), previous_revision)
+            return {'success': True, **result}
+        except (DiscoveryError, OSError) as error:
+            logging.warning("EmuDeck installation preview failed: %s", error)
+            return {'success': False, 'error': str(error), 'read_only': True}
+
     async def get_config(self):
         """Get current RomM configuration (never returns the raw password)."""
+        return await asyncio.to_thread(self._get_config)
+
+    def _get_config(self):
+        """Synchronous body of get_config(); safe to run off the event loop."""
         try:
             if not SYNC_CORE_AVAILABLE:
                 return {'configured': False, 'error': 'sync_core not available'}
@@ -4303,7 +4614,9 @@ class LudoBackend:
 
             _default_rom  = _default_roms_dir()
             _default_save = str(_paths.library_dir() / 'saves')
-            retrodeck  = detect_retrodeck()
+            installation = _paths.installation()
+            retrodeck = (detect_retrodeck()
+                         if installation is None or installation.id == 'legacy' else None)
             needs_save = False
             if retrodeck:
                 if not rom_directory or rom_directory == _default_rom:
@@ -4457,36 +4770,48 @@ class LudoBackend:
                 self._settings.set(section, key, value)
                 changed.append(f'{section}.{key}')
             if not changed:
-                status = self._retroarch.emulator_status() if self._retroarch else {}
-                return {'success': True, 'changed': [], **status}
+                # Finish re-submits the folders already saved on the previous
+                # step. Re-running emulator_status() here would block the
+                # asyncio handler (and the wizard's "Connecting…" button)
+                # while cores and standalone emulators are rediscovered.
+                return {'success': True, 'changed': []}
 
             logging.info(f"Library paths changed: {changed}")   # set() persists
+            self._bind_retrobat()
             # Save/state watchers were bound to the old directories, and cores /
             # BIOS discovery ran against the old emulator path — the same restart
             # save_config and repair_emulator_paths do after touching these.
-            self._stop_sync()
-            time.sleep(0.5)
-            self._start_sync()
-            # _start_sync normally rebuilds _retroarch with a fresh
-            # SettingsManager, but it early-returns if the retry thread is still
-            # alive — and a RetroArchInterface caches its own settings instance,
-            # so the status we return would then still describe the OLD paths.
-            # Re-read explicitly rather than depending on that path.
-            ra = self._retroarch
-            status = {}
-            if ra:
-                try:
-                    ra.settings.load_settings()
-                except Exception:
-                    pass
-                # A save folder is only half a decision — RetroArch has to be
-                # told, or it keeps writing next to the ROM.
-                if save_directory is not None:
+            # Run off the event loop: _stop_sync joins worker threads and
+            # refresh_installation rediscovers emulators; doing that inline
+            # stalled every other RPC, including get_library_games.
+            def apply():
+                self._stop_sync()
+                time.sleep(0.5)
+                self._start_sync()
+                # _start_sync normally rebuilds _retroarch with a fresh
+                # SettingsManager, but it early-returns if the retry thread is
+                # still alive — and a RetroArchInterface caches its own
+                # settings instance, so the status we return would then still
+                # describe the OLD paths. Re-read explicitly rather than
+                # depending on that path.
+                ra = self._retroarch
+                status = {}
+                if ra:
                     try:
-                        ra.align_retroarch_config()
-                    except Exception as e:
-                        logging.warning(f"could not point RetroArch at the save folder: {e}")
-                status = ra.refresh_installation()
+                        ra.settings.load_settings()
+                    except Exception:
+                        pass
+                    # A save folder is only half a decision — RetroArch has to
+                    # be told, or it keeps writing next to the ROM.
+                    if save_directory is not None:
+                        try:
+                            ra.align_retroarch_config()
+                        except Exception as e:
+                            logging.warning(
+                                f"could not point RetroArch at the save folder: {e}")
+                    status = ra.refresh_installation()
+                return status
+            status = await asyncio.to_thread(apply)
             return {'success': True, 'changed': changed, **status}
         except Exception as e:
             logging.error(f"set_library_paths error: {e}", exc_info=True)
@@ -4749,6 +5074,30 @@ class LudoBackend:
             # Files in its own save/state folders, for Remove's confirm.
             'local_saves': _profiles.local_save_count(pid),
         }
+
+    async def discover_retrobat_installations(self, roots: list[str]):
+        """Inventory candidates without selecting or changing the active profile."""
+        try:
+            return await asyncio.to_thread(retrobat.discover_installations, roots)
+        except retrobat.RetroBatError as exc:
+            return {'status': 'error', 'message': str(exc)}
+
+    async def resolve_retrobat_game(self, root: str, installation_id: str,
+                                   system: str, rom: str, emulator=None, core=None):
+        try:
+            result = await asyncio.to_thread(
+                retrobat.resolve_game, root, installation_id, system, rom, emulator, core)
+            return {'status': 'ok', **result}
+        except retrobat.RetroBatError as exc:
+            return {'status': 'error', 'message': str(exc)}
+
+    async def validate_retrobat_executable(self, root: str, installation_id: str, executable: str):
+        try:
+            path = await asyncio.to_thread(
+                retrobat.validate_executable, root, installation_id, executable)
+            return {'status': 'ok', 'executable': path}
+        except retrobat.RetroBatError as exc:
+            return {'status': 'error', 'message': str(exc)}
 
     async def get_profiles(self):
         """The profile list for the switcher, or {'supported': False} where the
@@ -5365,6 +5714,8 @@ class LudoBackend:
             # 100% while a large disc archive unpacks (can take many seconds). The
             # extractor streams a real percentage via this callback.
             def _on_extract(pct):
+                if rom_id in self._download_cancels:
+                    raise DownloadCancelledException('Archive extraction cancelled')
                 if rom_id is not None:
                     self._download_progress[rom_id] = {
                         'percent': pct, 'downloaded': 0, 'total': 0, 'speed': 0,
@@ -5390,6 +5741,8 @@ class LudoBackend:
             # or multi-file content — see _archive_needs_extract — so the folder
             # always resolves to something launchable.)
             return folder
+        except DownloadCancelledException:
+            raise
         except Exception as e:
             logging.warning(f"_maybe_unzip_download error (keeping archive): {e}")
             return dest
@@ -5423,6 +5776,8 @@ class LudoBackend:
                 return path
 
             def _on_pct(pct):
+                if pct < 100 and rom_id in self._download_cancels:
+                    raise DownloadCancelledException('NSZ decompression cancelled')
                 if rom_id is not None:
                     self._download_progress[rom_id] = {
                         'percent': pct, 'downloaded': 0, 'total': 0, 'speed': 0,
@@ -5434,6 +5789,8 @@ class LudoBackend:
                 _on_pct(0)
                 try:
                     converted = switch_nsz.decompress(target, _on_pct)
+                except DownloadCancelledException:
+                    raise
                 except Exception as e:
                     logging.warning(f"could not decompress {target.name}: {e}")
                     if rom_id is not None:
@@ -5442,9 +5799,49 @@ class LudoBackend:
                 if target == path:
                     result = converted
             return result
+        except DownloadCancelledException:
+            raise
         except Exception as e:
             logging.warning(f"_maybe_decompress_switch error: {e}")
             return path
+
+    def _emulator_status_combined(self, refresh: bool = False):
+        """Assemble emulator + RetroBat inventory. Runs on the emu executor."""
+        ra = self._retroarch
+        work = ra.refresh_installation if refresh else ra.emulator_status
+        t0 = time.perf_counter()
+        self._bind_retrobat(force=refresh)
+        t1 = time.perf_counter()
+        status = work()
+        t2 = time.perf_counter()
+        inst = getattr(self, '_retrobat_installation', None)
+        if inst is not None:
+            from romm_sync_engine import retrobat_play as play
+            status = {**status, 'retrobat': play.inventory(
+                inst, refresh=refresh, timeout=self._EMULATOR_STATUS_TIMEOUT)}
+            if status['retrobat'].get('launcher'):
+                status['installed'] = True
+        logging.info(
+            "get_emulator_status: bind=%.3fs ra=%.3fs inventory=%.3fs refresh=%s",
+            t1 - t0, t2 - t1, time.perf_counter() - t2, refresh)
+        with self._emu_status_guard:
+            self._emu_status_cache = status
+        return status
+
+    def _schedule_inventory_prewarm(self):
+        inst = getattr(self, '_retrobat_installation', None)
+        if inst is None:
+            return
+        from romm_sync_engine import retrobat_play as play
+        root_key = os.path.normcase(str(inst.root))
+        with play._INVENTORY_LOCK:
+            packed = play._INVENTORY_BY_ROOT.get(root_key)
+        if packed:
+            return
+        try:
+            self._emu_work_executor.submit(play.inventory, inst)
+        except RuntimeError:
+            pass
 
     async def get_emulator_status(self, refresh: bool = False):
         """What emulator Ludo will use, and whether anything about it is broken.
@@ -5460,12 +5857,37 @@ class LudoBackend:
             if not ra:
                 return {'success': False, 'installed': False,
                         'message': 'RetroArch interface unavailable'}
-            loop = asyncio.get_event_loop()
-            # Detection touches the filesystem and may shell out to `flatpak
-            # info`, so keep it off the event loop.
-            status = await loop.run_in_executor(
-                None, ra.refresh_installation if refresh else ra.emulator_status)
-            return {'success': True, **status}
+            # Cache / single-flight on the dedicated emu executor. Never
+            # occupy the default asyncio executor: get_config is
+            # asyncio.to_thread and must stay responsive.
+            with self._emu_status_guard:
+                cached = self._emu_status_cache
+                fut = self._emu_status_future
+                if (not refresh and cached is not None
+                        and (fut is None or fut.done())):
+                    return {'success': True, **cached}
+                if (fut is not None and not fut.done() and not refresh):
+                    inflight = fut
+                else:
+                    inflight = self._emu_work_executor.submit(
+                        self._emulator_status_combined, refresh)
+                    self._emu_status_future = inflight
+            try:
+                status = await asyncio.wait_for(
+                    asyncio.shield(asyncio.wrap_future(inflight)),
+                    timeout=self._EMULATOR_STATUS_TIMEOUT)
+                return {'success': True, **status}
+            except TimeoutError:
+                logging.warning(
+                    "get_emulator_status did not finish within %ss",
+                    self._EMULATOR_STATUS_TIMEOUT)
+                with self._emu_status_guard:
+                    cached = self._emu_status_cache
+                if cached is not None:
+                    return {'success': True, **cached}
+                return {'success': False, 'installed': False,
+                        'message': (f'get_emulator_status did not finish '
+                                    f'within {self._EMULATOR_STATUS_TIMEOUT}s')}
         except Exception as e:
             logging.error(f"get_emulator_status error: {e}", exc_info=True)
             return {'success': False, 'installed': False, 'message': str(e)}
@@ -5780,7 +6202,8 @@ class LudoBackend:
         overall carrying it (prerelease or stable, whichever is more recent), so
         beta testers always track the leading edge.
         """
-        return select_release(channel, asset_suffix or self._host.asset_suffix)
+        return select_release(channel, asset_suffix or self._host.asset_suffix,
+                              self._host.release_repository)
 
     async def check_for_update(self, channel: str = None,
                                asset_suffix: str = None):
@@ -5792,6 +6215,17 @@ class LudoBackend:
         """
         import requests
         try:
+            if self._update_handoff:
+                return dict(self._update_handoff)
+            self._update_check_generation += 1
+            generation = self._update_check_generation
+            self._update_offers.clear()
+            if asset_suffix and asset_suffix != self._host.asset_suffix:
+                raise ValueError("Cannot select another platform's release artifact")
+            if self._host.update_strategy == "disabled":
+                return {'success': False, 'available': False, 'current': self._host.version,
+                        'strategy': 'disabled', 'repository': self._host.release_repository,
+                        'message': 'This build has no supported update distribution; update manually'}
             asset_suffix = asset_suffix or self._host.asset_suffix
             channel = channel if channel in VALID_CHANNELS else \
                 load_decky_settings().get('update_channel', 'stable')
@@ -5800,13 +6234,24 @@ class LudoBackend:
             if not rel:
                 return {'success': True, 'available': False, 'current': self._host.version,
                         'latest': self._host.version, 'channel': channel,
+                        'strategy': self._host.update_strategy,
+                        'repository': self._host.release_repository,
                         'notes': '', 'url': None,
                         'message': f'No {asset_suffix} release found for this channel'}
 
             asset = _release_asset(rel, asset_suffix)
+            if asset:
+                validate_asset(rel, asset, self._host.release_repository,
+                               _release_api(self._host.release_repository))
             latest = (rel.get('tag_name') or rel.get('name') or '').lstrip('v')
             newer = _version_key(latest) > _version_key(self._host.version)
             available = bool(newer and asset)
+            if asset and self._host.update_strategy in {"windows-installer", "manual"}:
+                if asset['name'] != f"Ludo-v{latest}{asset_suffix}":
+                    raise ValueError("Windows artifact version does not match its release")
+            if available and self._host.update_strategy == "windows-installer":
+                if not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", asset.get('digest') or ''):
+                    raise ValueError("Windows installer has no SHA-256 release provenance")
             logging.info(
                 f"[UPDATE] check channel={channel} current={self._host.version} "
                 f"latest={latest} prerelease={bool(rel.get('prerelease'))} "
@@ -5820,11 +6265,12 @@ class LudoBackend:
                 try:
                     history = await self._run_rpc_io(
                         lambda work: release_notes_between(
-                            channel, asset_suffix, self._host.version, latest))
+                            channel, asset_suffix, self._host.version, latest,
+                            self._host.release_repository))
                 except Exception as e:
                     logging.info(f"[UPDATE] release history unavailable: {e}")
 
-            return {
+            result = {
                 'success': True,
                 'available': available,
                 'current': self._host.version,
@@ -5841,7 +6287,20 @@ class LudoBackend:
                 'loader_url': (asset.get('browser_download_url')
                                if asset and not release_token() else None),
                 'asset_name': asset.get('name') if asset else None,
+                'strategy': self._host.update_strategy,
+                'repository': self._host.release_repository,
+                'release_page': f"https://github.com/{self._host.release_repository}/releases/tag/{quote(rel['tag_name'], safe='')}",
+                'digest': asset.get('digest') if asset else None,
             }
+            if self._update_handoff:
+                return dict(self._update_handoff)
+            if generation != self._update_check_generation:
+                raise ValueError("Update check was superseded; check again")
+            if available:
+                self._update_offers[(result['url'], asset['name'])] = {
+                    **asset, 'version': latest, 'repository': self._host.release_repository,
+                }
+            return result
         except (requests.ConnectionError, requests.Timeout):
             # Offline, captive portal, or GitHub unreachable. Routine on a
             # handheld that suspends and roams between networks — one line,
@@ -5849,18 +6308,29 @@ class LudoBackend:
             logging.info("[UPDATE] check skipped: GitHub unreachable")
             return {'success': False, 'available': False,
                     'current': self._host.version,
+                    'strategy': self._host.update_strategy,
+                    'repository': self._host.release_repository,
                     'message': "Couldn't reach GitHub — check your connection"}
         except Exception as e:
             logging.error(f"[UPDATE] check_for_update error: {e}", exc_info=True)
             return {'success': False, 'available': False,
-                    'current': self._host.version, 'message': str(e)}
+                    'current': self._host.version, 'message': str(e),
+                    'strategy': self._host.update_strategy,
+                    'repository': self._host.release_repository}
 
     async def download_update(self, url: str, asset_name: str = None):
         """Download a release zip into the plugin runtime dir. Returns its path."""
         try:
             import requests
+            if self._update_handoff:
+                raise ValueError("An update is awaiting relaunch")
             if not url:
                 return {'success': False, 'message': 'No download URL provided'}
+            offer = self._update_offers.get((url, asset_name))
+            if not offer:
+                raise ValueError("Update must match an artifact offered by this build")
+            if self._host.update_strategy in {"manual", "disabled"}:
+                raise ValueError("This distribution requires manual replacement")
             dest_dir = self._host.download_dir
             # An asset API url ends in the numeric asset id, not a filename;
             # the real name came back from check_for_update, so prefer it.
@@ -5876,7 +6346,6 @@ class LudoBackend:
             # to storage, which is exactly right — storage rejects it.
             headers = ({} if '/releases/assets/' not in url
                        else _api_headers('application/octet-stream'))
-            lock = self._update_locks.setdefault(str(dest), threading.Lock())
             def download(work):
                 dest_dir.mkdir(parents=True, exist_ok=True)
                 staging = None
@@ -5884,6 +6353,7 @@ class LudoBackend:
                     with tempfile.NamedTemporaryFile(
                             dir=dest_dir, prefix=f'.{name}.', suffix='.part', delete=False) as f:
                         staging = Path(f.name)
+                        digest = hashlib.sha256()
                         work.check()
                         with requests.get(url, stream=True, timeout=120, headers=headers) as r:
                             r.raise_for_status()
@@ -5891,9 +6361,23 @@ class LudoBackend:
                                 work.check()
                                 if chunk:
                                     f.write(chunk)
-                    with lock:
-                        work.commit(lambda: os.replace(staging, dest))
-                    return {'success': True, 'path': str(dest), 'name': name}
+                                    digest.update(chunk)
+                    actual = digest.hexdigest()
+                    expected = offer.get('digest')
+                    if expected and expected.lower() != f"sha256:{actual}":
+                        raise ValueError("Downloaded update failed its SHA-256 check")
+                    if self._host.update_strategy == "windows-installer":
+                        validate_windows_installer(staging)
+                    with self._update_lock:
+                        def publish():
+                            if self._update_handoff:
+                                raise ValueError("An update is awaiting relaunch")
+                            os.replace(staging, dest)
+                            self._verified_updates[str(dest)] = {**offer, 'sha256': actual}
+                        work.commit(publish)
+                    return {'success': True, 'path': str(dest), 'name': name,
+                            'version': offer['version'], 'sha256': actual,
+                            'repository': offer['repository']}
                 finally:
                     if staging is not None:
                         staging.unlink(missing_ok=True)
@@ -5901,6 +6385,69 @@ class LudoBackend:
         except Exception as e:
             logging.error(f"[UPDATE] download_update error: {e}", exc_info=True)
             return {'success': False, 'message': str(e)}
+
+    async def apply_update(self, path: str):
+        """Dispatch only the strategy selected by this build's host."""
+        async with self._update_apply_lock:
+            if self._update_handoff:
+                return {'success': False, 'message': 'An update is awaiting relaunch'}
+            return await self._apply_update(path)
+
+    async def _apply_update(self, path: str):
+        if self._host.update_strategy == "appimage":
+            return await self.apply_appimage_update(path)
+        if self._host.update_strategy != "windows-installer":
+            logging.warning("[UPDATE] apply rejected for %s", self._host.update_strategy)
+            return {'success': False, 'message': 'This distribution cannot apply an update'}
+        try:
+            import platform
+            if platform.system() != "Windows":
+                raise ValueError("Windows installer updates require Windows")
+            src = Path(path)
+            record = self._verified_updates.get(str(src))
+            if not record or not record.get('digest'):
+                raise ValueError("Installer was not verified by this build")
+            def validate(work):
+                if sha256_file(src) != record['sha256']:
+                    raise ValueError("Verified installer changed before installation")
+                validate_windows_installer(src)
+                work.check()
+            await self._run_rpc_io(validate)
+            stop = self._detach_sync()
+            await asyncio.shield(asyncio.to_thread(stop))
+            def install(work):
+                with self._update_lock:
+                    if self._verified_updates.get(str(src)) is not record:
+                        raise ValueError("Installer has already been handed off or replaced")
+                    if sha256_file(src) != record['sha256']:
+                        raise ValueError("Verified installer changed before installation")
+                    validate_windows_installer(src)
+                    work.check()
+                    state = _paths.machine_dir()
+                    with locked_state(state):
+                        snapshot = backup_state(state, self._host.download_dir / "backups", {
+                            'repository': record['repository'],
+                            'current': self._host.version, 'target': record['version'],
+                            'asset': src.name, 'sha256': record['sha256'],
+                            'strategy': 'windows-installer',
+                        })
+                        if sha256_file(src) != record['sha256']:
+                            raise ValueError("Verified installer changed during backup")
+                        work.check()
+                        def handoff():
+                            # CREATE_BREAKAWAY_FROM_JOB: the installer must outlive
+                            # the Electron-owned backend's kill-on-close job.
+                            subprocess.Popen([str(src)], shell=False, creationflags=0x01000000)
+                            del self._verified_updates[str(src)]
+                            self._record_update_handoff(record, installer_started=True,
+                                                        backup_path=str(snapshot))
+                        work.commit(handoff)
+                    return {'success': True, 'installer_started': True,
+                            'version': record['version'], 'backup_path': str(snapshot)}
+            return await self._run_rpc_io(install)
+        except Exception as e:
+            logging.error("[UPDATE] installer handoff failed: %s", e, exc_info=True)
+            return {'success': False, 'message': f'{e}; restart Ludo before retrying'}
 
     async def apply_appimage_update(self, path: str):
         """Replace the running AppImage with a freshly downloaded one.
@@ -5912,7 +6459,33 @@ class LudoBackend:
         Returns {'success', 'restart_required'}. The caller is responsible for
         relaunching: the swap only takes effect on the next start.
         """
+        if self._host.update_strategy != "appimage":
+            return {'success': False, 'available': False,
+                    'message': 'This build does not use AppImage updates; update manually'}
+        def apply(work):
+            with self._update_lock:
+                if self._update_handoff:
+                    return {'success': False, 'message': 'An update is awaiting relaunch'}
+                return self._apply_appimage_update(path, work)
+        return await self._run_rpc_io(apply)
+
+    def _record_update_handoff(self, record, **details):
+        self._update_handoff = {
+            'success': True, 'available': False, 'current': self._host.version,
+            'latest': record.get('version', self._host.version),
+            'strategy': self._host.update_strategy,
+            'repository': self._host.release_repository, **details,
+        }
+        self._update_offers.clear()
+
+    def _apply_appimage_update(self, path: str, work):
         try:
+            if self._host.update_strategy != "appimage":
+                raise ValueError("This build does not use AppImage updates")
+            src = Path(path)
+            record = self._verified_updates.get(str(src))
+            if not record or sha256_file(src) != record['sha256']:
+                raise ValueError("AppImage was not verified by this build or has changed")
             target = os.environ.get('APPIMAGE')
             if not target:
                 # Running from source (npm run electron) or as an unpacked
@@ -5921,7 +6494,6 @@ class LudoBackend:
                         'message': 'Not running as an AppImage; update manually'}
 
             target = Path(target)
-            src = Path(path)
             if not src.is_file():
                 return {'success': False, 'message': f'Downloaded file missing: {src}'}
 
@@ -5937,36 +6509,100 @@ class LudoBackend:
 
             # Sanity-check before clobbering a working install: an AppImage is
             # an ELF binary, and a truncated download or an HTML error page
-            # would leave the app unlaunchable.
+            # would leave the app unlaunchable. So would an AppImage for the
+            # wrong CPU, now that one is built per architecture.
             with open(src, 'rb') as f:
-                if f.read(4) != b'\x7fELF':
-                    return {'success': False,
-                            'message': 'Downloaded file is not a valid AppImage'}
-            os.chmod(src, 0o755)
+                header = f.read(20)
+            if header[:4] != b'\x7fELF':
+                return {'success': False,
+                        'message': 'Downloaded file is not a valid AppImage'}
+            wrong_arch = _elf_arch_mismatch(header)
+            if wrong_arch:
+                return {'success': False, 'message': wrong_arch}
+            work.check()
 
-            # Move the download onto the target rather than copying it: the
-            # image is ~170MB, so a copy would briefly need three times the
-            # size on disk and leave the download behind afterwards.
-            try:
-                os.replace(src, target)
-            except OSError:
-                # Different filesystems — fall back to staging a copy beside
-                # the target (os.replace is only atomic within one fs), then
-                # drop the download so it does not accumulate in the config
-                # directory on every update.
-                staged = target.with_suffix(target.suffix + '.new')
+            # Stage beside the target for an atomic cross-filesystem swap.
+            backup = target.with_name(target.name + '.previous')
+            with tempfile.TemporaryDirectory(dir=target.parent, prefix='.ludo-update-') as temp:
+                staged, old = Path(temp) / 'new', Path(temp) / 'previous'
                 shutil.copy2(src, staged)
+                if sha256_file(staged) != record['sha256']:
+                    raise ValueError("Verified AppImage changed while staging")
                 os.chmod(staged, 0o755)
-                os.replace(staged, target)
+                # Preserve the previous executable before the atomic swap.
+                # A failed backup must leave the working install in place.
+                shutil.copy2(target, old)
+                def swap():
+                    os.replace(old, backup)
+                    os.replace(staged, target)
+                    self._verified_updates.pop(str(src), None)
+                    self._record_update_handoff(record, restart_required=True,
+                                                backup_path=str(backup))
+                work.commit(swap)
                 try:
                     src.unlink()
                 except OSError:
-                    logging.warning(f"[UPDATE] could not remove {src}")
+                    logging.warning("[UPDATE] could not remove completed download %s", src)
             logging.info(f"[UPDATE] replaced {target} ({target.stat().st_size} bytes)")
-            return {'success': True, 'restart_required': True, 'path': str(target)}
+            return {'success': True, 'restart_required': True, 'path': str(target),
+                    'backup_path': str(backup)}
         except Exception as e:
             logging.error(f"[UPDATE] apply_appimage_update error: {e}", exc_info=True)
             return {'success': False, 'message': str(e)}
+
+    async def inspect_es_de(self):
+        """Shared diagnostic seam; no shell-specific discovery or launch policy."""
+        from romm_sync_engine import es_de
+        try:
+            installation = await asyncio.to_thread(es_de.from_settings, self._settings)
+            if installation is None:
+                return {'success': True, 'configured': False}
+            systems = await asyncio.to_thread(installation.systems)
+            return {'success': True, 'configured': True,
+                    'executable': str(installation.executable), 'home': str(installation.home),
+                    'data': str(installation.data), 'roms': str(installation.roms),
+                    'media': str(installation.media), 'systems': sorted(systems),
+                    'evidence': 'automated-only', 'external_sync': 'not-configured'}
+        except (ValueError, OSError) as error:
+            logging.warning("ES-DE inspection failed: %s", error)
+            return {'success': False, 'message': str(error)}
+
+    async def export_es_de(self, system, source, games, token=None, frontend_closed=False):
+        """Preview first; commit only the same reviewed local-ROM snapshot.
+
+        The managed-export caller supplies RomM identity and mapped metadata.
+        This does not scrape, reverse-sync or install external event scripts.
+        """
+        from romm_sync_engine import es_de
+        def export():
+            installation = es_de.from_settings(self._settings)
+            if installation is None:
+                raise es_de.EsDeError('ES-DE is not configured')
+            plan = es_de.preview(installation, system, source, games)
+            written = (es_de.commit(plan, token, frontend_closed=frontend_closed)
+                       if token is not None else False)
+            return {'success': True, 'preview': token is None, 'token': plan.token,
+                    'changed': plan.changed, 'written': written,
+                    'conflicts': list(plan.conflicts), 'gamelist': str(plan.target)}
+        try:
+            return await asyncio.to_thread(export)
+        except (ValueError, OSError, KeyError, TypeError) as error:
+            logging.warning("ES-DE export failed: %s", error)
+            return {'success': False, 'message': str(error)}
+
+    async def rollback_es_de(self, system, frontend_closed=False):
+        from romm_sync_engine import es_de
+        def restore():
+            installation = es_de.from_settings(self._settings)
+            if installation is None:
+                raise es_de.EsDeError('ES-DE is not configured')
+            es_de.rollback(installation.gamelist(system), frontend_closed=frontend_closed)
+            return {'success': True}
+        try:
+            return await asyncio.to_thread(restore)
+        except (ValueError, OSError) as error:
+            logging.warning("ES-DE rollback failed: %s", error)
+            return {'success': False, 'message': str(error)}
 
     async def reset_all_settings(self):
         """Delete all downloaded ROMs from ALL collections, delete downloaded
@@ -6419,15 +7055,14 @@ class LudoBackend:
                 state = (self._download_progress.get(rom_id) or {}).get('state')
                 if state in ('done', 'error', 'cancelled'):
                     break
-                # A cancel that landed before the transfer began.
-                if rid in self._install_cancelled and state == 'downloading':
+                if rid in self._install_cancelled and state in ('downloading', 'extracting'):
                     self._download_cancels.add(rom_id)
             else:
                 return  # shutting down: the request goes back on the next claim
             prog = self._download_progress.get(rom_id) or {}
             if rid in self._install_cancelled:
                 # RomM ended the request when it was cancelled; there is
-                # nothing to report. Past the transfer the game is kept.
+                # nothing to report. A completed extraction keeps the game.
                 if prog.get('state') == 'cancelled':
                     _record_activity('delete', 'Install cancelled from RomM', name,
                                      rom_id=rom_id)
@@ -6487,7 +7122,7 @@ class LudoBackend:
         if rom_id is None:
             return  # not ours, or already finished
         self._install_cancelled.add(rid)
-        if (self._download_progress.get(rom_id) or {}).get('state') == 'downloading':
+        if (self._download_progress.get(rom_id) or {}).get('state') in ('downloading', 'extracting'):
             self._download_cancels.add(rom_id)
 
     def _install_platform_off(self, rom_id, g):
@@ -7341,30 +7976,27 @@ class LudoBackend:
                                        'Could not restore it now -- is the emulator open? '
                                        'See the log for details.',
                             'tgt_name': entry.get('file_name')}
-            # A save is restored under the name RetroArch reads it by here,
-            # not the uploader's ("autosave.srm", or another device's ROM).
+            # Restore under this device's content name, preserving the slot.
             local_name = None
-            if save_type == 'saves' and self._auto_sync:
-                try:
-                    local_name = self._auto_sync._local_save_name(
-                        rom_id, entry.get('file_name', ''), entry.get('slot'))
-                except Exception as e:
-                    logging.debug(f"could not name the restored save locally: {e}")
+            if self._auto_sync:
+                name = (self._auto_sync._local_state_name if save_type == 'states'
+                        else self._auto_sync._local_save_name)
+                local_name = name(rom_id, entry.get('file_name', ''), entry.get('slot'))
+                if not local_name:
+                    raise ValueError('Choose the content member before restoring a save or state.')
             # Where a sync would download it, for when there's no copy on
             # disk yet to restore over.
             default_dir = None
+            game = None
             if self._auto_sync:
-                try:
-                    auto = self._auto_sync
-                    game = auto._game_for_rom(rom_id)
-                    if game:
-                        default_dir = auto._download_dir(
-                            save_type, game, entry.get('emulator'),
-                            core_name=auto._core_for_game(game))
-                except Exception as e:
-                    logging.debug(f"could not resolve the restore folder: {e}")
+                auto = self._auto_sync
+                game = auto._game_for_rom(rom_id)
+                if game:
+                    default_dir = auto._download_dir(
+                        save_type, game, entry.get('emulator'),
+                        core_name=auto._core_for_game(game))
             result = self._retroarch.restore_save_version(
-                self._romm_client, None, entry, save_type, as_copy,
+                self._romm_client, game, entry, save_type, as_copy,
                 log=lambda m: logging.info(m), local_name=local_name,
                 default_dir=default_dir)
             if result.get('success'):
@@ -8572,12 +9204,25 @@ class LudoBackend:
             logging.warning(f"Could not fold variant entries: {e}")
 
     def _is_offline(self):
-        """True when the server isn't reachable. Mirrors get_service_status:
-        RomMClient.authenticated is sticky, so the reachability latch (_online)
-        must also be consulted. When offline the library is filtered to
-        downloaded-only — everything shown is actually playable."""
-        return not (self._romm_client and self._romm_client.authenticated
-                    and self._online is not False)
+        """True when the server isn't reachable.
+
+        Mirrors get_service_status's offline/disconnected cases, not the
+        mid-reconnect 'connecting' window. RomMClient.authenticated is sticky,
+        so the reachability latch (_online) must also be consulted. When
+        offline the library is filtered to downloaded-only — everything shown
+        is actually playable.
+
+        _stop_sync() clears the client and _connection_attempted. That restart
+        is not offline: a hydrated snapshot is still the browseable library.
+        Treating the window as offline hid every not-yet-downloaded game
+        behind "No games in this group."
+        """
+        if self._online is False:
+            return True
+        if self._connection_attempted and not (
+                self._romm_client and self._romm_client.authenticated):
+            return True
+        return False
 
     # File types RetroArch can boot directly. .m3u is the multi-disc playlist
     # (RomM generates one inside the download zip); listing it lets the user
@@ -8599,7 +9244,7 @@ class LudoBackend:
         except Exception:
             return None
 
-    def _list_local_discs(self, local_path):
+    def _list_local_discs(self, local_path, platform_slug=None):
         """Return launchable entries inside a downloaded multi-file folder.
 
         Each entry: {name, path, is_m3u, is_region}. Returns [] for a single-file
@@ -8629,7 +9274,7 @@ class LudoBackend:
             # and surface the standalone game files instead of the stray .m3u.
             disc_images = [d for d in discs if not d['is_m3u']]
             if len(disc_images) < 2:
-                games = _list_standalone_games(p)
+                games = _prefer_platform_games(_list_standalone_games(p), p, platform_slug)
                 # Switch first: several .nsp/.xci in one folder is a game plus
                 # its update and DLC, not a set of regional variants. Only the
                 # base can boot, so there is one entry and no picker — the
@@ -8690,7 +9335,7 @@ class LudoBackend:
         if p.is_dir() and str(platform_slug or '').lower() in WIIU_SLUGS:
             target, _root = resolve_wiiu_rom(p)
             return str(target) if target.is_file() else None
-        discs = self._list_local_discs(local_path)
+        discs = self._list_local_discs(local_path, platform_slug)
         if not discs:
             return None
         if disc:
@@ -8781,7 +9426,7 @@ class LudoBackend:
             if str(g.get('platform_slug') or '').lower() in WIIU_SLUGS:
                 # One launch file per Wii U title; there is nothing to pick.
                 return {'success': True, 'discs': [], 'last': ''}
-            discs = self._list_local_discs(g['local_path'])
+            discs = self._list_local_discs(g['local_path'], g.get('platform_slug'))
             last = self._get_last_disc(rom_id)
             # Drop a stale remembered name if that disc no longer exists.
             if last and not any(d['name'] == last for d in discs):
@@ -9607,6 +10252,99 @@ class LudoBackend:
         except Exception as e:
             logging.error(f"refresh_game_metadata error: {e}", exc_info=True)
             return {'success': False, 'message': str(e)}
+
+    def _retrobat_export_games(self, selections, client):
+        from romm_sync_engine.retrobat_export import RetroBatGame
+
+        if not client.authenticated:
+            raise ValueError('Connect to RomM before exporting')
+        source = client.base_url
+        if not isinstance(selections, list) or not selections:
+            raise ValueError('Select installed ROMs to export')
+        games = []
+        index = self._games_index()
+        for selection in selections:
+            if not isinstance(selection, dict):
+                raise ValueError('Each export selection must identify an installed ROM')
+            rom_id = selection['rom_id']
+            if type(rom_id) is not int or rom_id <= 0:
+                raise ValueError('Select a positive stable RomM ROM ID')
+            local = index.get(rom_id) or {}
+            if not local.get('is_downloaded') or not local.get('local_path'):
+                raise ValueError(f'ROM {rom_id} is not installed')
+            installed = Path(local['local_path']).resolve()
+            entrypoint = selection.get('entrypoint')
+            if installed.is_dir():
+                if not entrypoint or Path(entrypoint).is_absolute():
+                    raise ValueError(f'ROM {rom_id} needs one relative launch file/playlist')
+                launch_path = (installed / entrypoint).resolve()
+                launch_path.relative_to(installed)
+            else:
+                if entrypoint:
+                    raise ValueError('Single-file ROMs do not accept an entrypoint override')
+                launch_path = installed
+            response = client.session.get(urljoin(source, f'/api/roms/{rom_id}'), timeout=15)
+            response.raise_for_status()
+            metadata = response.json()
+            if not isinstance(metadata, dict) or metadata.get('id') != rom_id:
+                raise ValueError(f'RomM returned a different ROM identity for {rom_id}')
+            if self._romm_client is not client or client.base_url != source:
+                raise ValueError('RomM connection changed during export; preview again')
+            cover = self._get_game_cover_blocking(rom_id, large=True)
+            if not cover.get('success'):
+                raise ValueError(f'Cover download failed for ROM {rom_id}; export not written')
+            media = {}
+            if cover.get('data_uri'):
+                prefix, data = cover['data_uri'].split(',', 1)
+                if prefix not in ('data:image/png;base64', 'data:image/jpeg;base64'):
+                    raise ValueError(f'Unsupported cover format for ROM {rom_id}')
+                media['image'] = base64.b64decode(data, validate=True)
+            games.append(RetroBatGame(rom_id, launch_path, metadata, media))
+        return games
+
+    async def _run_retrobat_export(self, system_path, selections=None, token=None, recovery=False,
+                                   backup=None):
+        import xml.etree.ElementTree as ET
+        import psutil
+        import requests
+        from romm_sync_engine.retrobat_export import RetroBatExporter, ExportConflict
+
+        def run():
+            if recovery:
+                return RetroBatExporter(system_path, 'recovery').recover(backup)
+            client = self._romm_client
+            if not (client and client.authenticated):
+                raise ValueError('Connect to RomM before exporting')
+            source = client.base_url
+            exporter = RetroBatExporter(system_path, source.rstrip('/'))
+            games = self._retrobat_export_games(selections, client)
+            if (self._romm_client is not client or client.base_url != source or
+                    not client.authenticated):
+                raise ValueError('RomM connection changed during export; preview again')
+            return exporter.preview(games) if token is None else exporter.apply(games, token)
+
+        try:
+            result = await asyncio.to_thread(run)
+            return {'success': True, **result}
+        except (OSError, ValueError, KeyError, TypeError, OverflowError, ExportConflict,
+                ET.ParseError, requests.RequestException, psutil.Error) as error:
+            logging.error('RetroBat export failed: %s', error, exc_info=True)
+            return {'success': False, 'message': str(error)}
+
+    async def preview_retrobat_export(self, system_path: str, selections: list):
+        """Read-only review using the explicitly selected effective system path."""
+        return await self._run_retrobat_export(system_path, selections)
+
+    async def export_retrobat_games(self, system_path: str, selections: list, token: str):
+        """Apply exactly the reviewed export; never export on download or shutdown."""
+        if not token:
+            logging.warning('RetroBat export rejected: a preview token is required')
+            return {'success': False, 'message': 'A preview token is required'}
+        return await self._run_retrobat_export(system_path, selections, token)
+
+    async def recover_retrobat_export(self, system_path: str, backup: str = None):
+        """Recover pending writes or roll back a specific export backup."""
+        return await self._run_retrobat_export(system_path, recovery=True, backup=backup)
 
     async def get_game_cover(self, rom_id: int, large: bool = False):
         """Return a base64 data URI for a game's cover art (cached).
@@ -11274,7 +12012,7 @@ class LudoBackend:
             # frontend polls get_download_progress() to drive the fill UI and to learn
             # when it finished (state done/error).
             cur = self._download_progress.get(rom_id)
-            if cur and cur.get('state') == 'downloading':
+            if cur and cur.get('state') in ('downloading', 'extracting'):
                 return {'success': True, 'started': True, 'message': 'Already downloading'}
 
             self._download_cancels.discard(rom_id)
@@ -11322,14 +12060,12 @@ class LudoBackend:
                             'speed': 0, 'eta': 0, 'state': 'cancelled', 'message': '',
                         }
                         return
-                    # Past the transfer, a cancel is too late: unpacking runs to
-                    # the end and the game lands as downloaded.
-                    self._download_cancels.discard(rom_id)
                     # grout-style: unpack a single-file .zip/.7z on arrival so
                     # disc cores get a real .cue/.m3u (no-op if disabled/plain ROM).
                     final = self._maybe_unzip_download(dest, rom_id, platform_slug) if ok else dest
                     if ok:
                         final = self._maybe_decompress_switch(final, rom_id)
+                    self._download_cancels.discard(rom_id)
                     # Switch add-on content is the one thing here that is not
                     # finished on arrival: Eden applies an update or DLC only
                     # from its registered cache, so the file has to be installed
@@ -11488,6 +12224,13 @@ class LudoBackend:
                                      (base_note or display_name or name
                                       or file_name or f'ROM {rom_id}'),
                                      rom_id=rom_id)
+                except DownloadCancelledException:
+                    self._download_cancels.discard(rom_id)
+                    logging.info("Extraction cancelled; original archive retained: rom_id=%s", rom_id)
+                    self._download_progress[rom_id] = {
+                        'percent': 0, 'downloaded': 0, 'total': 0,
+                        'speed': 0, 'eta': 0, 'state': 'cancelled', 'message': '',
+                    }
                 except Exception as e:
                     logging.error(f"download_game worker error: {e}", exc_info=True)
                     self._download_progress[rom_id] = {
@@ -11511,15 +12254,13 @@ class LudoBackend:
             return {'success': False, 'message': str(e)}
 
     async def cancel_download(self, rom_id: int):
-        """Stop an in-flight download and delete what it wrote so far.
+        """Stop a transfer or staged extraction.
 
-        Only the transfer can be stopped. Once unpacking has begun the game is
-        all here, and stopping would only leave a half-extracted folder behind.
-        The outcome reaches the frontend through get_download_progress: state
-        'cancelled', or 'done' when the cancel arrived too late.
+        Extraction cancellation retains the complete source archive and rolls
+        back partial output. A completed commit wins a late cancellation.
         """
         cur = self._download_progress.get(rom_id) or {}
-        if cur.get('state') != 'downloading':
+        if cur.get('state') not in ('downloading', 'extracting'):
             return {'success': False, 'message': 'Not downloading'}
         self._download_cancels.add(rom_id)
         return {'success': True}
@@ -11941,8 +12682,84 @@ class LudoBackend:
             logging.warning(f"could not resolve a state to resume: {e}")
             return None
 
+
+    def _library_paths_for_retrobat(self):
+        settings = getattr(self, '_settings', None)
+        get = settings.get if settings is not None else lambda *a, **k: ''
+        return [
+            get('Download', 'rom_directory', '') or '',
+            get('Download', 'save_directory', '') or '',
+            get('BIOS', 'custom_path', '') or '',
+            str(self._host.retrobat_root) if getattr(self._host, 'retrobat_root', None) else '',
+        ]
+
+    def _retrobat_gameinfo_dir(self):
+        try:
+            from romm_sync_engine import paths as _paths
+            base = Path(_paths.machine_dir()) / 'retrobat-gameinfo'
+        except Exception:
+            base = Path(getattr(self._host, 'download_dir', '.') or '.') / 'retrobat-gameinfo'
+        return base
+
+    def _bind_retrobat(self, force: bool = False):
+        """Bind the selected/discovered RetroBat root for Play, status and saves.
+
+        Does not require LUDO_RETROBAT_ROOT. A missing or ambiguous root
+        leaves the existing RetroArch launcher in place. Once a root is
+        bound, Play never falls back to launching retroarch.exe directly.
+        A later status poll must not re-discover or re-inspect: those
+        SD-card walks ate the status budget and left inventory unbuilt.
+        """
+        from dataclasses import replace
+        from romm_sync_engine import retrobat_play as play
+        from romm_sync_engine.retrobat_launcher import RetroBatLauncher
+
+        if not force:
+            inst = getattr(self, '_retrobat_installation', None)
+            if inst is not None and getattr(self, '_retrobat_launcher', None) is not None:
+                self._schedule_inventory_prewarm()
+                return inst
+
+        t0 = time.perf_counter()
+        root = play.discover_root(self._library_paths_for_retrobat())
+        logging.info("startup: retrobat discover_root in %.3fs root=%s",
+                     time.perf_counter() - t0, root)
+        if root is None:
+            # An explicit host root (LUDO_RETROBAT_ROOT / tests) still owns
+            # Play; we just cannot auto-resolve es_systems yet. Do not drop
+            # that launcher and silently fall back to retroarch.exe.
+            if getattr(self._host, 'retrobat_root', None) is not None:
+                self._retrobat_installation = None
+                return None
+            self._retrobat_launcher = None
+            self._retrobat_installation = None
+            return None
+        try:
+            t1 = time.perf_counter()
+            installation = play.bind_installation(root)
+            logging.info("startup: retrobat inspect in %.3fs", time.perf_counter() - t1)
+        except Exception as exc:
+            logging.warning('Could not bind RetroBat installation at %s: %s', root, exc)
+            self._retrobat_launcher = None
+            self._retrobat_installation = None
+            return None
+        same = (
+            self._retrobat_installation is not None
+            and os.path.normcase(str(self._retrobat_installation.root))
+            == os.path.normcase(str(installation.root))
+            and self._retrobat_launcher is not None
+        )
+        self._retrobat_installation = installation
+        self._host = replace(self._host, retrobat_root=Path(installation.root))
+        if not same:
+            self._retrobat_launcher = RetroBatLauncher(Path(installation.root))
+        if self._retroarch is not None:
+            play.apply_save_roots(self._retroarch, installation)
+        self._schedule_inventory_prewarm()
+        return installation
+
     async def launch_game(self, rom_id: int, disc: str = None, sibling_rom_id: int = None,
-                          resume: bool = False):
+                          resume: bool = False, retrobat_context: dict = None):
         """Launch a downloaded game in RetroArch (A button on a downloaded card).
 
         `disc` optionally names a specific disc file inside a multi-disc folder
@@ -11954,6 +12771,9 @@ class LudoBackend:
         `resume` asks to boot straight into the newest save state (Continue
         playing, when the setting is on); it degrades to a normal launch
         whenever no state can be resolved.
+        A host with an explicit RetroBat root instead requires
+        `retrobat_context`, resolved by its frontend/installation adapter. It
+        never falls back to direct RetroArch or guesses controller assignments.
         """
         try:
             idx = self._games_index()
@@ -12022,6 +12842,12 @@ class LudoBackend:
                     pass
             if not g or not g.get('is_downloaded') or not g.get('local_path'):
                 return {'success': False, 'message': 'Game not downloaded'}
+            self._bind_retrobat()
+            if self._retrobat_launcher is not None:
+                return await self._launch_retrobat_game(
+                    g, retrobat_context, disc=disc, resume=resume)
+            if retrobat_context is not None:
+                return {'success': False, 'message': 'No RetroBat installation selected by this host'}
             if not self._retroarch:
                 return {'success': False, 'message': 'RetroArch not available'}
             self._refresh_local_path(g)
@@ -12125,6 +12951,47 @@ class LudoBackend:
         """The RomM platform slug for a game, from wherever it was recorded."""
         return (game.get('platform_slug')
                 or (game.get('romm_data') or {}).get('platform_slug') or '')
+
+    async def _launch_retrobat_game(self, game, data, *, disc=None, resume=False):
+        from romm_sync_engine.retrobat_launcher import LaunchContext
+
+        if resume:
+            return {'success': False, 'message': 'RetroBat state resume is not implemented; use normal Play'}
+        def launch(work):
+            if data is None:
+                from romm_sync_engine import retrobat_play as play
+                if self._retrobat_installation is None:
+                    raise ValueError('RetroBat needs a resolved frontend launch context')
+                context = play.build_launch_context(
+                    self._retrobat_installation, game['local_path'],
+                    self._platform_slug_for(game),
+                    gameinfo_dir=self._retrobat_gameinfo_dir())
+            else:
+                context = LaunchContext.from_dict(data)
+            local = Path(game['local_path']).resolve(strict=True)
+            rom = Path(context.rom)
+            if not rom.is_absolute():
+                raise ValueError('RetroBat ROM must be an absolute path')
+            rom = rom.resolve(strict=True)
+            if rom != local and (not local.is_dir() or not rom.is_relative_to(local)):
+                raise ValueError('RetroBat context does not target the downloaded game')
+            if disc:
+                picked = self._resolve_launch_path(str(local), disc, game.get('platform_slug'))
+                if not picked or Path(picked).resolve(strict=True) != rom:
+                    raise ValueError('RetroBat context does not match the selected disc')
+            work.check()
+            # RetroBat owns config generation; direct RetroArch save/BIOS/core
+            # helpers would target the wrong installation (#13/#146).
+            # Accept the irreversible spawn atomically against RPC cancellation.
+            return self._retrobat_launcher.launch(
+                context, before_spawn=lambda: work.commit(lambda: None))
+        return await self._run_rpc_io(launch)
+
+    async def get_retrobat_launch_status(self, launch_id: str = None):
+        launcher = getattr(self, '_retrobat_launcher', None)
+        if launcher is None:
+            return {'success': False, 'message': 'No RetroBat launch owned by this backend'}
+        return launcher.status(launch_id)
 
     def _core_labels_for(self, cores) -> dict:
         """{core: display name} for the cores whose .info we can read."""

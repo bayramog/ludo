@@ -23,11 +23,11 @@ DESKTOP = HostProfile("1.0.0-beta.7", "-x86_64.AppImage", Path("/tmp/desk-rt"), 
 RELEASES = [
     {"tag_name": "v1.0.0-beta.9", "prerelease": True, "body": "beta notes",
      "assets": [
-         {"name": "ludo-1.0.0-beta.9-decky.zip", "browser_download_url": "u/zip"},
-         {"name": "Ludo-1.0.0-beta.9-x86_64.AppImage", "browser_download_url": "u/img"},
+         {"name": "ludo-1.0.0-beta.9-decky.zip", "browser_download_url": "https://github.com/bayramog/ludo/releases/download/v1.0.0-beta.9/ludo-1.0.0-beta.9-decky.zip"},
+         {"name": "Ludo-1.0.0-beta.9-x86_64.AppImage", "browser_download_url": "https://github.com/bayramog/ludo/releases/download/v1.0.0-beta.9/Ludo-1.0.0-beta.9-x86_64.AppImage"},
      ]},
     {"tag_name": "v0.9.0", "prerelease": False, "body": "stable notes",
-     "assets": [{"name": "ludo-0.9.0-decky.zip", "browser_download_url": "u/zip9"}]},
+     "assets": [{"name": "ludo-0.9.0-decky.zip", "browser_download_url": "https://github.com/bayramog/ludo/releases/download/v0.9.0/ludo-0.9.0-decky.zip"}]},
 ]
 
 
@@ -86,3 +86,26 @@ def test_both_hosts_coexist_in_one_process():
 def test_download_dir_comes_from_the_host_not_the_environment(monkeypatch):
     monkeypatch.setenv("DECKY_PLUGIN_RUNTIME_DIR", "/tmp/should-be-ignored")
     assert LudoBackend(host=DESKTOP)._host.download_dir == Path("/tmp/desk-rt")
+
+
+@pytest.mark.parametrize("method,args", [
+    ("check_for_update", ("beta", "-decky.zip")),
+    ("download_update", ("https://example.invalid/update", "update.zip")),
+    ("apply_appimage_update", ("downloaded.AppImage",)),
+])
+async def test_manual_only_host_never_enters_an_existing_updater(monkeypatch, tmp_path, method, args):
+    host = HostProfile("1.2.3", "-win-x64-setup.exe", tmp_path / "updates",
+                       "desktop", update_strategy="disabled")
+    backend = LudoBackend(host=host)
+    async def unexpected_io(*args):
+        pytest.fail("manual-only update attempted network or file I/O")
+    monkeypatch.setattr(backend, "_run_rpc_io", unexpected_io)
+    installed = tmp_path / "installed"
+    installed.write_bytes(b"unchanged installed application")
+    monkeypatch.setenv("APPIMAGE", str(installed))
+    result = await getattr(backend, method)(*args)
+    assert result["success"] is False
+    assert result.get("available", False) is False
+    assert result.get("message")
+    assert installed.read_bytes() == b"unchanged installed application"
+    assert not host.download_dir.exists()

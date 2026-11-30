@@ -2,16 +2,16 @@
 
 Other clients (Argosy, standalone emulators) upload saves Ludo's cores can't
 read as-is: an N64 sigil unit is a zip of eeprom/pak/sram, a DuckStation card
-is a ``.mcd``. When a download isn't already the core's ``.srm``, sigil
-restores it under the core's layout. Anything sigil refuses, or any platform
-it doesn't sync, keeps the raw placement the caller already does.
+is a ``.mcd``. When conversion is required, sigil restores it under the core's
+layout. Refusal leaves local data untouched; sync must not place a refused
+foreign unit over a core save.
 """
 import re
 import shutil
 import tempfile
 from pathlib import Path
 
-from . import sigil_saves
+from . import retroarch_saves, sigil_saves
 
 # Platforms sigil can sync whose RetroArch cores keep a single <stem>.srm.
 PLATFORMS = {'n64', 'psx', 'ps1', 'ps', 'saturn', 'segacd', 'dreamcast', 'gb', 'gbc'}
@@ -26,6 +26,8 @@ def needs_conversion(file_name, emulator_tag, platform, core):
     """Whether a save named ``file_name`` (tagged ``emulator_tag`` by the
     server) needs sigil before ``core`` can read it."""
     core = _core_id(core)
+    if Path(file_name or '').suffix.lower() == '.rtc':
+        return False
     if (platform or '').lower() not in PLATFORMS or not core:
         return False
     tag = (emulator_tag or '').lower().replace('_libretro', '')
@@ -69,7 +71,7 @@ def convert_into_core(unit_path, final_path, platform, core, content_path, log=p
 
     True when ``final_path`` now holds the converted file (``unit_path`` is
     then removed); False when sigil is missing or refused, leaving both
-    paths untouched so the caller places the raw file.
+    paths untouched.
     """
     if not sigil_saves.available():
         return False
@@ -87,18 +89,25 @@ def convert_into_core(unit_path, final_path, platform, core, content_path, log=p
     except Exception:
         pass
     layout = _layout_for(platform, core)
+    is_ps1 = platform in ('psx', 'ps1', 'ps')
+    if is_ps1 and final_path.exists() and not game_ids:
+        log(f"  ⚠️ Cannot merge {unit_path.name}: PS1 game identity is unknown")
+        return False
     stem = final_path.stem
     content = str(Path(content_path).with_name(stem + Path(content_path).suffix)
                   if content_path else stem)
     with tempfile.TemporaryDirectory(dir=final_path.parent, prefix='.sigil-') as d:
+        if is_ps1 and final_path.exists():
+            shutil.copy2(final_path, Path(d) / final_path.name)
         try:
             sigil_saves.restore(unit_path.read_bytes(), game, layout, content, Path(d),
                                 game_ids=game_ids, overwrite_local=True)
         except sigil_saves.SigilError as e:
-            if platform in ('psx', 'ps1', 'ps') and unit_path.stat().st_size == _PS1_CARD:
+            if is_ps1 and not final_path.exists() and unit_path.stat().st_size == _PS1_CARD:
                 # A raw card is already what every PS1 core keeps in its .srm;
                 # sigil only declines to pick this game's saves out of it.
-                shutil.move(str(unit_path), str(final_path))
+                retroarch_saves.replace_artifacts({final_path: unit_path.read_bytes()})
+                unit_path.unlink(missing_ok=True)
                 log(f"  🔄 Placed PS1 card {unit_path.name} as {final_path.name}")
                 return True
             log(f"  ℹ️ sigil left {unit_path.name} as-is ({e})")
@@ -108,9 +117,9 @@ def convert_into_core(unit_path, final_path, platform, core, content_path, log=p
             return False
         written = [p for p in Path(d).rglob('*') if p.is_file()]
         if len(written) != 1:
-            log(f"  ℹ️ sigil wrote {len(written)} files for {layout}; placing raw")
+            log(f"  ℹ️ sigil wrote {len(written)} files for {layout}; conversion refused")
             return False
-        shutil.move(str(written[0]), str(final_path))
+        retroarch_saves.replace_artifacts({final_path: written[0].read_bytes()}, backup=True)
     if unit_path != final_path:
         unit_path.unlink(missing_ok=True)
     log(f"  🔄 Converted {unit_path.name} for {core}")

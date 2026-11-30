@@ -127,9 +127,12 @@ def rom_file_for_save(files, save_stem):
     if not files:
         return None
     stem = (save_stem or '').lower()
-    for f in files:
-        if Path(f.get('file_name') or '').stem.lower() == stem:
-            return f
+    matches = [f for f in files
+               if Path((f.get('file_name') or '').replace('\\', '/')).stem.lower() == stem]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        return None
     if len(files) == 1:
         return files[0]
     m3u = [f for f in files if (f.get('file_name') or '').lower().endswith('.m3u')]
@@ -328,7 +331,7 @@ def state_slot(suffix):
         return '0'
     if s == '.state.auto':
         return AUTO_SLOT
-    if s.startswith('.state') and s[6:].isdigit():
+    if s.startswith('.state') and s[6:].isascii() and s[6:].isdigit():
         return str(int(s[6:]))
     return None
 
@@ -337,7 +340,7 @@ def state_suffix(slot):
     """The file suffix RetroArch writes a bank slot under, or None."""
     if slot == AUTO_SLOT:
         return '.state.auto'
-    if isinstance(slot, str) and slot.isdigit():
+    if isinstance(slot, str) and slot.isascii() and slot.isdigit():
         return '.state' if int(slot) == 0 else f'.state{int(slot)}'
     return None
 

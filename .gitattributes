@@ -1,0 +1,2 @@
+# Integrity pins cover the downloaded bytes, including their original newlines.
+docs/windows/sources/*.cfg -text

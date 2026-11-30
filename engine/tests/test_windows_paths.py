@@ -2,11 +2,13 @@
 """Portable filesystem/settings contracts; execute directly, not via pytest.
 
 The same file runs on real Windows and Linux in CI. Simulated platform cases
-only test path selection; they are not evidence of Windows runtime execution.
+test contracts, not Windows runtime or filesystem behavior.
 """
+import builtins
 import io
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -99,8 +101,6 @@ class PathSettingsTests(unittest.TestCase):
         self.assertEqual(SettingsManager().get('RomM', 'client_token'), 'default-only-test-token')
 
     def test_profile_creation_copies_literal_utf8_paths_without_credentials(self):
-        # Seed the file directly so this tests the upstream profile-copy reader
-        # even before SettingsManager gains literal-value persistence.
         source = paths.config_dir() / 'settings.ini'
         roms = str(self.home / 'ROM arşivi %50')
         source.write_text('[RomM]\nclient_token = default-only-test-token\n'
@@ -253,10 +253,16 @@ class PathSettingsTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             paths.set_app_id('another-app')
 
-    def test_unicode_credentials_and_paths_round_trip_in_new_process(self):
+    def test_unicode_credentials_and_long_state_paths_round_trip_in_new_process(self):
+        home = self.home / ('long-profile-' * 10) / ('long-state-' * 10)
+        home.mkdir(parents=True)
+        os.environ.update(HOME=str(home), USERPROFILE=str(home),
+                          LOCALAPPDATA=str(home / 'AppData' / 'Local'),
+                          APPDATA=str(home / 'AppData' / 'Roaming'))
         settings = SettingsManager()
+        self.assertGreater(len(str(settings.config_file)), 260)
         settings.set('RomM', 'client_token', 'test-only-öğ-token')
-        settings.set('Download', 'rom_directory', str(self.home / 'ROM arşivi %50'))
+        settings.set('Download', 'rom_directory', str(home / 'ROM arşivi %50'))
         self.assertNotIn('test-only-öğ-token', settings.config_file.read_text(encoding='utf-8'))
         code = """
 import sys
@@ -269,8 +275,24 @@ assert s.get('RomM', 'client_token') == 'test-only-öğ-token'
 assert s.get('Download', 'rom_directory') == sys.argv[2]
 """
         result = subprocess.run([sys.executable, '-c', code, str(ENGINE),
-                                 str(self.home / 'ROM arşivi %50')], capture_output=True, text=True)
+                                 str(home / 'ROM arşivi %50')], capture_output=True, text=True,
+                                encoding='utf-8',
+                                env={**os.environ, 'PYTHONIOENCODING': 'utf-8'}, timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_bom_crlf_and_case_insensitive_keys_survive_migration_and_save(self):
+        source = paths.config_dir() / 'settings.ini'
+        roms = r'\\?\UNC\server\ROM arşivi %50\東京'
+        source.write_bytes(('\ufeff[RomM]\r\nCLIENT_TOKEN = test-only-legacy-token\r\n'
+                            '[Download]\r\nROM_DIRECTORY = ' + roms + '\r\n').encode('utf-8'))
+        settings = SettingsManager()
+        self.assertEqual(settings.get('Download', 'rom_directory'), roms)
+        self.assertEqual(settings.get('RomM', 'client_token'), 'test-only-legacy-token')
+        settings.set('System', 'debug_mode', 'true')
+        settings.load_settings()
+        self.assertEqual(settings.get('Download', 'rom_directory'), roms)
+        self.assertEqual(settings.get('RomM', 'client_token'), 'test-only-legacy-token')
+        self.assertNotIn(b'test-only-legacy-token', source.read_bytes())
 
     def test_settings_does_not_require_fchmod(self):
         with patch.object(os, 'fchmod', side_effect=AssertionError('Unix-only'), create=True):
@@ -279,10 +301,103 @@ assert s.get('Download', 'rom_directory') == sys.argv[2]
         if os.name != 'nt':
             self.assertEqual(stat.S_IMODE(settings.config_file.stat().st_mode), 0o600)
 
+    def test_fresh_windows_settings_without_unix_apis_keep_literal_drive_paths(self):
+        original_import = builtins.__import__
+        def without_pwd(name, *args, **kwargs):
+            if name == 'pwd':
+                raise AssertionError('Unix-only account lookup')
+            return original_import(name, *args, **kwargs)
+
+        with patch.object(sys, 'platform', 'win32'), \
+                patch.object(os, 'getlogin', return_value='test-windows-user'), \
+                patch.object(SettingsManager, '_machine_id', return_value='test-machine'), \
+                patch.object(builtins, '__import__', side_effect=without_pwd), \
+                patch.object(os, 'fchmod', side_effect=AssertionError('Unix-only'), create=True):
+            settings = SettingsManager()
+            self.assertEqual(settings.config_dir, self.local / 'ludo')
+            self.assertIsNotNone(settings.cipher)
+            settings.set('RomM', 'client_token', 'test-only-öğ-token')
+            for roms in (r'D:\ROM arşivi %50\東京', r'\\server\ROM arşivi %50\東京',
+                         r'\\?\D:\ROM arşivi %50\東京', r'\\?\UNC\server\ROM arşivi %50\東京'):
+                with self.subTest(roms=roms):
+                    settings.set('Download', 'rom_directory', roms)
+                    settings = SettingsManager()
+                    settings.load_settings()
+                    self.assertEqual(settings.get('Download', 'rom_directory'), roms)
+                    self.assertEqual(settings.get('RomM', 'client_token'), 'test-only-öğ-token')
+                    self.assertNotIn('test-only-öğ-token',
+                                     settings.config_file.read_text(encoding='utf-8'))
+            self.assertFalse((self.home / '.config').exists())
+
+    def test_legacy_backup_failed_write_recovery_and_rollback(self):
+        legacy = self.home / '.config' / 'ludo'
+        legacy.mkdir(parents=True)
+        library = self.home / 'RomMSync'
+        library.mkdir()
+        marker = library / 'user-library.txt'
+        marker.write_text('Existing ROM arşivi', encoding='utf-8')
+        source = legacy / 'settings.ini'
+        original = ('[RomM]\nclient_token = test-only-legacy-token\n'
+                    '[Download]\nrom_directory = ' + str(library / 'roms') + '\n').encode('utf-8')
+        source.write_bytes(original)
+        backup = legacy / 'settings.ini.bak'
+        shutil.copy2(source, backup)
+        with patch.object(sys, 'platform', 'win32'), \
+                patch.object(os, 'getlogin', return_value='test-windows-user'):
+            settings = SettingsManager()
+            self.assertEqual(settings.config_file, source)
+            self.assertEqual(paths.library_dir(), library)
+            migrated = source.read_bytes()
+            self.assertNotEqual(migrated, original)
+            with patch.object(os, 'replace', side_effect=PermissionError('destination busy')):
+                with self.assertRaises(PermissionError):
+                    settings.set('Download', 'rom_directory', r'D:\New ROM arşivi %50')
+            self.assertEqual(source.read_bytes(), migrated)
+            self.assertFalse(list(legacy.glob('settings-*.tmp')))
+            recovered = SettingsManager()
+            recovered.load_settings()
+            self.assertEqual(recovered.get('Download', 'rom_directory'), str(library / 'roms'))
+            self.assertEqual(recovered.get('RomM', 'client_token'), 'test-only-legacy-token')
+            recovered.set('Download', 'rom_directory', r'D:\New ROM arşivi %50')
+            shutil.copy2(backup, source)
+            self.assertEqual(source.read_bytes(), original)
+            self.assertEqual(backup.read_bytes(), original)
+            self.assertEqual(marker.read_text(encoding='utf-8'), 'Existing ROM arşivi')
+            self.assertFalse((self.local / 'ludo').exists())
+
+        code = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from romm_sync_engine import paths
+paths.set_app_id('ludo')
+paths.set_library_dir_name('Ludo')
+from romm_sync_engine.sync_core import SettingsManager
+s = SettingsManager()
+assert s.config_file == Path(sys.argv[2])
+assert s.get('Download', 'rom_directory') == sys.argv[3]
+assert s.get('RomM', 'client_token') == 'test-only-legacy-token'
+"""
+        result = subprocess.run([sys.executable, '-c', code, str(ENGINE), str(source),
+                                 str(library / 'roms')], capture_output=True, text=True,
+                                encoding='utf-8',
+                                env={**os.environ, 'PYTHONIOENCODING': 'utf-8'}, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_replace_failure_preserves_previous_settings_and_cleans_temp(self):
         settings = SettingsManager()
         before = settings.config_file.read_bytes()
-        with patch.object(os, 'replace', side_effect=PermissionError('destination busy')):
+        handles = []
+        fdopen = os.fdopen
+        def track_stream(*args, **kwargs):
+            stream = fdopen(*args, **kwargs)
+            handles.append(stream)
+            return stream
+        def fail_replace(*args):
+            self.assertTrue(handles[-1].closed)
+            raise PermissionError('destination busy')
+        with patch.object(os, 'fdopen', side_effect=track_stream), \
+                patch.object(os, 'replace', side_effect=fail_replace):
             with self.assertRaises(PermissionError):
                 settings.set('System', 'debug_mode', 'true')
         self.assertEqual(settings.config_file.read_bytes(), before)
