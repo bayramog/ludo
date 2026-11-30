@@ -188,3 +188,32 @@ async def test_hung_status_times_out_without_blocking_get_config(backend):
     finally:
         release.set()
 
+
+@pytest.mark.asyncio
+async def test_overlapping_service_status_is_single_flight_and_does_not_starve_config(backend):
+    started = threading.Event()
+    release = threading.Event()
+    calls = {'n': 0}
+
+    def blocked(self=None):
+        calls['n'] += 1
+        started.set()
+        release.wait(timeout=5)
+        return {'status': 'ok', 'collections': []}
+
+    backend._service_status = blocked
+    tasks = [asyncio.create_task(backend.get_service_status()) for _ in range(3)]
+    deadline = time.perf_counter() + 2
+    while not started.is_set() and time.perf_counter() < deadline:
+        await asyncio.sleep(0.01)
+    t0 = time.perf_counter()
+    config = await backend.get_config()
+    elapsed = time.perf_counter() - t0
+    release.set()
+    results = await asyncio.gather(*tasks)
+    assert started.is_set()
+    assert elapsed < 1.0
+    assert 'configured' in config
+    assert all(row.get('status') == 'ok' for row in results)
+    assert calls['n'] == 1
+

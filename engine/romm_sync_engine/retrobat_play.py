@@ -432,21 +432,34 @@ def save_sync_policy(system: str, emulator: str | None = None) -> str:
     return 'unknown'
 
 
-def should_skip_save_scan(path: Path, saves_root: Path) -> bool:
-    """True when this folder under saves\\ is a shared container or unknown tree."""
-    try:
-        rel = path.resolve().relative_to(Path(saves_root).resolve())
-    except (OSError, ValueError, RuntimeError):
+def normalized_save_root(saves_root: Path) -> str:
+    """Stable prefix for save-tree comparisons; does not hit the filesystem."""
+    return os.path.normcase(os.path.normpath(str(saves_root)))
+
+
+def should_skip_save_scan(path: Path, saves_root: Path, *, root_key: str | None = None) -> bool:
+    """True when this folder under saves\\ is a shared container or unknown tree.
+
+    Compare normalized prefixes. Do not Path.resolve each candidate: on a
+    slow volume that stalled every status poll.
+    """
+    root_s = root_key if root_key is not None else normalized_save_root(saves_root)
+    path_s = os.path.normcase(os.path.normpath(str(path)))
+    sep = os.sep
+    if path_s == root_s:
         return False
-    if not rel.parts:
+    if not path_s.startswith(root_s + sep):
         return False
-    top = rel.parts[0].lower()
+    parts = path_s[len(root_s) + 1:].split(sep)
+    if not parts or not parts[0]:
+        return False
+    top = parts[0].lower()
     policy = save_sync_policy(top, top)
     # Only simple per-file systems are safe to walk. Unknown trees (MAME NVRAM,
     # etc.) and shared containers stay out of bulk discovery.
     if policy != 'simple-files':
         return True
-    if any(part.lower() in SHARED_CONTAINER_EMULATORS for part in rel.parts):
+    if any(part.lower() in SHARED_CONTAINER_EMULATORS for part in parts):
         return True
     return False
 

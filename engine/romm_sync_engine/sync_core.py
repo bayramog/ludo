@@ -12386,7 +12386,7 @@ class RetroArchInterface:
     SAVE_SCAN_MAX_DEPTH = 5
 
     @classmethod
-    def _save_scan_dirs(cls, root):
+    def _save_scan_dirs(cls, root, *, resolve_links=True):
         """`root` and every directory below it, to SAVE_SCAN_MAX_DEPTH.
 
         Symlinks are followed (RetroDECK's memcards path IS a symlink, so not
@@ -12408,7 +12408,12 @@ class RetroArchInterface:
             # Aliases wait until nothing real is left to walk.
             current, depth = frontier.pop() if frontier else deferred.pop(0)
             try:
-                key = current.resolve()
+                # resolve() is needed to follow symlink aliases (RetroDECK
+                # memcards) without looping. A RetroBat simple-file walk
+                # passes resolve_links=False to avoid a stat of every
+                # folder on a slow SD card.
+                key = (current.resolve() if resolve_links
+                       else os.path.normcase(os.path.abspath(str(current))))
             except OSError:
                 continue
             if key in seen:
@@ -12430,6 +12435,96 @@ class RetroArchInterface:
                 else:
                     frontier.append((child, depth + 1))
         return found
+
+    def invalidate_save_files_cache(self):
+        """Mark the on-disk save inventory stale (watcher or an explicit refresh)."""
+        guard = getattr(self, '_save_files_guard', None)
+        if guard is None:
+            self._save_files_guard = threading.Lock()
+            guard = self._save_files_guard
+        with guard:
+            self._save_files_dirty = True
+
+    def note_save_path_changed(self, file_path, save_type):
+        """Update one path in the cached inventory, or dirty it for a rescan."""
+        path = Path(file_path)
+        guard = getattr(self, '_save_files_guard', None)
+        if guard is None:
+            self._save_files_guard = threading.Lock()
+            guard = self._save_files_guard
+        with guard:
+            cache = getattr(self, '_save_files_cache', None)
+            if not cache:
+                self._save_files_dirty = True
+                return
+            bucket = cache.setdefault(save_type, [])
+            needle = os.path.normcase(str(path))
+            bucket[:] = [entry for entry in bucket
+                         if os.path.normcase(str(entry.get('path', ''))) != needle]
+            try:
+                present = path.is_file()
+            except OSError:
+                present = False
+            if present:
+                directory = Path((self.save_dirs or {}).get(save_type) or path.parent)
+                try:
+                    stat = path.stat()
+                    if path.parent == directory:
+                        emulator_dir = None
+                    else:
+                        emulator_dir = path.parent.name
+                    bucket.append({
+                        'name': path.name,
+                        'path': str(path),
+                        'modified': stat.st_mtime,
+                        'emulator_dir': emulator_dir,
+                        'retroarch_emulator': emulator_dir,
+                        'relative_path': str(path.relative_to(directory)) if directory in path.parents or path.parent == directory else path.name,
+                    })
+                except (OSError, ValueError):
+                    self._save_files_dirty = True
+                    return
+            self._save_files_dirty = False
+
+    def get_save_files_cached(self):
+        """Single-flight inventory, reused until a watcher dirties it.
+
+        Status polls, startup sync and session sync share one walk. The
+        uncached get_save_files() stays a fresh scan for tests and
+        one-off callers.
+        """
+        if getattr(self, '_save_files_guard', None) is None:
+            self._save_files_guard = threading.Lock()
+            self._save_files_cache = None
+            self._save_files_dirty = True
+            self._save_files_event = None
+        owner = False
+        ev = None
+        with self._save_files_guard:
+            cache = self._save_files_cache
+            dirty = getattr(self, '_save_files_dirty', True)
+            if cache is not None and not dirty:
+                return cache
+            ev = self._save_files_event
+            if ev is None:
+                ev = threading.Event()
+                self._save_files_event = ev
+                owner = True
+        if not owner:
+            ev.wait(timeout=30)
+            cached = getattr(self, '_save_files_cache', None)
+            return cached if cached is not None else {}
+        try:
+            result = self.get_save_files()
+            with self._save_files_guard:
+                self._save_files_cache = result
+                self._save_files_dirty = False
+            return result
+        finally:
+            with self._save_files_guard:
+                if self._save_files_event is ev:
+                    self._save_files_event = None
+            ev.set()
 
     def get_save_files(self):
         """Get list of save files in RetroArch directories, including emulator subdirectories"""
@@ -12461,14 +12556,16 @@ class RetroArchInterface:
                 # Bounded rather than unlimited: the depth that exists is small
                 # and known, while an unbounded walk would follow a save folder
                 # someone pointed at a whole drive.
-                root_real = directory.resolve()
+                try:
+                    root_real = directory.resolve()
+                except OSError:
+                    root_real = directory
                 skip_root = getattr(self, '_retrobat_saves_root', None)
+                root_key = None
                 if skip_root is not None:
-                    from .retrobat_play import should_skip_save_scan
-                    try:
-                        same_root = root_real == Path(skip_root).resolve()
-                    except OSError:
-                        same_root = False
+                    from .retrobat_play import should_skip_save_scan, normalized_save_root
+                    root_key = normalized_save_root(skip_root)
+                    same_root = os.path.normcase(os.path.normpath(str(directory))) == root_key
                     if same_root:
                         # Do not walk shared/unknown trees at all (MAME NVRAM,
                         # NAND, memcards). Only simple per-file system folders.
@@ -12478,17 +12575,18 @@ class RetroArchInterface:
                         except OSError:
                             children = []
                         for child in children:
-                            if should_skip_save_scan(child, skip_root):
+                            if should_skip_save_scan(child, skip_root, root_key=root_key):
                                 continue
-                            directories_to_scan.extend(self._save_scan_dirs(child))
+                            directories_to_scan.extend(
+                                self._save_scan_dirs(child, resolve_links=False))
                     else:
                         directories_to_scan = self._save_scan_dirs(directory)
                 else:
                     directories_to_scan = self._save_scan_dirs(directory)
                 for scan_dir in directories_to_scan:
-                    if skip_root is not None:
+                    if root_key is not None:
                         from .retrobat_play import should_skip_save_scan
-                        if should_skip_save_scan(scan_dir, skip_root):
+                        if should_skip_save_scan(scan_dir, skip_root, root_key=root_key):
                             continue
                     for file_path in scan_dir.glob('*'):
                         # A link to a file that is itself in this save folder
@@ -13295,6 +13393,17 @@ class AutoSyncManager:
             return name[:-len('.state.auto')]
         return Path(name).stem
 
+    def _save_files_for_sync(self):
+        """Save inventory for status, startup and session walks.
+
+        Prefers the single-flight cache on a real RetroArchInterface so
+        overlapping polls share one walk. Test doubles that only implement
+        get_save_files() still work.
+        """
+        ra = self.retroarch
+        getter = getattr(ra, 'get_save_files_cached', None) or ra.get_save_files
+        return getter() or {}
+
     def list_pending_saves(self):
         """Itemized list of local save/state files waiting to UPLOAD on reconnect.
 
@@ -13308,7 +13417,7 @@ class AutoSyncManager:
         """
         try:
             by_game = {}
-            save_files = self.retroarch.get_save_files() or {}
+            save_files = self._save_files_for_sync()
             for bucket in ('saves', 'states'):
                 for entry in save_files.get(bucket, []):
                     path = entry.get('path')
@@ -14327,7 +14436,7 @@ class AutoSyncManager:
 
                 # Scan for modified files
                 modified_files = []
-                save_files = self.retroarch.get_save_files()
+                save_files = self._save_files_for_sync()
 
                 for save_type, files in save_files.items():
                     for file_info in files:
@@ -14437,6 +14546,16 @@ class AutoSyncManager:
     
     def on_save_file_changed(self, file_path, save_type):
         """Handle save file change detected by file system monitor"""
+        # Keep the pending-save count in step with the watcher, even when
+        # this instance is not the one that uploads.
+        if self.retroarch is not None:
+            try:
+                self.retroarch.note_save_path_changed(file_path, save_type)
+            except Exception:
+                try:
+                    self.retroarch.invalidate_save_files_cache()
+                except Exception:
+                    pass
         if not self.upload_enabled or not self.romm_client or not self.romm_client.authenticated:
             return
 
@@ -16926,7 +17045,7 @@ class AutoSyncManager:
         if not (self.romm_client and self.romm_client.authenticated):
             return
         try:
-            save_files = self.retroarch.get_save_files() or {}
+            save_files = self._save_files_for_sync()
             states = save_files.get('states', [])
 
             if self._fingerprints_cold:

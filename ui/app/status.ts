@@ -90,7 +90,15 @@ export function useSaveActivity(): SaveActivity | null {
 
 
 let _lastStatusSig = 'null';
+
+let _colSyncInflight: Promise<void> | null = null;
+
 export async function _colSyncTick() {
+  // A tick that is still waiting must not start another: the 1.5s
+  // interval used to stack get_service_status calls and fill the
+  // backend's default executor with save-tree walks.
+  if (_colSyncInflight) return _colSyncInflight;
+  const run = (async () => {
   try {
     let st = await getServiceStatusSince(false, _lastStatus?.collections_rev ?? null);
     // Unchanged list left out of the reply: carry the one we have forward.
@@ -115,6 +123,10 @@ export async function _colSyncTick() {
     }
     _colSyncListeners.forEach((l) => { try { l(); } catch { } });
   } catch { /* transient */ }
+  finally { _colSyncInflight = null; }
+  })();
+  _colSyncInflight = run;
+  return run;
 }
 
 // Paused while a game is in front of this window. On a desktop, Ludo's window

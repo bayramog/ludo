@@ -56,9 +56,54 @@ export function EmulatorsPage() {
     );
   };
 
+  const rb = status?.retrobat;
+  const retrobatRows: any[] = [];
+  if (rb) {
+    const installed = rb.emulators_installed || [];
+    const missing = rb.emulators_missing || [];
+    const playable = (rb.playable_systems || []).length;
+    const systems = (rb.systems || []).length;
+    retrobatRows.push(
+      <V2CardRow key="retrobat-root" icon={<FaGamepad size={15} />}
+        title="RetroBat"
+        subtitle={
+          <span style={{ wordBreak: 'break-all' }}>
+            {rb.root || 'detected'}
+            <span style={{ color: V2.fgFaint }}>
+              {'  ·  '}{rb.version || 'installed'}
+              {'  ·  '}{installed.length} emulator{installed.length === 1 ? '' : 's'}
+              {'  ·  '}{playable} of {systems} systems playable
+              {rb.launcher ? '' : '  ·  launcher missing'}
+            </span>
+          </span>
+        } />
+    );
+    for (const name of installed) {
+      const used = (rb.systems || []).filter((s: any) => s.emulator === name || (name === 'retroarch' && s.emulator === 'libretro'));
+      const playableFor = used.filter((s: any) => s.playable).map((s: any) => s.name);
+      retrobatRows.push(
+        <V2CardRow key={`rb-emu-${name}`} icon={<FaGamepad size={15} />}
+          title={name}
+          subtitle={playableFor.length
+            ? `Installed  ·  ${playableFor.slice(0, 8).join(', ')}${playableFor.length > 8 ? '…' : ''}`
+            : 'Installed'} />
+      );
+    }
+    for (const name of missing) {
+      const needed = (rb.systems || []).filter((s: any) => s.emulator === name).map((s: any) => s.name);
+      retrobatRows.push(
+        <V2CardRow key={`rb-miss-${name}`} icon={<FaGamepad size={15} />} danger
+          title={name}
+          subtitle={needed.length
+            ? `Not installed  ·  used by ${needed.slice(0, 6).join(', ')}${needed.length > 6 ? '…' : ''}`
+            : 'Not installed'} />
+      );
+    }
+  }
+
   const rows: any[] = [];
-  if (status) {
-    // RetroArch family first: it runs most of the library.
+  if (status && !rb) {
+    // No RetroBat root bound: the RetroArch family still runs most of the library.
     rows.push(
       <V2CardRow key="retroarch" icon={<FaGamepad size={15} />} danger={!status.installed}
         title={!status.installed ? 'No emulator found'
@@ -107,6 +152,20 @@ export function EmulatorsPage() {
         <GameActionButton icon={<FaChevronLeft size={16} />} onClick={() => libBack("/romm-sync-settings")} />
         <div style={{ fontSize: '24px', fontWeight: 800, letterSpacing: '-0.01em' }}>Emulators</div>
       </div>
+      {retrobatRows.length > 0 && (
+        <V2SettingsSection title="RetroBat">
+          <div style={{
+            display: 'flex', flexDirection: 'column',
+            borderRadius: V2.radiusCard, background: V2.surface,
+            border: `1px solid ${V2.border}`, overflow: 'hidden',
+          }}>
+            {retrobatRows.map((r, i) => cloneElement(r, {
+              divider: i > 0, first: i === 0, last: i === retrobatRows.length - 1,
+            }))}
+          </div>
+        </V2SettingsSection>
+      )}
+      {rows.length > 0 && (
       <V2SettingsSection title="Installed">
         {/* Hairlines inside one card, first/last told they sit in its rounded
             ends — the shape Settings ▸ Emulator & folders uses. */}
@@ -120,6 +179,7 @@ export function EmulatorsPage() {
           }))}
         </div>
       </V2SettingsSection>
+      )}
     </Focusable>
   );
 }

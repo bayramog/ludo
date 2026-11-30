@@ -1,7 +1,7 @@
 import { LibGame, LibGroup } from "../types";
 import { viewerOpen } from "../glass";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { deleteCollectionRoms, getConfig, getMostPlayed, getRecapDue, dismissRecap, playTimeSyncIfDue, getHomeData, getLibraryGames, getLibraryGroups, getResumeStateEnabled, getServiceStatus, repairEmulatorPaths, searchGames, toggleCollectionSync, checkLibraryStale, refreshFromRomm} from "../rpc";
+import { deleteCollectionRoms, getConfig, getMostPlayed, getRecapDue, dismissRecap, playTimeSyncIfDue, getHomeData, getLibraryGames, getLibraryGroups, getResumeStateEnabled, repairEmulatorPaths, searchGames, toggleCollectionSync, checkLibraryStale, refreshFromRomm} from "../rpc";
 import { CardRow, CollectionTile, GameTile, PlatformTile, _resumeStatesPref, _setResumeStatesPref, _stateThumbListeners, _stateThumbs, loadStateThumbs, tileElFor} from "../tiles";
 import { _autoFocusFirstRef, _forceGamepadFocus, _gpFocusEl, playSteamSound, returnFocusRomId, setReturnFocusTarget, useAutoFocus } from "../shell";
 import { Bumper, GameActionButton, PickerModal, V2SearchField, useEtaFromPct, Shimmer} from "../kit";
@@ -2275,27 +2275,19 @@ export function LibraryGamesPage() {
   const [autoProg, setAutoProg] = useState<{ done: number; total: number; speed: number; pct: number | null } | null>(null);
   useEffect(() => {
     if (!isCollection || isVirtual || !group) { setAutoProg(null); return; }
-    let alive = true;
-    const tick = async () => {
-      try {
-        const st = await getServiceStatus();
-        const col = (st?.collections || []).find((c: any) => c.name === group.key);
-        if (!alive) return;
-        if (col && col.sync_state === 'syncing' && typeof col.total === 'number') {
-          setAutoProg({
-            done: col.downloaded || 0, total: col.total, speed: col.speed || 0,
-            pct: typeof col.downloaded_pct === 'number' ? col.downloaded_pct : null,
-          });
-        } else {
-          // Just finished a backend auto-sync pass → refresh the dots once.
-          setAutoProg((prev) => { if (prev) refreshGames(); return null; });
-        }
-      } catch { /* transient */ }
-    };
-    tick();
-    const id = setInterval(tick, 1500);
-    return () => { alive = false; clearInterval(id); };
-  }, [isCollection, group?.key]);
+    // Ride the shared status poller; do not start another get_service_status
+    // interval on top of the 1.5s heartbeat.
+    const col = (svcStatus?.collections || []).find((c: any) => c.name === group.key);
+    if (col && col.sync_state === 'syncing' && typeof col.total === 'number') {
+      setAutoProg({
+        done: col.downloaded || 0, total: col.total, speed: col.speed || 0,
+        pct: typeof col.downloaded_pct === 'number' ? col.downloaded_pct : null,
+      });
+    } else {
+      // Just finished a backend auto-sync pass → refresh the dots once.
+      setAutoProg((prev) => { if (prev) refreshGames(); return null; });
+    }
+  }, [isCollection, isVirtual, group?.key, svcStatus]);
 
   // Fine-grained fill for the one-shot batch: poll the in-flight downloads (≤
   // concurrency) and sum their percentages AND speeds, so the bar advances

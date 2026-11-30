@@ -179,9 +179,9 @@ class RetroBatPlayTests(unittest.TestCase):
         P.apply_save_roots(iface, self.inst)
         walked = []
         original = iface._save_scan_dirs.__func__
-        def wrapped(cls, root):
+        def wrapped(cls, root, *args, **kwargs):
             walked.append(Path(root))
-            return original(cls, root)
+            return original(cls, root, *args, **kwargs)
         iface._save_scan_dirs = wrapped.__get__(iface, RetroArchInterface)
         files = iface.get_save_files() or {}
         names = [entry['name'] for entry in files.get('saves', [])]
@@ -277,6 +277,40 @@ class RetroBatPlayTests(unittest.TestCase):
             self.assertEqual(calls['n'], 1)
             release.set()
             thread.join(5)
+
+    def test_should_skip_save_scan_does_not_resolve(self):
+        saves = Path(self.inst.paths['saves'])
+        calls = {'n': 0}
+        original = Path.resolve
+
+        def wrapped(self, *args, **kwargs):
+            calls['n'] += 1
+            return original(self, *args, **kwargs)
+
+        with mock.patch.object(Path, 'resolve', wrapped):
+            self.assertTrue(P.should_skip_save_scan(saves / 'gamecube', saves))
+            self.assertFalse(P.should_skip_save_scan(saves / 'gb', saves))
+            self.assertTrue(P.should_skip_save_scan(saves / 'mame', saves))
+        self.assertEqual(calls['n'], 0)
+
+    def test_save_scan_cache_is_shared_until_invalidated(self):
+        from romm_sync_engine.sync_core import RetroArchInterface
+        iface = RetroArchInterface.__new__(RetroArchInterface)
+        iface.save_dirs = {}
+        iface._effective_save_roots = {}
+        P.apply_save_roots(iface, self.inst)
+        (Path(self.inst.paths['saves']) / 'gb' / 'Tetris.srm').write_bytes(b'SAVE')
+        first = iface.get_save_files_cached()
+        names = [e['name'] for e in first.get('saves', [])]
+        self.assertIn('Tetris.srm', names)
+        (Path(self.inst.paths['saves']) / 'gb' / 'Other.srm').write_bytes(b'SAVE')
+        cached = iface.get_save_files_cached()
+        cached_names = [e['name'] for e in cached.get('saves', [])]
+        self.assertNotIn('Other.srm', cached_names)
+        iface.invalidate_save_files_cache()
+        refreshed = iface.get_save_files_cached()
+        refreshed_names = [e['name'] for e in refreshed.get('saves', [])]
+        self.assertIn('Other.srm', refreshed_names)
 
 
 if __name__ == '__main__':

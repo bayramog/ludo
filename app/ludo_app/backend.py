@@ -1094,6 +1094,12 @@ class LudoBackend:
         self._emu_status_cache = None
         self._emu_status_future = None
         self._emu_status_guard = threading.Lock()
+        # Save scans and get_service_status. Isolated from the default
+        # asyncio executor so a slow SD walk cannot starve get_config.
+        self._io_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ludo-io')
+        self._service_status_future = None
+        self._service_status_guard = threading.Lock()
+        self._pending_saves_lock = threading.Lock()
         self._rpc_jobs = {}
         self._rpc_jobs_lock = threading.RLock()
         self._rpc_closed = False
@@ -1187,6 +1193,7 @@ class LudoBackend:
         thread.start()
         self._rpc_executor.shutdown(wait=False, cancel_futures=True)
         self._emu_work_executor.shutdown(wait=False, cancel_futures=True)
+        self._io_executor.shutdown(wait=False, cancel_futures=True)
         deadline = asyncio.get_running_loop().time() + self._RPC_DRAIN_TIMEOUT
         while asyncio.get_running_loop().time() < deadline:
             with self._rpc_jobs_lock:
@@ -2839,12 +2846,17 @@ class LudoBackend:
         Drives the offline sync-queue indicator ("N saves waiting to sync").
         Best-effort: 0 when auto-sync isn't up or anything goes wrong.
         """
-        # Walks every save and state folder on disk; the status poll asks every
-        # 1.5-2s, so reuse the answer for a few seconds.
+        # The on-disk inventory is cached until a watcher dirties it;
+        # this short TTL only avoids recounting a warm cache.
         now = time.monotonic()
-        cached = getattr(self, '_pending_saves_cache', None)
-        if cached and now - cached[0] < 5.0:
-            return cached[1]
+        dirty = False
+        ra = getattr(self, '_retroarch', None)
+        if ra is not None:
+            dirty = bool(getattr(ra, '_save_files_dirty', False))
+        with self._pending_saves_lock:
+            cached = getattr(self, '_pending_saves_cache', None)
+            if cached and not dirty and now - cached[0] < 5.0:
+                return cached[1]
         n = 0
         t0 = time.perf_counter()
         try:
@@ -2855,7 +2867,8 @@ class LudoBackend:
         dt = time.perf_counter() - t0
         if dt >= 0.5:
             logging.info("startup: count_pending_saves took %.3fs n=%s", dt, n)
-        self._pending_saves_cache = (now, n)
+        with self._pending_saves_lock:
+            self._pending_saves_cache = (time.monotonic(), n)
         return n
 
     def _save_activity(self):
@@ -2901,11 +2914,18 @@ class LudoBackend:
         hundred bytes instead of the whole list.
 
         The builder is synchronous (RetroArch config probes, AutoSync
-        locks, pending-save counts). Run it off the event loop so a
-        lock wait cannot stall get_config or other RPCs on the desktop
-        backend's single asyncio loop.
+        locks, pending-save counts). Run it on the dedicated I/O
+        executor, never the default asyncio pool: a slow save walk
+        must not starve get_config. Overlapping polls share one run.
         """
-        st = await asyncio.to_thread(self._service_status)
+        with self._service_status_guard:
+            fut = self._service_status_future
+            if fut is not None and not fut.done():
+                inflight = fut
+            else:
+                inflight = self._io_executor.submit(self._service_status)
+                self._service_status_future = inflight
+        st = await asyncio.shield(asyncio.wrap_future(inflight))
         if not isinstance(st, dict):
             return st
         if lite:
