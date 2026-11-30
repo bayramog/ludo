@@ -1,0 +1,100 @@
+"""get_config and get_service_status must not serialize on the event loop."""
+import asyncio
+import threading
+import time
+
+import pytest
+
+from ludo_app.backend import LudoBackend
+from ludo_app.host import HostProfile
+from romm_sync_engine import paths
+from romm_sync_engine.sync_core import SettingsManager
+
+
+@pytest.fixture
+def backend(monkeypatch, tmp_path):
+    for key in ('HOME', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA'):
+        monkeypatch.setenv(key, str(tmp_path / 'home'))
+    monkeypatch.setattr(paths, '_profile', 'default')
+    monkeypatch.setattr(paths, '_installation', None)
+    b = LudoBackend(host=HostProfile('test', '-test', tmp_path / 'runtime'))
+    b._settings = SettingsManager()
+    return b
+
+
+@pytest.mark.asyncio
+async def test_get_config_returns_while_service_status_is_blocked(backend, monkeypatch):
+    """A lock wait or slow probe inside the status builder used to occupy
+    the desktop backend's single asyncio loop, so get_config never
+    started and the window stayed black. The builder now runs in a
+    worker thread; this test holds that thread so get_config can finish
+    first."""
+    gate = threading.Event()
+
+    def blocked_status(self):
+        gate.wait(timeout=5)
+        return {'status': 'ok', 'collections': []}
+
+    monkeypatch.setattr(type(backend), '_service_status', blocked_status)
+
+    status_task = asyncio.create_task(backend.get_service_status())
+    # Yield until the worker is actually inside blocked_status.
+    deadline = time.perf_counter() + 2
+    while not gate and time.perf_counter() < deadline:
+        await asyncio.sleep(0.01)
+    t0 = time.perf_counter()
+    config = await backend.get_config()
+    elapsed = time.perf_counter() - t0
+    gate.set()
+    status = await status_task
+    assert elapsed < 1.0
+    assert status['status'] == 'ok'
+    assert 'configured' in config
+
+
+@pytest.mark.asyncio
+async def test_get_emulator_status_runs_off_the_loop(backend):
+    started = threading.Event()
+    release = threading.Event()
+    calls = {'status': 0, 'refresh': 0}
+
+    class FakeRA:
+        def emulator_status(self):
+            calls['status'] += 1
+            started.set()
+            release.wait(timeout=5)
+            return {'installed': True, 'kind': 'native'}
+
+        def refresh_installation(self):
+            calls['refresh'] += 1
+            return {'installed': True, 'kind': 'native', 'refreshed': True}
+
+    backend._retroarch = FakeRA()
+    task = asyncio.create_task(backend.get_emulator_status())
+    deadline = time.perf_counter() + 2
+    while not started.is_set() and time.perf_counter() < deadline:
+        await asyncio.sleep(0.01)
+    t0 = time.perf_counter()
+    config = await backend.get_config()
+    elapsed = time.perf_counter() - t0
+    release.set()
+    result = await task
+    assert started.is_set()
+    assert elapsed < 1.0
+    assert result['success'] is True
+    assert result['installed'] is True
+    assert 'configured' in config
+    refreshed = await backend.get_emulator_status(True)
+    assert refreshed.get('refreshed') is True
+    assert calls == {'status': 1, 'refresh': 1}
+
+
+@pytest.mark.asyncio
+async def test_missing_interface_does_not_touch_the_filesystem(backend):
+    backend._retroarch = None
+    result = await backend.get_emulator_status()
+    assert result == {
+        'success': False,
+        'installed': False,
+        'message': 'RetroArch interface unavailable',
+    }

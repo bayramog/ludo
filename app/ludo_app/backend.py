@@ -2836,8 +2836,13 @@ class LudoBackend:
         reply. When the list hasn't changed since, it is left out and
         ``collections_unchanged`` is set, so the steady-state poll is a few
         hundred bytes instead of the whole list.
+
+        The builder is synchronous (RetroArch config probes, AutoSync
+        locks, pending-save counts). Run it off the event loop so a
+        lock wait cannot stall get_config or other RPCs on the desktop
+        backend's single asyncio loop.
         """
-        st = await self._service_status()
+        st = await asyncio.to_thread(self._service_status)
         if not isinstance(st, dict):
             return st
         if lite:
@@ -2851,7 +2856,7 @@ class LudoBackend:
                 st['collections_unchanged'] = True
         return st
 
-    async def _service_status(self):
+    def _service_status(self):
         try:
             if not (self._retry_thread and self._retry_thread.is_alive()):
                 return {
@@ -4504,6 +4509,10 @@ class LudoBackend:
 
     async def get_config(self):
         """Get current RomM configuration (never returns the raw password)."""
+        return await asyncio.to_thread(self._get_config)
+
+    def _get_config(self):
+        """Synchronous body of get_config(); safe to run off the event loop."""
         try:
             if not SYNC_CORE_AVAILABLE:
                 return {'configured': False, 'error': 'sync_core not available'}
@@ -5723,11 +5732,13 @@ class LudoBackend:
             if not ra:
                 return {'success': False, 'installed': False,
                         'message': 'RetroArch interface unavailable'}
-            loop = asyncio.get_event_loop()
-            # Detection touches the filesystem and may shell out to `flatpak
-            # info`, so keep it off the event loop.
-            status = await loop.run_in_executor(
-                None, ra.refresh_installation if refresh else ra.emulator_status)
+            # Detection touches the filesystem and may shell out to
+            # `flatpak info`. Cache hits are cheap; a refresh re-probes.
+            # Either way this stays off the event loop so it cannot
+            # stall get_config or the status poll on the desktop
+            # backend's single asyncio loop.
+            work = ra.refresh_installation if refresh else ra.emulator_status
+            status = await asyncio.to_thread(work)
             return {'success': True, **status}
         except Exception as e:
             logging.error(f"get_emulator_status error: {e}", exc_info=True)

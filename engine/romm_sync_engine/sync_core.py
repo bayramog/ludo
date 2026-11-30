@@ -7621,6 +7621,9 @@ class RetroArchInterface:
         # Cache for the libretro buildbot's downloadable-core listing (lazy).
         self._buildbot_index_cache = None
         self._buildbot_index_failed_at = None
+        # (cache_key, payload) for emulator_status(). Invalidated when
+        # discovery paths change or refresh_installation() runs.
+        self._emulator_status_cache = None
         self.retroarch_executable = None
         self.cores_dir = None
         self.save_dirs = {}
@@ -8318,16 +8321,43 @@ class RetroArchInterface:
         self._flatpak_installed_cache.clear()
         self._is_retrodeck_cache = None
         self._retrodeck_core_map_cache = None
+        self._emulator_status_cache = None
         self._resolve_installation()
         print(f"🔄 Emulator re-detected: {self.retroarch_executable or 'none'}")
         return self.emulator_status()
+
+    def _emulator_status_cache_key(self):
+        """Paths whose change must drop a cached emulator_status() payload."""
+        settings = getattr(self, 'settings', None)
+        get = settings.get if settings is not None else lambda *a, **k: ''
+        return (
+            self.retroarch_executable or '',
+            str(self.cores_dir or ''),
+            get('RetroArch', 'custom_path', '') or '',
+            get('Download', 'rom_directory', '') or '',
+            get('Download', 'save_directory', '') or '',
+            get('BIOS', 'custom_path', '') or '',
+        )
 
     def emulator_status(self):
         """One place that answers "what emulator do we have?" for the UI.
 
         Everything the frontend needs to render the emulator state, so it never
         has to infer it from an error string on a failed action.
+
+        Repeated polls (the Settings banner, the setup wizard) reuse a
+        cache keyed on the discovery paths. refresh_installation() and a
+        changed ROM/save/BIOS/emulator path drop it.
         """
+        key = self._emulator_status_cache_key()
+        cached = getattr(self, '_emulator_status_cache', None)
+        if cached and cached[0] == key:
+            return cached[1]
+        status = self._emulator_status_uncached()
+        self._emulator_status_cache = (key, status)
+        return status
+
+    def _emulator_status_uncached(self):
         cores = self.get_available_cores()
         kind = 'none'
         exe = self.retroarch_executable or ''
@@ -9502,19 +9532,34 @@ class RetroArchInterface:
         return {'key': key, 'name': spec['name'], 'executable': exe,
                 'installed': bool(exe)}
 
-    def standalone_emulators_status(self):
+    # Combined budget for every standalone executable probe in one
+    # emulator_status() call. A hung PATH/flatpak lookup must not stall the
+    # Settings banner or the shared desktop RPC loop behind it.
+    STANDALONE_PROBE_BUDGET = 2.5
+
+    def standalone_emulators_status(self, budget=None, finder=None):
         """Every standalone emulator Ludo knows about, and whether it's here.
 
         [{key, name, installed, executable, platforms}] — the UI uses the
         platform tokens to decide whether a given game is playable, so they
         travel with the entry rather than being duplicated in the frontend.
+
+        `budget` is a wall-clock cap in seconds for the whole scan. Probes
+        that do not start before it expires are reported as not installed
+        rather than blocking the caller.
         """
+        if budget is None:
+            budget = self.STANDALONE_PROBE_BUDGET
+        find = finder or find_standalone_executable
+        deadline = time.monotonic() + max(0.0, budget)
         out = []
         for key, spec in STANDALONE_EMULATORS.items():
-            try:
-                exe = find_standalone_executable(key, spec, self.settings)
-            except Exception:
-                exe = ''
+            exe = ''
+            if time.monotonic() < deadline:
+                try:
+                    exe = find(key, spec, self.settings)
+                except Exception:
+                    exe = ''
             out.append({'key': key, 'name': spec['name'],
                         'installed': bool(exe), 'executable': exe,
                         'platforms': list(spec['platforms'])})

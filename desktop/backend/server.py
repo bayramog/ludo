@@ -30,6 +30,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+# Packaged Windows launches may omit this directory from sys.path.
+_BACKEND_DIR = Path(__file__).resolve().parent
+if str(_BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_DIR))
+from rpc_timeout import wait_rpc_result, RPC_CALL_TIMEOUT
+
 _owner_stop = None
 if __name__ == "__main__" and os.name == "nt" and os.environ.pop("LUDO_OWNER_PIPE", None) == "1":
     # Embedded distributions can ignore PYTHONIOENCODING via their ._pth.
@@ -277,7 +283,7 @@ class Engine:
             if self._stopping or self.loop.is_closed():
                 raise RuntimeError('Ludo backend is stopping')
             fut = asyncio.run_coroutine_threadsafe(fn(*args), self.loop)
-        return fut.result()
+        return wait_rpc_result(fut, timeout=RPC_CALL_TIMEOUT, method=method)
 
     async def _shutdown(self):
         current = asyncio.current_task()
