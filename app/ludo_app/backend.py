@@ -1134,10 +1134,39 @@ class LudoBackend:
         self._platform_slug_to_name = {}
         self._syncing_steam_collections = set()
         logging.info("Ludo starting...")
+        t0 = time.perf_counter()
         self._start_sync()
+        logging.info("startup: sync managers ready in %.3fs", time.perf_counter() - t0)
         # After _start_sync: the settings manager it builds is what the prefs
         # are read from.
         self._apply_notification_prefs()
+        # A slow first status must not take the whole engine down. The
+        # desktop shell waits 60s for _main(); canceling that used to
+        # unload a running backend. Status can finish in the background.
+        if getattr(self._host, 'name', '') == 'desktop':
+            t1 = time.perf_counter()
+            try:
+                status = await asyncio.wait_for(
+                    self.get_service_status(),
+                    timeout=self._STARTUP_STATUS_TIMEOUT)
+                logging.info("startup: first status in %.3fs", time.perf_counter() - t1)
+                return status
+            except asyncio.TimeoutError:
+                logging.warning(
+                    "startup: first status exceeded %.1fs; engine stays up",
+                    self._STARTUP_STATUS_TIMEOUT)
+                return {
+                    'status': 'running',
+                    'connection': 'connecting',
+                    'message': 'Starting…',
+                    'pending_saves': 0,
+                    'save_activity': {'active': False, 'state': None,
+                                      'game': None, 'rom_id': None, 'games': 0},
+                    'details': {},
+                    'collections': [],
+                    'collection_count': 0,
+                    'actively_syncing_count': 0,
+                }
         return await self.get_service_status()
 
     async def _unload(self):
@@ -1162,6 +1191,7 @@ class LudoBackend:
                         "running threads cannot be forcibly killed", remaining, thread.is_alive())
 
     _RPC_DRAIN_TIMEOUT = 2.0
+    _STARTUP_STATUS_TIMEOUT = 8.0
 
     async def _run_rpc_io(self, function, *args):
         work = _RPCWork()
@@ -2789,11 +2819,15 @@ class LudoBackend:
         if cached and now - cached[0] < 5.0:
             return cached[1]
         n = 0
+        t0 = time.perf_counter()
         try:
             if self._auto_sync and hasattr(self._auto_sync, 'count_pending_saves'):
                 n = self._auto_sync.count_pending_saves()
         except Exception as e:
             logging.debug(f"_count_pending_saves failed: {e}")
+        dt = time.perf_counter() - t0
+        if dt >= 0.5:
+            logging.info("startup: count_pending_saves took %.3fs n=%s", dt, n)
         self._pending_saves_cache = (now, n)
         return n
 
@@ -5745,14 +5779,20 @@ class LudoBackend:
             # backend's single asyncio loop.
             work = ra.refresh_installation if refresh else ra.emulator_status
             def combined():
+                t0 = time.perf_counter()
                 self._bind_retrobat()
+                t1 = time.perf_counter()
                 status = work()
+                t2 = time.perf_counter()
                 inst = getattr(self, '_retrobat_installation', None)
                 if inst is not None:
                     from romm_sync_engine import retrobat_play as play
-                    status = {**status, 'retrobat': play.inventory(inst)}
+                    status = {**status, 'retrobat': play.inventory(inst, refresh=refresh)}
                     if status['retrobat'].get('launcher'):
                         status['installed'] = True
+                logging.info(
+                    "get_emulator_status: bind=%.3fs ra=%.3fs inventory=%.3fs refresh=%s",
+                    t1 - t0, t2 - t1, time.perf_counter() - t2, refresh)
                 return status
             status = await asyncio.to_thread(combined)
             return {'success': True, **status}
@@ -12580,7 +12620,10 @@ class LudoBackend:
         from romm_sync_engine import retrobat_play as play
         from romm_sync_engine.retrobat_launcher import RetroBatLauncher
 
+        t0 = time.perf_counter()
         root = play.discover_root(self._library_paths_for_retrobat())
+        logging.info("startup: retrobat discover_root in %.3fs root=%s",
+                     time.perf_counter() - t0, root)
         if root is None:
             # An explicit host root (LUDO_RETROBAT_ROOT / tests) still owns
             # Play; we just cannot auto-resolve es_systems yet. Do not drop
@@ -12592,7 +12635,9 @@ class LudoBackend:
             self._retrobat_installation = None
             return None
         try:
+            t1 = time.perf_counter()
             installation = play.bind_installation(root)
+            logging.info("startup: retrobat inspect in %.3fs", time.perf_counter() - t1)
         except Exception as exc:
             logging.warning('Could not bind RetroBat installation at %s: %s', root, exc)
             self._retrobat_launcher = None

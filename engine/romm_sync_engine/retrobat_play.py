@@ -266,8 +266,27 @@ def emulator_is_installed(installation: R.RetroBatInstallation, emulator: str) -
         return folder.is_dir()
 
 
-def inventory(installation: R.RetroBatInstallation) -> dict:
+_INVENTORY_CACHE: dict[tuple, dict] = {}
+
+
+def _inventory_cache_key(installation: R.RetroBatInstallation):
+    home = Path(installation.home)
+    systems = home / 'es_systems.cfg'
+    settings = home / 'es_settings.cfg'
+    def _mtime(path: Path) -> float:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
+    return (str(installation.root), _mtime(systems), _mtime(settings),
+            str(installation.paths.get('emulators', '')))
+
+
+def inventory(installation: R.RetroBatInstallation, *, refresh: bool = False) -> dict:
     """Cheap Ready-to-go / per-system status from es_systems + emulators\\."""
+    key = _inventory_cache_key(installation)
+    if not refresh and key in _INVENTORY_CACHE:
+        return _INVENTORY_CACHE[key]
     nodes = _system_nodes(installation)
     systems = []
     installed, missing = set(), set()
@@ -292,7 +311,7 @@ def inventory(installation: R.RetroBatInstallation) -> dict:
             'playable': present and name in HARDWARE_SYSTEMS
             and emulator in HARDWARE_EMULATORS,
         })
-    return {
+    result = {
         'root': installation.root,
         'version': installation.version,
         'launcher': Path(installation.launcher).is_file(),
@@ -303,6 +322,8 @@ def inventory(installation: R.RetroBatInstallation) -> dict:
         'emulators_missing': sorted(missing),
         'playable_systems': [s['name'] for s in systems if s['playable']],
     }
+    _INVENTORY_CACHE[key] = result
+    return result
 
 
 def system_is_playable(status: dict, slug=None, system=None) -> bool | None:
@@ -344,9 +365,10 @@ def should_skip_save_scan(path: Path, saves_root: Path) -> bool:
         return False
     top = rel.parts[0].lower()
     policy = save_sync_policy(top, top)
-    if policy == 'shared-container':
+    # Only simple per-file systems are safe to walk. Unknown trees (MAME NVRAM,
+    # etc.) and shared containers stay out of bulk discovery.
+    if policy != 'simple-files':
         return True
-    # Immediate child named after a shared emulator (saves/psx/duckstation)
     if any(part.lower() in SHARED_CONTAINER_EMULATORS for part in rel.parts):
         return True
     return False
@@ -364,3 +386,13 @@ def apply_save_roots(interface, installation: R.RetroBatInstallation) -> None:
         'retrobat': {'saves': saves, 'states': saves}
     }
     interface._retrobat_saves_root = saves
+    # Recursive watchers and bulk scans must not enter NAND/memcard/unknown
+    # trees. Only existing simple-file system folders are watched.
+    watch = []
+    try:
+        for child in saves.iterdir():
+            if child.is_dir() and save_sync_policy(child.name, child.name) == 'simple-files':
+                watch.append(child)
+    except OSError:
+        watch = []
+    interface._save_watch_dirs = watch

@@ -12461,10 +12461,30 @@ class RetroArchInterface:
                 # Bounded rather than unlimited: the depth that exists is small
                 # and known, while an unbounded walk would follow a save folder
                 # someone pointed at a whole drive.
-                directories_to_scan = self._save_scan_dirs(directory)
-                
                 root_real = directory.resolve()
                 skip_root = getattr(self, '_retrobat_saves_root', None)
+                if skip_root is not None:
+                    from .retrobat_play import should_skip_save_scan
+                    try:
+                        same_root = root_real == Path(skip_root).resolve()
+                    except OSError:
+                        same_root = False
+                    if same_root:
+                        # Do not walk shared/unknown trees at all (MAME NVRAM,
+                        # NAND, memcards). Only simple per-file system folders.
+                        directories_to_scan = [directory]
+                        try:
+                            children = sorted(c for c in directory.iterdir() if c.is_dir())
+                        except OSError:
+                            children = []
+                        for child in children:
+                            if should_skip_save_scan(child, skip_root):
+                                continue
+                            directories_to_scan.extend(self._save_scan_dirs(child))
+                    else:
+                        directories_to_scan = self._save_scan_dirs(directory)
+                else:
+                    directories_to_scan = self._save_scan_dirs(directory)
                 for scan_dir in directories_to_scan:
                     if skip_root is not None:
                         from .retrobat_play import should_skip_save_scan
@@ -13645,11 +13665,22 @@ class AutoSyncManager:
         self.startup_grace_period = 5
 
         self.observer = Observer()
-        
-        for save_type, directory in self.retroarch.save_dirs.items():
-            # Create directory if it doesn't exist
+
+        watch = list(getattr(self.retroarch, '_save_watch_dirs', None) or [])
+        if watch:
+            targets = [('saves', path) for path in watch]
+        else:
+            targets = list(self.retroarch.save_dirs.items())
+
+        for save_type, directory in targets:
+            directory = Path(directory)
+            # Create directory if it doesn't exist (legacy RetroArch layouts).
+            # Never create new folders under a RetroBat installation.
             try:
-                directory.mkdir(parents=True, exist_ok=True)
+                if not getattr(self.retroarch, '_retrobat_saves_root', None):
+                    directory.mkdir(parents=True, exist_ok=True)
+                if not directory.is_dir():
+                    continue
                 handler = SaveFileHandler(self.on_save_file_changed, save_type)
                 self.observer.schedule(handler, str(directory), recursive=True)
                 self.log(f"📁 Monitoring {save_type}: {directory}")

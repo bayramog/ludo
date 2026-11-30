@@ -150,7 +150,42 @@ class RetroBatPlayTests(unittest.TestCase):
         self.assertTrue(P.should_skip_save_scan(saves / 'gamecube', saves))
         self.assertTrue(P.should_skip_save_scan(saves / 'switch', saves))
         self.assertFalse(P.should_skip_save_scan(saves / 'gb', saves))
+        (saves / 'mame').mkdir(exist_ok=True)
+        self.assertTrue(P.should_skip_save_scan(saves / 'mame', saves))
         self.assertEqual(P.simple_save_dir(self.inst, 'gb'), saves / 'gb')
+
+    def test_apply_save_roots_watches_only_simple_file_systems(self):
+        (Path(self.inst.paths['saves']) / 'mame').mkdir(exist_ok=True)
+        class Interface:
+            pass
+        iface = Interface()
+        P.apply_save_roots(iface, self.inst)
+        names = {path.name for path in iface._save_watch_dirs}
+        self.assertEqual(names, {'gb', 'snes'})
+        self.assertEqual(iface._retrobat_saves_root, Path(self.inst.paths['saves']))
+
+    def test_get_save_files_does_not_descend_into_skipped_trees(self):
+        saves = Path(self.inst.paths['saves'])
+        (saves / 'mame' / 'nvram').mkdir(parents=True, exist_ok=True)
+        (saves / 'mame' / 'nvram' / 'deep.srm').write_bytes(b'NO')
+        (saves / 'gb' / 'Tetris.srm').write_bytes(b'SAVE')
+        from romm_sync_engine.sync_core import RetroArchInterface
+        iface = RetroArchInterface.__new__(RetroArchInterface)
+        iface.save_dirs = {}
+        iface._effective_save_roots = {}
+        P.apply_save_roots(iface, self.inst)
+        walked = []
+        original = iface._save_scan_dirs.__func__
+        def wrapped(cls, root):
+            walked.append(Path(root))
+            return original(cls, root)
+        iface._save_scan_dirs = wrapped.__get__(iface, RetroArchInterface)
+        files = iface.get_save_files() or {}
+        names = [entry['name'] for entry in files.get('saves', [])]
+        self.assertIn('Tetris.srm', names)
+        self.assertNotIn('deep.srm', names)
+        self.assertTrue(any(path.name == 'gb' or 'gb' in path.parts for path in walked))
+        self.assertFalse(any('mame' in path.parts for path in walked))
 
 
 if __name__ == '__main__':

@@ -206,6 +206,7 @@
       "test_settings_persistence.py",
       "test_snapshot_file_ids.py",
       "test_snapshot_seed.py",
+      "test_startup_status_timeout.py",
       "test_switch_add_ons.py",
       "test_switch_bios_inventory.py",
       "test_token_bound_device.py",
