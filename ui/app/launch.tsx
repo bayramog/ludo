@@ -11,7 +11,7 @@ import { V2 } from "./theme";
 import { FaChevronRight, FaCog, FaPlay, FaPuzzlePiece, FaDownload, FaSync, FaTimes} from "react-icons/fa";
 import { UserMenuRow, MODAL_SCRIM_INSET} from "./kit";
 import { _broadcastLibRefresh } from "./events";
-import { EmuStatus, loadEmulatorStatus, standaloneFor } from "./emulator";
+import { EmuStatus, loadEmulatorStatus, retrobatSystemFor, standaloneFor } from "./emulator";
 import { invalidateStateThumbs } from "./tiles";
 // Starting a game, and the one thing that differs between the two shells.
 //
@@ -487,11 +487,14 @@ export function offerCoreInstall(r: any, retry: () => void): boolean {
   return true;
 }
 
-// True when this game can't be launched: no RetroArch, and no standalone
-// emulator that covers its platform either.
+// True when this game can't be launched. A bound RetroBat installation
+// answers per system from its inventory. Otherwise RetroArch or a
+// standalone emulator (Eden/Cemu) must be present.
 export function cannotLaunch(status: EmuStatus | null,
                       platform?: string | null, slug?: string | null): boolean {
   if (status == null) return false;
+  const retrobat = retrobatSystemFor(status, platform, slug);
+  if (retrobat) return !retrobat.playable;
   const alt = standaloneFor(status, platform, slug);
   if (alt) return !alt.installed;   // its platform never uses a core
   return !status.installed;

@@ -30,6 +30,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+# Packaged Windows launches may omit this directory from sys.path.
+_BACKEND_DIR = Path(__file__).resolve().parent
+if str(_BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(_BACKEND_DIR))
+from rpc_timeout import wait_rpc_result, RPC_CALL_TIMEOUT
+
 _owner_stop = None
 if __name__ == "__main__" and os.name == "nt" and os.environ.pop("LUDO_OWNER_PIPE", None) == "1":
     # Embedded distributions can ignore PYTHONIOENCODING via their ._pth.
@@ -244,27 +250,55 @@ class Engine:
             self._ready.set()
 
     def start(self, timeout=60):
-        self._thread.start()
-        if not self._ready.wait(timeout):
-            # Synchronous startup work can finish before queued cancellation runs.
-            self._startup_cancelled.set()
-            def cancel_startup():
-                if self._ready.is_set():
-                    self.loop.stop()
-                elif self._startup_task is not None:
-                    self._startup_task.cancel()
+        import faulthandler
+        import time
+        t0 = time.perf_counter()
+        logging.info("engine start: waiting up to %ss for _main", timeout)
+        trace_file = None
+        try:
+            local = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_STATE_HOME")
+            if local:
+                path = Path(local) / "ludo" / "startup-traceback.log"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                trace_file = open(path, "w", encoding="utf-8")
+                faulthandler.dump_traceback_later(20, repeat=True, file=trace_file)
+            else:
+                faulthandler.dump_traceback_later(20, repeat=True)
+        except OSError:
+            logging.debug("could not arm startup traceback dump", exc_info=True)
+        try:
+            self._thread.start()
+            if not self._ready.wait(timeout):
+                # Synchronous startup work can finish before queued cancellation runs.
+                self._startup_cancelled.set()
+                def cancel_startup():
+                    if self._ready.is_set():
+                        self.loop.stop()
+                    elif self._startup_task is not None:
+                        self._startup_task.cancel()
+                try:
+                    self.loop.call_soon_threadsafe(cancel_startup)
+                except RuntimeError:
+                    if not self.loop.is_closed():
+                        raise
+                self._thread.join(timeout=3)
+                if self._thread.is_alive():
+                    logging.warning("Desktop engine startup thread did not stop after cancellation")
+                raise RuntimeError("engine _main() did not complete in time")
+            if self._startup_error is not None:
+                self._thread.join(timeout=1)
+                raise RuntimeError("engine startup failed") from self._startup_error
+            logging.info("engine start: ready in %.3fs", time.perf_counter() - t0)
+        finally:
             try:
-                self.loop.call_soon_threadsafe(cancel_startup)
-            except RuntimeError:
-                if not self.loop.is_closed():
-                    raise
-            self._thread.join(timeout=3)
-            if self._thread.is_alive():
-                logging.warning("Desktop engine startup thread did not stop after cancellation")
-            raise RuntimeError("engine _main() did not complete in time")
-        if self._startup_error is not None:
-            self._thread.join(timeout=1)
-            raise RuntimeError("engine startup failed") from self._startup_error
+                faulthandler.cancel_dump_traceback_later()
+            except Exception:
+                pass
+            if trace_file is not None:
+                try:
+                    trace_file.close()
+                except OSError:
+                    pass
 
     def call(self, method: str, args: list):
         fn = getattr(self.plugin, method, None)
@@ -277,7 +311,7 @@ class Engine:
             if self._stopping or self.loop.is_closed():
                 raise RuntimeError('Ludo backend is stopping')
             fut = asyncio.run_coroutine_threadsafe(fn(*args), self.loop)
-        return fut.result()
+        return wait_rpc_result(fut, timeout=RPC_CALL_TIMEOUT, method=method)
 
     async def _shutdown(self):
         current = asyncio.current_task()

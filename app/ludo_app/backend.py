@@ -1086,7 +1086,20 @@ class LudoBackend:
         from romm_sync_engine.retrobat_launcher import RetroBatLauncher
         self._retrobat_launcher = (RetroBatLauncher(self._host.retrobat_root)
                                    if self._host.retrobat_root is not None else None)
+        self._retrobat_installation = None
         self._rpc_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix='ludo-rpc')
+        # Heavy RetroBat inventory / emulator detection. Isolated from the
+        # default asyncio executor so a hung parse cannot starve get_config.
+        self._emu_work_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ludo-emu')
+        self._emu_status_cache = None
+        self._emu_status_future = None
+        self._emu_status_guard = threading.Lock()
+        # Save scans and get_service_status. Isolated from the default
+        # asyncio executor so a slow SD walk cannot starve get_config.
+        self._io_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ludo-io')
+        self._service_status_future = None
+        self._service_status_guard = threading.Lock()
+        self._pending_saves_lock = threading.Lock()
         self._rpc_jobs = {}
         self._rpc_jobs_lock = threading.RLock()
         self._rpc_closed = False
@@ -1133,10 +1146,39 @@ class LudoBackend:
         self._platform_slug_to_name = {}
         self._syncing_steam_collections = set()
         logging.info("Ludo starting...")
+        t0 = time.perf_counter()
         self._start_sync()
+        logging.info("startup: sync managers ready in %.3fs", time.perf_counter() - t0)
         # After _start_sync: the settings manager it builds is what the prefs
         # are read from.
         self._apply_notification_prefs()
+        # A slow first status must not take the whole engine down. The
+        # desktop shell waits 60s for _main(); canceling that used to
+        # unload a running backend. Status can finish in the background.
+        if getattr(self._host, 'name', '') == 'desktop':
+            t1 = time.perf_counter()
+            try:
+                status = await asyncio.wait_for(
+                    self.get_service_status(),
+                    timeout=self._STARTUP_STATUS_TIMEOUT)
+                logging.info("startup: first status in %.3fs", time.perf_counter() - t1)
+                return status
+            except asyncio.TimeoutError:
+                logging.warning(
+                    "startup: first status exceeded %.1fs; engine stays up",
+                    self._STARTUP_STATUS_TIMEOUT)
+                return {
+                    'status': 'running',
+                    'connection': 'connecting',
+                    'message': 'Starting…',
+                    'pending_saves': 0,
+                    'save_activity': {'active': False, 'state': None,
+                                      'game': None, 'rom_id': None, 'games': 0},
+                    'details': {},
+                    'collections': [],
+                    'collection_count': 0,
+                    'actively_syncing_count': 0,
+                }
         return await self.get_service_status()
 
     async def _unload(self):
@@ -1150,6 +1192,8 @@ class LudoBackend:
         thread = threading.Thread(target=stop, name='ludo-stop-sync', daemon=True)
         thread.start()
         self._rpc_executor.shutdown(wait=False, cancel_futures=True)
+        self._emu_work_executor.shutdown(wait=False, cancel_futures=True)
+        self._io_executor.shutdown(wait=False, cancel_futures=True)
         deadline = asyncio.get_running_loop().time() + self._RPC_DRAIN_TIMEOUT
         while asyncio.get_running_loop().time() < deadline:
             with self._rpc_jobs_lock:
@@ -1161,6 +1205,27 @@ class LudoBackend:
                         "running threads cannot be forcibly killed", remaining, thread.is_alive())
 
     _RPC_DRAIN_TIMEOUT = 2.0
+    _STARTUP_STATUS_TIMEOUT = 8.0
+    _EMULATOR_STATUS_TIMEOUT = 8.0
+
+    @staticmethod
+    def _run_timed(fn, timeout, name):
+        """Run fn in a throwaway thread; never occupy the default executor."""
+        box = {}
+        def run():
+            try:
+                box['ok'] = fn()
+            except Exception as exc:
+                box['err'] = exc
+        worker = threading.Thread(target=run, name=f'{name}-work', daemon=True)
+        worker.start()
+        worker.join(timeout)
+        if worker.is_alive():
+            raise TimeoutError(f'{name} did not finish within {timeout}s')
+        if 'err' in box:
+            raise box['err']
+        return box['ok']
+
 
     async def _run_rpc_io(self, function, *args):
         work = _RPCWork()
@@ -1295,6 +1360,7 @@ class LudoBackend:
 
         self._settings = SettingsManager()
         self._retroarch = RetroArchInterface()
+        self._bind_retrobat()
         self._steam_manager = SteamShortcutManager(
             retroarch_interface=self._retroarch,
             settings=self._settings,
@@ -2780,19 +2846,29 @@ class LudoBackend:
         Drives the offline sync-queue indicator ("N saves waiting to sync").
         Best-effort: 0 when auto-sync isn't up or anything goes wrong.
         """
-        # Walks every save and state folder on disk; the status poll asks every
-        # 1.5-2s, so reuse the answer for a few seconds.
+        # The on-disk inventory is cached until a watcher dirties it;
+        # this short TTL only avoids recounting a warm cache.
         now = time.monotonic()
-        cached = getattr(self, '_pending_saves_cache', None)
-        if cached and now - cached[0] < 5.0:
-            return cached[1]
+        dirty = False
+        ra = getattr(self, '_retroarch', None)
+        if ra is not None:
+            dirty = bool(getattr(ra, '_save_files_dirty', False))
+        with self._pending_saves_lock:
+            cached = getattr(self, '_pending_saves_cache', None)
+            if cached and not dirty and now - cached[0] < 5.0:
+                return cached[1]
         n = 0
+        t0 = time.perf_counter()
         try:
             if self._auto_sync and hasattr(self._auto_sync, 'count_pending_saves'):
                 n = self._auto_sync.count_pending_saves()
         except Exception as e:
             logging.debug(f"_count_pending_saves failed: {e}")
-        self._pending_saves_cache = (now, n)
+        dt = time.perf_counter() - t0
+        if dt >= 0.5:
+            logging.info("startup: count_pending_saves took %.3fs n=%s", dt, n)
+        with self._pending_saves_lock:
+            self._pending_saves_cache = (time.monotonic(), n)
         return n
 
     def _save_activity(self):
@@ -2836,8 +2912,20 @@ class LudoBackend:
         reply. When the list hasn't changed since, it is left out and
         ``collections_unchanged`` is set, so the steady-state poll is a few
         hundred bytes instead of the whole list.
+
+        The builder is synchronous (RetroArch config probes, AutoSync
+        locks, pending-save counts). Run it on the dedicated I/O
+        executor, never the default asyncio pool: a slow save walk
+        must not starve get_config. Overlapping polls share one run.
         """
-        st = await self._service_status()
+        with self._service_status_guard:
+            fut = self._service_status_future
+            if fut is not None and not fut.done():
+                inflight = fut
+            else:
+                inflight = self._io_executor.submit(self._service_status)
+                self._service_status_future = inflight
+        st = await asyncio.shield(asyncio.wrap_future(inflight))
         if not isinstance(st, dict):
             return st
         if lite:
@@ -2851,7 +2939,7 @@ class LudoBackend:
                 st['collections_unchanged'] = True
         return st
 
-    async def _service_status(self):
+    def _service_status(self):
         try:
             if not (self._retry_thread and self._retry_thread.is_alive()):
                 return {
@@ -2941,21 +3029,24 @@ class LudoBackend:
             # Auto-enable RetroArch settings if disabled (Option B: always-on approach)
             if self._retroarch:
                 try:
-                    network_ok, _ = self._retroarch.check_network_commands_config()
-                    if not network_ok:
-                        # Only claim it when it worked: this fails by design
-                        # until RetroArch has written a retroarch.cfg, and the
-                        # log said "Auto-enabled" on every poll regardless,
-                        # which hid the fact that it never took. Launches carry
-                        # the setting themselves via --appendconfig anyway.
-                        ok, why = self._retroarch.enable_retroarch_setting('network_commands')
-                        logging.info("Auto-enabled network commands" if ok
-                                     else f"Network commands not enabled yet: {why}")
-
-                    thumbnail_ok, _ = self._retroarch.check_savestate_thumbnail_config()
-                    if not thumbnail_ok:
-                        self._retroarch.enable_retroarch_setting('savestate_thumbnails')
-                        logging.info("Auto-enabled save state thumbnails")
+                    # RetroBat's emulatorLauncher owns retroarch.cfg per
+                    # launch. Do not rewrite the last-session paths or
+                    # settings under the selected installation.
+                    if getattr(self, '_retrobat_installation', None) is None:
+                        network_ok, _ = self._retroarch.check_network_commands_config()
+                        if not network_ok:
+                            # Only claim it when it worked: this fails by design
+                            # until RetroArch has written a retroarch.cfg, and the
+                            # log said "Auto-enabled" on every poll regardless,
+                            # which hid the fact that it never took. Launches carry
+                            # the setting themselves via --appendconfig anyway.
+                            ok, why = self._retroarch.enable_retroarch_setting('network_commands')
+                            logging.info("Auto-enabled network commands" if ok
+                                         else f"Network commands not enabled yet: {why}")
+                        thumbnail_ok, _ = self._retroarch.check_savestate_thumbnail_config()
+                        if not thumbnail_ok:
+                            self._retroarch.enable_retroarch_setting('savestate_thumbnails')
+                            logging.info("Auto-enabled save state thumbnails")
                 except Exception as e:
                     logging.debug(f"Auto-enable settings error: {e}")
 
@@ -4504,6 +4595,10 @@ class LudoBackend:
 
     async def get_config(self):
         """Get current RomM configuration (never returns the raw password)."""
+        return await asyncio.to_thread(self._get_config)
+
+    def _get_config(self):
+        """Synchronous body of get_config(); safe to run off the event loop."""
         try:
             if not SYNC_CORE_AVAILABLE:
                 return {'configured': False, 'error': 'sync_core not available'}
@@ -4682,6 +4777,7 @@ class LudoBackend:
                 return {'success': True, 'changed': []}
 
             logging.info(f"Library paths changed: {changed}")   # set() persists
+            self._bind_retrobat()
             # Save/state watchers were bound to the old directories, and cores /
             # BIOS discovery ran against the old emulator path — the same restart
             # save_config and repair_emulator_paths do after touching these.
@@ -5709,6 +5805,44 @@ class LudoBackend:
             logging.warning(f"_maybe_decompress_switch error: {e}")
             return path
 
+    def _emulator_status_combined(self, refresh: bool = False):
+        """Assemble emulator + RetroBat inventory. Runs on the emu executor."""
+        ra = self._retroarch
+        work = ra.refresh_installation if refresh else ra.emulator_status
+        t0 = time.perf_counter()
+        self._bind_retrobat(force=refresh)
+        t1 = time.perf_counter()
+        status = work()
+        t2 = time.perf_counter()
+        inst = getattr(self, '_retrobat_installation', None)
+        if inst is not None:
+            from romm_sync_engine import retrobat_play as play
+            status = {**status, 'retrobat': play.inventory(
+                inst, refresh=refresh, timeout=self._EMULATOR_STATUS_TIMEOUT)}
+            if status['retrobat'].get('launcher'):
+                status['installed'] = True
+        logging.info(
+            "get_emulator_status: bind=%.3fs ra=%.3fs inventory=%.3fs refresh=%s",
+            t1 - t0, t2 - t1, time.perf_counter() - t2, refresh)
+        with self._emu_status_guard:
+            self._emu_status_cache = status
+        return status
+
+    def _schedule_inventory_prewarm(self):
+        inst = getattr(self, '_retrobat_installation', None)
+        if inst is None:
+            return
+        from romm_sync_engine import retrobat_play as play
+        root_key = os.path.normcase(str(inst.root))
+        with play._INVENTORY_LOCK:
+            packed = play._INVENTORY_BY_ROOT.get(root_key)
+        if packed:
+            return
+        try:
+            self._emu_work_executor.submit(play.inventory, inst)
+        except RuntimeError:
+            pass
+
     async def get_emulator_status(self, refresh: bool = False):
         """What emulator Ludo will use, and whether anything about it is broken.
 
@@ -5723,12 +5857,37 @@ class LudoBackend:
             if not ra:
                 return {'success': False, 'installed': False,
                         'message': 'RetroArch interface unavailable'}
-            loop = asyncio.get_event_loop()
-            # Detection touches the filesystem and may shell out to `flatpak
-            # info`, so keep it off the event loop.
-            status = await loop.run_in_executor(
-                None, ra.refresh_installation if refresh else ra.emulator_status)
-            return {'success': True, **status}
+            # Cache / single-flight on the dedicated emu executor. Never
+            # occupy the default asyncio executor: get_config is
+            # asyncio.to_thread and must stay responsive.
+            with self._emu_status_guard:
+                cached = self._emu_status_cache
+                fut = self._emu_status_future
+                if (not refresh and cached is not None
+                        and (fut is None or fut.done())):
+                    return {'success': True, **cached}
+                if (fut is not None and not fut.done() and not refresh):
+                    inflight = fut
+                else:
+                    inflight = self._emu_work_executor.submit(
+                        self._emulator_status_combined, refresh)
+                    self._emu_status_future = inflight
+            try:
+                status = await asyncio.wait_for(
+                    asyncio.shield(asyncio.wrap_future(inflight)),
+                    timeout=self._EMULATOR_STATUS_TIMEOUT)
+                return {'success': True, **status}
+            except TimeoutError:
+                logging.warning(
+                    "get_emulator_status did not finish within %ss",
+                    self._EMULATOR_STATUS_TIMEOUT)
+                with self._emu_status_guard:
+                    cached = self._emu_status_cache
+                if cached is not None:
+                    return {'success': True, **cached}
+                return {'success': False, 'installed': False,
+                        'message': (f'get_emulator_status did not finish '
+                                    f'within {self._EMULATOR_STATUS_TIMEOUT}s')}
         except Exception as e:
             logging.error(f"get_emulator_status error: {e}", exc_info=True)
             return {'success': False, 'installed': False, 'message': str(e)}
@@ -12523,6 +12682,82 @@ class LudoBackend:
             logging.warning(f"could not resolve a state to resume: {e}")
             return None
 
+
+    def _library_paths_for_retrobat(self):
+        settings = getattr(self, '_settings', None)
+        get = settings.get if settings is not None else lambda *a, **k: ''
+        return [
+            get('Download', 'rom_directory', '') or '',
+            get('Download', 'save_directory', '') or '',
+            get('BIOS', 'custom_path', '') or '',
+            str(self._host.retrobat_root) if getattr(self._host, 'retrobat_root', None) else '',
+        ]
+
+    def _retrobat_gameinfo_dir(self):
+        try:
+            from romm_sync_engine import paths as _paths
+            base = Path(_paths.machine_dir()) / 'retrobat-gameinfo'
+        except Exception:
+            base = Path(getattr(self._host, 'download_dir', '.') or '.') / 'retrobat-gameinfo'
+        return base
+
+    def _bind_retrobat(self, force: bool = False):
+        """Bind the selected/discovered RetroBat root for Play, status and saves.
+
+        Does not require LUDO_RETROBAT_ROOT. A missing or ambiguous root
+        leaves the existing RetroArch launcher in place. Once a root is
+        bound, Play never falls back to launching retroarch.exe directly.
+        A later status poll must not re-discover or re-inspect: those
+        SD-card walks ate the status budget and left inventory unbuilt.
+        """
+        from dataclasses import replace
+        from romm_sync_engine import retrobat_play as play
+        from romm_sync_engine.retrobat_launcher import RetroBatLauncher
+
+        if not force:
+            inst = getattr(self, '_retrobat_installation', None)
+            if inst is not None and getattr(self, '_retrobat_launcher', None) is not None:
+                self._schedule_inventory_prewarm()
+                return inst
+
+        t0 = time.perf_counter()
+        root = play.discover_root(self._library_paths_for_retrobat())
+        logging.info("startup: retrobat discover_root in %.3fs root=%s",
+                     time.perf_counter() - t0, root)
+        if root is None:
+            # An explicit host root (LUDO_RETROBAT_ROOT / tests) still owns
+            # Play; we just cannot auto-resolve es_systems yet. Do not drop
+            # that launcher and silently fall back to retroarch.exe.
+            if getattr(self._host, 'retrobat_root', None) is not None:
+                self._retrobat_installation = None
+                return None
+            self._retrobat_launcher = None
+            self._retrobat_installation = None
+            return None
+        try:
+            t1 = time.perf_counter()
+            installation = play.bind_installation(root)
+            logging.info("startup: retrobat inspect in %.3fs", time.perf_counter() - t1)
+        except Exception as exc:
+            logging.warning('Could not bind RetroBat installation at %s: %s', root, exc)
+            self._retrobat_launcher = None
+            self._retrobat_installation = None
+            return None
+        same = (
+            self._retrobat_installation is not None
+            and os.path.normcase(str(self._retrobat_installation.root))
+            == os.path.normcase(str(installation.root))
+            and self._retrobat_launcher is not None
+        )
+        self._retrobat_installation = installation
+        self._host = replace(self._host, retrobat_root=Path(installation.root))
+        if not same:
+            self._retrobat_launcher = RetroBatLauncher(Path(installation.root))
+        if self._retroarch is not None:
+            play.apply_save_roots(self._retroarch, installation)
+        self._schedule_inventory_prewarm()
+        return installation
+
     async def launch_game(self, rom_id: int, disc: str = None, sibling_rom_id: int = None,
                           resume: bool = False, retrobat_context: dict = None):
         """Launch a downloaded game in RetroArch (A button on a downloaded card).
@@ -12607,7 +12842,8 @@ class LudoBackend:
                     pass
             if not g or not g.get('is_downloaded') or not g.get('local_path'):
                 return {'success': False, 'message': 'Game not downloaded'}
-            if self._host.retrobat_root is not None:
+            self._bind_retrobat()
+            if self._retrobat_launcher is not None:
                 return await self._launch_retrobat_game(
                     g, retrobat_context, disc=disc, resume=resume)
             if retrobat_context is not None:
@@ -12722,7 +12958,16 @@ class LudoBackend:
         if resume:
             return {'success': False, 'message': 'RetroBat state resume is not implemented; use normal Play'}
         def launch(work):
-            context = LaunchContext.from_dict(data)
+            if data is None:
+                from romm_sync_engine import retrobat_play as play
+                if self._retrobat_installation is None:
+                    raise ValueError('RetroBat needs a resolved frontend launch context')
+                context = play.build_launch_context(
+                    self._retrobat_installation, game['local_path'],
+                    self._platform_slug_for(game),
+                    gameinfo_dir=self._retrobat_gameinfo_dir())
+            else:
+                context = LaunchContext.from_dict(data)
             local = Path(game['local_path']).resolve(strict=True)
             rom = Path(context.rom)
             if not rom.is_absolute():
