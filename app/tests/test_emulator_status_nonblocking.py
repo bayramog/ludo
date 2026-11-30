@@ -98,3 +98,93 @@ async def test_missing_interface_does_not_touch_the_filesystem(backend):
         'installed': False,
         'message': 'RetroArch interface unavailable',
     }
+
+
+@pytest.mark.asyncio
+async def test_overlapping_status_is_single_flight_and_does_not_starve_config(backend):
+    started = threading.Event()
+    release = threading.Event()
+    calls = {'n': 0}
+
+    class FakeRA:
+        def emulator_status(self):
+            calls['n'] += 1
+            started.set()
+            release.wait(timeout=5)
+            return {'installed': True, 'kind': 'native'}
+
+        def refresh_installation(self):
+            return {'installed': True, 'kind': 'native', 'refreshed': True}
+
+    backend._retroarch = FakeRA()
+    tasks = [asyncio.create_task(backend.get_emulator_status()) for _ in range(3)]
+    deadline = time.perf_counter() + 2
+    while not started.is_set() and time.perf_counter() < deadline:
+        await asyncio.sleep(0.01)
+    t0 = time.perf_counter()
+    config = await backend.get_config()
+    elapsed = time.perf_counter() - t0
+    release.set()
+    results = await asyncio.gather(*tasks)
+    assert started.is_set()
+    assert elapsed < 1.0
+    assert 'configured' in config
+    assert all(row['success'] is True for row in results)
+    assert calls['n'] == 1
+
+
+@pytest.mark.asyncio
+async def test_cached_status_skips_a_second_bind(backend):
+    binds = {'n': 0}
+    original = backend._bind_retrobat
+
+    def counted(force=False):
+        binds['n'] += 1
+        return original(force=force)
+
+    backend._bind_retrobat = counted
+
+    class FakeRA:
+        def emulator_status(self):
+            return {'installed': True, 'kind': 'native'}
+
+        def refresh_installation(self):
+            return {'installed': True, 'kind': 'native', 'refreshed': True}
+
+    backend._retroarch = FakeRA()
+    first = await backend.get_emulator_status()
+    assert first['success'] is True
+    after_first = binds['n']
+    assert after_first >= 1
+    second = await backend.get_emulator_status()
+    assert second['success'] is True
+    assert binds['n'] == after_first
+
+
+@pytest.mark.asyncio
+async def test_hung_status_times_out_without_blocking_get_config(backend):
+    backend._EMULATOR_STATUS_TIMEOUT = 0.2
+    release = threading.Event()
+
+    class FakeRA:
+        def emulator_status(self):
+            release.wait(timeout=5)
+            return {'installed': True, 'kind': 'native'}
+
+        def refresh_installation(self):
+            return {'installed': True, 'kind': 'native'}
+
+    backend._retroarch = FakeRA()
+    try:
+        status_task = asyncio.create_task(backend.get_emulator_status())
+        await asyncio.sleep(0.05)
+        t0 = time.perf_counter()
+        config = await backend.get_config()
+        assert time.perf_counter() - t0 < 1.0
+        assert 'configured' in config
+        status = await status_task
+        assert status['success'] is False
+        assert 'did not finish' in status['message']
+    finally:
+        release.set()
+

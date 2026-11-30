@@ -217,7 +217,9 @@ def _volume_identity(path: Path) -> str:
 
 def _xml(path: Path, tag: str) -> ET.Element:
     try:
-        root = ET.parse(path).getroot()
+        # Read then parse in memory so a slow or locked path (SD card,
+        # Defender) cannot pin an open handle inside ElementTree.parse.
+        root = ET.fromstring(Path(path).read_bytes())
     except (OSError, ET.ParseError, UnicodeError, LookupError) as exc:
         raise RetroBatError(f"Cannot read {path}: {exc}") from exc
     if root.tag != tag:

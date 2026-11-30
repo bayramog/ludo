@@ -1,5 +1,7 @@
 """Play-context, inventory, and save-policy helpers for a RetroBat root."""
 import os
+import threading
+import time
 import sys
 import tempfile
 import unittest
@@ -196,10 +198,85 @@ class RetroBatPlayTests(unittest.TestCase):
             return original(path)
         with mock.patch.object(R, '_settings', wrapped):
             P._INVENTORY_CACHE.clear()
+            P._INVENTORY_BY_ROOT.clear()
             P.inventory(self.inst, refresh=True)
             P.inventory(self.inst, refresh=True)
         self.assertEqual(calls['n'], 2)
 
+    def test_inventory_single_flight_and_lock_released_during_build(self):
+        started = threading.Event()
+        release = threading.Event()
+        calls = {'n': 0}
+        original = P._inventory_uncached
+
+        def slow(installation, key):
+            calls['n'] += 1
+            started.set()
+            release.wait(timeout=5)
+            return original(installation, key)
+
+        P._INVENTORY_CACHE.clear()
+        P._INVENTORY_BY_ROOT.clear()
+        P._INVENTORY_FLIGHT = None
+        results = []
+        errors = []
+
+        def worker():
+            try:
+                results.append(P.inventory(self.inst))
+            except Exception as exc:
+                errors.append(exc)
+
+        with mock.patch.object(P, '_inventory_uncached', slow):
+            threads = [threading.Thread(target=worker) for _ in range(3)]
+            for thread in threads:
+                thread.start()
+            self.assertTrue(started.wait(2))
+            time.sleep(0.05)
+            self.assertEqual(calls['n'], 1)
+            self.assertTrue(P._INVENTORY_LOCK.acquire(timeout=0.2))
+            P._INVENTORY_LOCK.release()
+            release.set()
+            for thread in threads:
+                thread.join(5)
+                self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 3)
+        self.assertTrue(all(row['launcher'] for row in results))
+
+    def test_inventory_waiter_times_out_without_a_second_build(self):
+        started = threading.Event()
+        release = threading.Event()
+        calls = {'n': 0}
+
+        def hung(installation, key):
+            calls['n'] += 1
+            started.set()
+            release.wait(timeout=5)
+            return {'root': str(installation.root), 'launcher': True,
+                    'systems': [], 'emulators_installed': []}
+
+        P._INVENTORY_CACHE.clear()
+        P._INVENTORY_BY_ROOT.clear()
+        P._INVENTORY_FLIGHT = None
+
+        def owner():
+            try:
+                P.inventory(self.inst)
+            except Exception:
+                pass
+
+        with mock.patch.object(P, '_inventory_uncached', hung):
+            thread = threading.Thread(target=owner)
+            thread.start()
+            self.assertTrue(started.wait(2))
+            t0 = time.perf_counter()
+            with self.assertRaises(TimeoutError):
+                P.inventory(self.inst, timeout=0.2)
+            self.assertLess(time.perf_counter() - t0, 1.0)
+            self.assertEqual(calls['n'], 1)
+            release.set()
+            thread.join(5)
 
 
 if __name__ == '__main__':

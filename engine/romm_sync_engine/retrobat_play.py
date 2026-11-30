@@ -9,6 +9,7 @@ adapters and are left as explicit extension points.
 from __future__ import annotations
 
 import os
+import time
 import threading
 import tempfile
 import xml.etree.ElementTree as ET
@@ -271,6 +272,9 @@ def emulator_is_installed(installation: R.RetroBatInstallation, emulator: str) -
 
 _INVENTORY_CACHE: dict[tuple, dict] = {}
 _INVENTORY_LOCK = threading.Lock()
+_INVENTORY_TTL_S = 30.0
+_INVENTORY_BY_ROOT: dict[str, tuple[float, dict]] = {}
+_INVENTORY_FLIGHT: tuple | None = None
 
 
 def _inventory_cache_key(installation: R.RetroBatInstallation):
@@ -286,15 +290,74 @@ def _inventory_cache_key(installation: R.RetroBatInstallation):
             str(installation.paths.get('emulators', '')))
 
 
-def inventory(installation: R.RetroBatInstallation, *, refresh: bool = False) -> dict:
-    """Cheap Ready-to-go / per-system status from es_systems + emulators\\."""
-    key = _inventory_cache_key(installation)
-    if not refresh and key in _INVENTORY_CACHE:
-        return _INVENTORY_CACHE[key]
+def inventory(installation: R.RetroBatInstallation, *, refresh: bool = False,
+              timeout: float | None = None) -> dict:
+    """Cheap Ready-to-go / per-system status from es_systems + emulators\\.
+
+    The uncached build does not hold the inventory lock, so a hung XML
+    read cannot stall later callers. Concurrent callers share one build
+    (single-flight). A short per-root TTL avoids re-statting the SD
+    card on every UI poll.
+    """
+    global _INVENTORY_FLIGHT
+    root_key = os.path.normcase(str(installation.root))
+    now = time.monotonic()
+    if not refresh:
+        with _INVENTORY_LOCK:
+            packed = _INVENTORY_BY_ROOT.get(root_key)
+            if packed and now - packed[0] < _INVENTORY_TTL_S:
+                return packed[1]
+        key = _inventory_cache_key(installation)
+        cached = _INVENTORY_CACHE.get(key)
+        if cached is not None:
+            with _INVENTORY_LOCK:
+                _INVENTORY_BY_ROOT[root_key] = (time.monotonic(), cached)
+            return cached
+    else:
+        key = _inventory_cache_key(installation)
+
+    owner = False
+    ev: threading.Event | None = None
     with _INVENTORY_LOCK:
-        if not refresh and key in _INVENTORY_CACHE:
-            return _INVENTORY_CACHE[key]
-        return _inventory_uncached(installation, key)
+        if not refresh:
+            packed = _INVENTORY_BY_ROOT.get(root_key)
+            if packed and time.monotonic() - packed[0] < _INVENTORY_TTL_S:
+                return packed[1]
+            cached = _INVENTORY_CACHE.get(key)
+            if cached is not None:
+                _INVENTORY_BY_ROOT[root_key] = (time.monotonic(), cached)
+                return cached
+        if _INVENTORY_FLIGHT is not None:
+            ev = _INVENTORY_FLIGHT[1]
+        else:
+            ev = threading.Event()
+            _INVENTORY_FLIGHT = (key, ev)
+            owner = True
+
+    if not owner:
+        ev.wait(timeout)
+        cached = _INVENTORY_CACHE.get(key)
+        if cached is not None:
+            return cached
+        with _INVENTORY_LOCK:
+            packed = _INVENTORY_BY_ROOT.get(root_key)
+        if packed:
+            return packed[1]
+        if timeout is not None:
+            raise TimeoutError('RetroBat inventory did not finish')
+        raise RuntimeError('RetroBat inventory failed')
+
+    try:
+        result = _inventory_uncached(installation, key)
+        with _INVENTORY_LOCK:
+            _INVENTORY_CACHE[key] = result
+            _INVENTORY_BY_ROOT[root_key] = (time.monotonic(), result)
+        return result
+    finally:
+        with _INVENTORY_LOCK:
+            if _INVENTORY_FLIGHT is not None and _INVENTORY_FLIGHT[1] is ev:
+                _INVENTORY_FLIGHT = None
+        ev.set()
 
 def _inventory_uncached(installation: R.RetroBatInstallation, key) -> dict:
     nodes = _system_nodes(installation)

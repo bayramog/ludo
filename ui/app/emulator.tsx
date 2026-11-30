@@ -97,14 +97,27 @@ export const _emuSubs = new Set<() => void>();
 
 export let _emuInflight: Promise<EmuStatus | null> | null = null;
 
+export let _emuRefreshQueued = false;
+
+export let _emuBackoffUntil = 0;
+
 export async function loadEmulatorStatus(refresh = false): Promise<EmuStatus | null> {
-  // Coalesce: several components mount at once on a cold start and would
-  // otherwise each pay for the (filesystem-probing) detection.
-  if (!refresh && _emuInflight) return _emuInflight;
+  // Coalesce every overlapping poll, including refresh: Ready-to-go,
+  // the library banner, Play, and the emulator page used to stack
+  // refresh=true calls and pin the backend for 8s each.
+  if (_emuInflight) {
+    if (refresh) _emuRefreshQueued = true;
+    return _emuInflight;
+  }
+  if (!refresh && _emuStatus && Date.now() < _emuBackoffUntil) {
+    return _emuStatus;
+  }
+  const wantRefresh = refresh;
   const run = (async () => {
     try {
-      const r = await getEmulatorStatus(refresh);
+      const r = await getEmulatorStatus(wantRefresh);
       if (r?.success) {
+        _emuBackoffUntil = 0;
         publishEmulatorStatus({
           installed: !!r.installed,
           kind: r.kind || 'none',
@@ -122,9 +135,18 @@ export async function loadEmulatorStatus(refresh = false): Promise<EmuStatus | n
           expected_paths: r.expected_paths || {},
           install: r.emulator_install || { available: false, reason: '' },
         });
+      } else {
+        _emuBackoffUntil = Date.now() + 5000;
       }
-    } catch { /* leave the last known answer in place */ }
-    finally { _emuInflight = null; }
+    } catch {
+      _emuBackoffUntil = Date.now() + 5000;
+    } finally {
+      _emuInflight = null;
+    }
+    if (_emuRefreshQueued) {
+      _emuRefreshQueued = false;
+      return loadEmulatorStatus(true);
+    }
     return _emuStatus;
   })();
   _emuInflight = run;
