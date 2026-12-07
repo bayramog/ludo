@@ -18,7 +18,7 @@ export function bootShell({ packaged, resources, desktop, paths, platform = "win
   });
   const app = Object.assign(new EventEmitter(), {
     isPackaged: packaged, getPath: () => desktop, setName() {}, setPath() {},
-    commandLine: { appendSwitch() {} }, requestSingleInstanceLock: () => true,
+    commandLine: { appendSwitch() {}, hasSwitch: () => false }, requestSingleInstanceLock: () => true,
     whenReady: () => Promise.resolve(), getGPUFeatureStatus: () => ({}),
     quit() {
       let wait = false;
