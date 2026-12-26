@@ -35,7 +35,7 @@ from . import (cemu_saves, eden_config, emulator_saves, folder_saves, gamecube_s
                pcsx2_standalone, play_sessions, ps2_memcard, save_channels,
                save_convert, switch_content,
                ps3_games, ps3_install, ps3_link, unit_channels, retrodeck_cemu, retrodeck_rpcs3,
-               retrodeck_vita3k, retrodeck_xemu, rpcs3_standalone, ryujinx, sigil_saves,
+               retrodeck_vita3k, retrodeck_xemu, rpcs3_standalone, ryujinx, shadps4, sigil_saves,
                switch_carry, switch_emulators, switch_nsz,
                title_ids, vita_games, xbox_saves, xbox_sign, xenia)
 from urllib.parse import urljoin, quote, urlparse
@@ -1398,6 +1398,18 @@ STANDALONE_EMULATORS = {
         # The game's path has to be absolute.
         'args': ('--fullscreen=true', '{rom}'),
         'resolve_rom': 'xbox360',
+    },
+    shadps4.KEY: {
+        'name': 'shadPS4',
+        'platforms': ('ps4', 'playstation 4', 'playstation-4', 'playstation4', 'playstation_4'),
+        'flatpak_id': shadps4.APP_ID,
+        # The flatpak only: another build's save folder depends on where it
+        # was started from.
+        'binaries': (),
+        'args': ('--fullscreen', 'true', '-g', '{rom}'),
+        'resolve_rom': 'ps4',
+        # It logs without end.
+        'quiet': True,
     },
 }
 
@@ -2944,26 +2956,28 @@ _ARCHIVE_COMPANION_SUFFIXES = ('.m3u', '.nfo', '.sfv', '.md5', '.sha1',
 def always_unpacked(platform_slug):
     """Platforms whose emulator opens no archive at all (PS3 as in Argosy too)."""
     slug = str(platform_slug or '').lower()
-    return slug in WIIU_SLUGS or ps3_games.is_ps3(slug) or xenia.is_xbox360(slug)
+    return (slug in WIIU_SLUGS or ps3_games.is_ps3(slug) or xenia.is_xbox360(slug)
+            or shadps4.is_ps4(slug))
 
 
 def _unpack_download(archive_path, platform_slug, on_progress=None):
-    """Unpack a Wii U, PS3 or Xbox 360 .zip/.7z into a folder named after it. (ok, message).
+    """Unpack a Wii U, PS3, PS4 or Xbox 360 .zip/.7z into a folder named after it. (ok, message).
 
     The folder is <archive stem> next to the archive; the archive is removed
     only once it has unpacked, so a failure leaves the download in place.
-    resolve_wiiu_rom / ps3_games.resolve_rom / xenia.resolve_rom then pick the
-    launch file inside it.
+    resolve_wiiu_rom, or the platform's own resolve_rom, then picks the launch
+    file inside it.
     """
     emulator = ('RPCS3' if ps3_games.is_ps3(platform_slug) else
-                'Xenia' if xenia.is_xbox360(platform_slug) else 'Cemu')
+                'Xenia' if xenia.is_xbox360(platform_slug) else
+                'shadPS4' if shadps4.is_ps4(platform_slug) else 'Cemu')
     archive_path = Path(archive_path)
     dest = archive_path.parent / archive_path.stem
     if not _extract_archive(archive_path, dest, on_progress):
         return False, (f"Downloaded {archive_path.name} but could not unpack it "
                        "(a .7z needs 7z or py7zr); "
                        f"{emulator} cannot open an archive")
-    # A PS3 or Xbox 360 dump has .jpg files of its own further down.
+    # A PS3, PS4 or Xbox 360 dump has .jpg files of its own further down.
     for f in (dest.rglob('*') if emulator == 'Cemu' else dest.iterdir()):
         if f.is_file() and f.suffix.lower() in _ARCHIVE_COMPANION_SUFFIXES:
             try:
@@ -2977,13 +2991,12 @@ def _unpack_download(archive_path, platform_slug, on_progress=None):
 def _unpack_folder_game(folder, files, platform_slug, on_progress=None):
     """Unpack the game's own archives in a downloaded folder game. (ok, message).
 
-    A PS3, Xbox 360 or Wii U game kept with its updates is a folder, and the
+    A PS3, PS4, Xbox 360 or Wii U game kept with its updates is a folder, and the
     game in it may still be a .7z: no emulator opens one, and without the disc
     its updates can't be matched to a title. Archives RomM files as an update
     or DLC stay as they are, for whoever installs those.
     """
-    if not (ps3_games.is_ps3(platform_slug) or xenia.is_xbox360(platform_slug)
-            or str(platform_slug or '').lower() in WIIU_SLUGS):
+    if not always_unpacked(platform_slug):
         return True, ''
     for f in files:
         archive = Path(folder) / Path(str(f.get('file_name') or '')).name
@@ -10495,6 +10508,10 @@ class RetroArchInterface:
         elif spec.get('resolve_rom') == 'xbox360':
             rom_path = Path(xenia.resolve_rom(rom_path) or rom_path).absolute()
             grant_root = rom_path.parent
+        elif spec.get('resolve_rom') == 'ps4':
+            # The folder around the game: its update and mods sit beside it.
+            rom_path = Path(shadps4.resolve_rom(rom_path) or rom_path).absolute()
+            grant_root = shadps4.game_root(rom_path).parent
         args = [a.replace('{rom}', str(rom_path)) for a in spec['args']]
         if key == 'eden':
             args = self._eden_user_args(executable) + args
@@ -10508,6 +10525,8 @@ class RetroArchInterface:
             args = self._cemu_account_args(executable) + args
         elif key == 'xenia':
             args = xenia.launch_args(xenia.data_dir(executable)) + args
+        elif key == shadps4.KEY:
+            self._prepare_shadps4(executable, rom_path)
         if spec.get('prelaunch') == 'cemu_audio_repair':
             repair_cemu_audio_device(executable)
         if executable.startswith('flatpak:'):
@@ -10527,8 +10546,32 @@ class RetroArchInterface:
                 custom = ryujinx.configured_data_dir()
                 if custom and custom.is_dir():
                     grants.append(f'--filesystem={custom}')
+            if key == shadps4.KEY:
+                # Its default command is the launcher window. A folder called
+                # "user" where it starts would become its save folder.
+                grants += ['--command=shadps4', '--cwd=/app']
             return ['flatpak', 'run', *grants, executable.split(':', 1)[1]] + args
         return [executable] + args
+
+    @staticmethod
+    def _prepare_shadps4(executable, rom_path):
+        """Get shadPS4's folders ready for a start. Never fatal."""
+        base = shadps4.data_dir(executable)
+        try:
+            if base and shadps4.prepare(base):
+                title = shadps4.save_id(rom_path)
+                if title:
+                    saves = shadps4.save_folder(base, title)
+                    shadps4.settle(saves)
+                    # Copies of one game share shadPS4's folder.
+                    packed = max((cache_dir() / 'folder_saves/ps4').glob(f'*/{title}.zip'),
+                                 key=lambda p: p.stat().st_mtime, default=None)
+                    for name in packed and shadps4.mend(
+                            saves, title, packed, cache_dir() / 'save_backups/ps4') or ():
+                        logging.info(f"shadPS4: its spare copy of {name} was older than "
+                                     "the save synced last, which took its place")
+        except (OSError, ValueError) as e:
+            logging.warning(f"shadPS4: could not prepare its folders: {e}")
 
     def _pcsx2_game_config(self, rom_path, disc, executable,
                            platform_name=None, platform_slug=None,
@@ -10633,6 +10676,13 @@ class RetroArchInterface:
             rom_path = ps3_games.resolve_rom(rom_path) or rom_path
             if Path(rom_path).suffix.lower() == '.pkg':
                 return None, ps3_games.PKG_MESSAGE
+        if (standalone_emulator_for_platform(platform_name, platform_slug)
+                or ('',))[0] == shadps4.KEY:
+            rom_path = shadps4.resolve_rom(rom_path)
+            if rom_path is None:
+                return None, 'There is no PS4 game in this folder'
+            if rom_path.suffix.lower() == '.pkg':
+                return None, shadps4.PKG_MESSAGE
         standalone = self.standalone_emulator_status(platform_name, platform_slug)
         if standalone:
             if not standalone['installed']:
@@ -11621,9 +11671,11 @@ class RetroArchInterface:
             logging.debug(f"ROM path exists: {os.path.exists(rom_path)}")
 
             # Launch RetroArch with debugging (don't capture output to see what happens)
+            quiet = (standalone_spec((standalone or {}).get('key')) or {}).get('quiet')
+            output = subprocess.DEVNULL if quiet else subprocess.PIPE
             result = subprocess.Popen(cmd,
-                                    stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE,
+                                    stdout=output,
+                                    stderr=output,
                                     text=True,
                                     env=self._host_subprocess_env())
             proc_watch.expect_launch(result.pid)
@@ -15245,6 +15297,7 @@ class AutoSyncManager:
             xenia_was_running = False
             pcsx2_was_running = False
             vita3k_was_running = False
+            shadps4_was_running = False
             last_network_state = False  # Local variable, not self._last_network_state
             startup_grace_period = True
             network_retry_count = 0
@@ -15257,7 +15310,8 @@ class AutoSyncManager:
                     # (RetroArch, Eden, Cemu, xemu, RPCS3, ...), or just the PIDs already known.
                     (retroarch_running, eden_running, cemu_running,
                      xemu_running, rpcs3_running, ryujinx_running,
-                     xenia_running, pcsx2_running, vita3k_running) = self._emulators_running()
+                     xenia_running, pcsx2_running, vita3k_running,
+                     shadps4_running) = self._emulators_running()
 
                     # 2. Check if RetroArch network is responding (also returns content path).
                     # With no RetroArch process there is nothing to answer, and
@@ -15293,7 +15347,8 @@ class AutoSyncManager:
                     now_running = bool(retroarch_running or eden_running
                                        or cemu_running or xemu_running
                                        or rpcs3_running or ryujinx_running
-                                       or xenia_running or pcsx2_running or vita3k_running)
+                                       or xenia_running or pcsx2_running or vita3k_running
+                                       or shadps4_running)
                     if now_running != self.game_running:
                         self.game_running = now_running
                         _events.publish('game')
@@ -15365,6 +15420,13 @@ class AutoSyncManager:
                             self.log("🎮 Xenia closed")
                             self.trigger_session_save_sync("Xenia closed")
                         xenia_was_running = xenia_running
+                    if shadps4_running != shadps4_was_running:
+                        if shadps4_running:
+                            self.log("🎮 shadPS4 launched")
+                        else:
+                            self.log("🎮 shadPS4 closed")
+                            self.trigger_session_save_sync("shadPS4 closed")
+                        shadps4_was_running = shadps4_running
 
                     # 3. PRIORITY: Network state detection (content loaded/unloaded)
                     if network_responding != last_network_state:
@@ -15466,19 +15528,19 @@ class AutoSyncManager:
         self._play_watch.start()
 
     def _emulators_running(self):
-        """(retroarch, eden, cemu, xemu, rpcs3, ryujinx, xenia, pcsx2, vita3k)
-        running, for the monitor and the play watch."""
+        """(retroarch, eden, cemu, xemu, rpcs3, ryujinx, xenia, pcsx2, vita3k,
+        shadps4) running, for the monitor and the play watch."""
         watch = getattr(self, '_proc_watch', None)
         if watch is not None:
             up = watch.poll()
             return (up['retroarch'], up['eden'], up['cemu'], up['xemu'],
                     up['rpcs3'], up['ryujinx'], up['xenia'], up['pcsx2'],
-                    up['vita3k'])
+                    up['vita3k'], up['shadps4'])
         return (self.is_retroarch_running(), emulator_saves.eden_is_running(),
                 emulator_saves.cemu_is_running(), xbox_saves.is_running(),
                 ps3_games.is_running(), emulator_saves.ryujinx_is_running(),
                 xenia.is_running(), bool(self._pcsx2_running()),
-                retrodeck_vita3k.is_running())
+                retrodeck_vita3k.is_running(), shadps4.is_running())
 
     @staticmethod
     def _pcsx2_running():
@@ -17481,6 +17543,7 @@ class AutoSyncManager:
         units.extend(self._ps3_units())
         units.extend(self._vita_units())
         units.extend(self._xbox360_units())
+        units.extend(self._ps4_units())
         return units
 
     # ── Wii saves: Dolphin's title folders, through Sigil ────────────────────
@@ -18043,6 +18106,84 @@ class AutoSyncManager:
         count = xenia.restore(staged, saves, title, Path(backups) / 'xbox360')
         return f"{count} Xbox 360 save(s) for {title}"
 
+    # ── PS4 saves: shadPS4's savedata folder ─────────────────────────────────
+
+    def _shadps4_data_dir(self):
+        """Where the shadPS4 here keeps its files, or None without one."""
+        exe = find_standalone_executable(
+            shadps4.KEY, STANDALONE_EMULATORS[shadps4.KEY], self.settings)
+        return shadps4.data_dir(exe) if exe else None
+
+    def _ps4_title(self, rom_id):
+        """The name of the game's save folder, from its own files, or None."""
+        local = (self._game_for_rom(rom_id) or {}).get('local_path')
+        return shadps4.save_id(local) if local else None
+
+    def _ps4_units(self):
+        """Folder-save units for every downloaded PS4 game with a save.
+
+        Nothing while shadPS4 runs, as for PS3: the sync after it closes picks
+        the save up.
+        """
+        units = []
+        games = [g for g in (self.get_games() or [])
+                 if g.get('is_downloaded') and _platform_of(g) == 'ps4']
+        base = self._shadps4_data_dir() if games else None
+        if base is None or shadps4.is_running():
+            return units
+        for g in games:
+            rom_id = g.get('rom_id')
+            title = self._ps4_title(rom_id)
+            try:
+                saves = shadps4.save_folder(base, title) if title else None
+                if saves:
+                    shadps4.settle(saves)
+                if not shadps4.has_save(saves):
+                    continue
+                for name in shadps4.half_written(saves):
+                    self.log(f"ℹ️ {title}: shadPS4 has not finished writing {name}; "
+                             f"it syncs once the game has opened and closed it again")
+                packed = self._ps4_packed(rom_id, title)
+                when = shadps4.newest(saves, packed)
+                file = self._unit_rom_file(g) if shadps4.unsure(saves, packed) else None
+                if file and file.get('id') is not None:
+                    # Then a save on the server is a question, not one to replace.
+                    self._save_channel_store().forget(file['id'])
+            except OSError as e:
+                self.log(f"⚠️ Could not read the PS4 save for {title}: {e}")
+                continue
+            units.append(('ps4', rom_id, title,
+                          lambda d, s=saves, t=title, p=packed: shadps4.pack(s, t, d, previous=p),
+                          when))
+        return units
+
+    @staticmethod
+    def _ps4_packed(rom_id, title):
+        """Where _pack_folder_unit keeps the zip packed last."""
+        return cache_dir() / 'folder_saves/ps4' / str(rom_id) / f'{title}.zip'
+
+    def _restore_ps4_save(self, rom_id, staged, backups):
+        """Write a server save into shadPS4's folder; what was restored."""
+        title = self._ps4_title(rom_id)
+        if not title:
+            raise ValueError('the game does not say which one it is')
+        base = self._shadps4_data_dir()
+        if base is None:
+            raise ValueError('shadPS4 is not here yet')
+        if not shadps4.prepare(base):
+            raise ValueError(shadps4.OLD_SAVES)
+        saves = shadps4.save_folder(base, title)
+        count = shadps4.restore(staged, saves, title, Path(backups) / 'ps4')
+        # A save cut short in the next session goes up as packed last: that has
+        # to be this one, not what was here before it.
+        self._ps4_packed(rom_id, title).unlink(missing_ok=True)
+        try:
+            self._pack_folder_unit('ps4', rom_id, title,
+                                   lambda d: shadps4.pack(saves, title, d))
+        except OSError as e:
+            logging.warning(f"shadPS4: could not pack the save just restored: {e}")
+        return f"{count} PS4 save(s) for {title}"
+
     def _folder_inventory_entries(self):
         """Inventory rows for the saves _folder_units finds, one zip per game.
 
@@ -18072,7 +18213,8 @@ class AutoSyncManager:
                              'xbox': xbox_saves.EMULATOR,
                              'ps3': ps3_games.EMULATOR,
                              'psvita': vita_games.EMULATOR,
-                             'xbox360': xenia.EMULATOR}.get(kind, 'citra'),
+                             'xbox360': xenia.EMULATOR,
+                             'ps4': shadps4.EMULATOR}.get(kind, 'citra'),
                 'content_hash': RomMClient.compute_content_hash(packed),
                 # Xbox and PS3 units bring their own time.
                 'updated_at': datetime.datetime.fromtimestamp(
@@ -18390,6 +18532,13 @@ class AutoSyncManager:
             self.log("ℹ️ Save-sync: Xenia is running; the save will restore "
                      "once it is closed.")
             return False
+        if platform == 'ps4' and shadps4.is_running():
+            self.log("ℹ️ Save-sync: shadPS4 is running; the save will restore "
+                     "once it is closed.")
+            return False
+        if platform == 'ps4' and str(op.get('emulator') or '').lower() == shadps4.CONSOLE:
+            logging.debug(f"rom {rom_id}: a real PS4's save, left on the server")
+            return False
         file_name = Path(op.get('file_name') or 'save.zip').name
         staged = cache_dir() / 'incoming_saves' / file_name
         staged.parent.mkdir(parents=True, exist_ok=True)
@@ -18405,6 +18554,8 @@ class AutoSyncManager:
                 what = self._restore_vita_save(rom_id, staged.read_bytes(), backups)
             elif platform == 'xbox360':
                 what = self._restore_xbox360_save(rom_id, staged, backups)
+            elif platform == 'ps4':
+                what = self._restore_ps4_save(rom_id, staged, backups)
             elif platform == 'xbox':
                 what = self._restore_xbox_save(rom_id, staged.read_bytes(), backups)
             elif platform == 'psp':
@@ -19666,17 +19817,21 @@ class AutoSyncManager:
         self.log(f"🗑️ Save deleted on RomM — moved local copy to {dst.name}")
         return True
 
+    def _save_channel_store(self):
+        store = self.__dict__.get('_channel_store')
+        if store is None:
+            store = save_channels.ChannelStore(config_dir() / 'save_channels.json')
+            self._channel_store = store
+        return store
+
     def _channel_sync(self, device_id):
         """The ChannelSync for this device, built once per device."""
         cached = self.__dict__.get('_channel_sync_obj')
         if cached and cached[0] == device_id and cached[1].api.client is self.romm_client:
             return cached[1]
-        store = self.__dict__.get('_channel_store')
-        if store is None:
-            store = save_channels.ChannelStore(config_dir() / 'save_channels.json')
-            self._channel_store = store
         sync = save_channels.ChannelSync(
-            save_channels.SnapshotApi(self.romm_client, device_id), store)
+            save_channels.SnapshotApi(self.romm_client, device_id),
+            self._save_channel_store())
         self._channel_sync_obj = (device_id, sync)
         return sync
 
@@ -22590,6 +22745,10 @@ class AutoSyncManager:
             save_base_dir = self.retroarch.save_dirs.get('saves')
             if save_base_dir or _platform_of(game) in _FOLDER_SAVE_PLATFORMS:
                 user_saves = rom_details.get('user_saves', [])
+                if _platform_of(game) == 'ps4':
+                    # A real console's are encrypted: the latest of the others.
+                    user_saves = [s for s in user_saves if isinstance(s, dict) and str(
+                        s.get('emulator') or '').lower() != shadps4.CONSOLE]
 
                 # Per-member selection: a multi-file/region ROM holds one save per
                 # member file, so pick the latest of EACH member (not one global
@@ -22650,9 +22809,9 @@ class AutoSyncManager:
                     # touched. So the PLATFORM decides too, and it decides
                     # first: nothing on Switch is RetroArch's, whatever the
                     # tag says.
-                    # Xbox 360 is Xenia's, but its zip is one of the folder
-                    # saves handled further down.
-                    if (_platform_of(game) != 'xbox360' and (
+                    # Xbox 360 and PS4 have an emulator of their own, but
+                    # their zip is one of the folder saves handled further down.
+                    if (_platform_of(game) not in ('xbox360', 'ps4') and (
                             self._is_standalone_emulator(romm_emulator)
                             or standalone_emulator_for_platform(
                                 game.get('platform_name'), _platform_slug))):
@@ -23326,11 +23485,12 @@ def _platform_of(game):
             'n3ds': '3ds', 'nintendo-3ds': '3ds', 'wii-u': 'wiiu',
             'xbox-360': 'xbox360', 'x360': 'xbox360',
             'microsoft-xbox-360': 'xbox360',
-            **dict.fromkeys(vita_games.SLUGS, 'psvita')}.get(slug, slug)
+            **dict.fromkeys(vita_games.SLUGS, 'psvita'),
+            **dict.fromkeys(shadps4.SLUGS, 'ps4')}.get(slug, slug)
 
 
 # Platforms whose save is an emulator's folders, zipped (_folder_units).
-_FOLDER_SAVE_PLATFORMS = ('psp', '3ds', 'wii', 'xbox', 'ps3', 'psvita', 'xbox360')
+_FOLDER_SAVE_PLATFORMS = ('psp', '3ds', 'wii', 'xbox', 'ps3', 'psvita', 'xbox360', 'ps4')
 
 
 def _flycast_card_id(product_number):

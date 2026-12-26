@@ -34,7 +34,7 @@ import time
 from pathlib import Path
 
 KINDS = ('retroarch', 'eden', 'cemu', 'xemu', 'rpcs3', 'ryujinx', 'xenia', 'pcsx2',
-         'vita3k')
+         'vita3k', 'shadps4')
 
 # Interpreters and shells are never the emulator, and they are exactly what
 # carries "retroarch" in a command line by accident -- a script about
@@ -124,6 +124,9 @@ def classify_comm(comm):
         return 'xenia'
     if name in ('xemu', 'vita3k'):
         return name
+    # Its main thread calls itself "shadPS4:Main". Not its launcher window.
+    if name.startswith('shadps4') and not name.startswith('shadps4qt'):
+        return 'shadps4'
     # pcsx2-qt, or its AppImage's runtime ("pcsx2-Qt.AppIm", the file name
     # cut to 15 characters). ARMSX2 is its ARM fork, and shares its saves.
     if name.startswith(('pcsx2', 'armsx2')):

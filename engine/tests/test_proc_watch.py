@@ -223,7 +223,7 @@ def test_poll_cheap_while_running():
     up = w.poll()
     check('idle: nothing up', up, {'retroarch': False, 'eden': False, 'cemu': False, 'xemu': False,
                                 'rpcs3': False, 'ryujinx': False, 'xenia': False,
-                                'pcsx2': False, 'vita3k': False})
+                                'pcsx2': False, 'vita3k': False, 'shadps4': False})
     check('idle: every poll is a full scan', (w.poll(), w.full_scans)[1], 2)
     check('idle interval is slower', w.next_interval(False), proc_watch.IDLE_INTERVAL)
 
@@ -313,7 +313,7 @@ def test_expect_launch():
 
 class ScriptedWatch:
     """Stands in for ProcWatch: replays a list of (retroarch, eden, cemu, xemu,
-    rpcs3, ryujinx, xenia, pcsx2, vita3k)."""
+    rpcs3, ryujinx, xenia, pcsx2, vita3k, shadps4)."""
 
     def __init__(self, steps, done):
         self.steps, self.done, self.i = steps, done, 0
@@ -332,7 +332,7 @@ class ScriptedWatch:
 def test_monitor_loop():
     """Close events, game events and the network query, end to end."""
     from romm_sync_engine import sync_core
-    idle = (0,) * 9
+    idle = (0,) * len(proc_watch.KINDS)
     # Each emulator alone for one tick, the first for two, then idle.
     one = [tuple(int(i == k) for i in range(len(idle))) for k in range(len(idle))]
     steps = [idle, one[0]]
@@ -386,9 +386,9 @@ def test_monitor_loop():
     check('close syncs fire for each emulator', syncs,
           ['RetroArch closed', 'Eden closed', 'Cemu closed', 'xemu closed',
            'RPCS3 closed', 'Ryujinx closed', 'Xenia closed', 'PCSX2 closed',
-           'Vita3K closed'])
+           'Vita3K closed', 'shadPS4 closed'])
     check('network asked only while RetroArch runs', len(net), 2)
-    check('game event on each change only', len(published), 18)
+    check('game event on each change only', len(published), 20)
     check('play sessions see every tick', observed[:len(steps)],
           [any(s) for s in steps])
 
