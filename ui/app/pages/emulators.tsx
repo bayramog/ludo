@@ -7,10 +7,10 @@ import { toaster } from "../toast";
 import { V2, fmtBytes } from "../theme";
 import { V2_FOCUS_STYLE, v2Page } from "../focus";
 import { libBack, libNavigate } from "../nav";
-import { GameActionButton, MODAL_SCRIM_INSET, UserMenuRow, V2CardRow, V2SettingsSection } from "../kit";
+import { GameActionButton, MODAL_SCRIM_INSET, RowActionPill, UserMenuRow, V2CardRow, V2SettingsSection } from "../kit";
 import { _forceGamepadFocus } from "../shell";
-import { EmuStandalone, activeSwitchEmulator, emulatorAdvice, loadEmulatorStatus, switchEmulators, useEmulatorStatus } from "../emulator";
-import { EmulatorUpdates, EmulatorUpdatesSection, failures, runProgress, useEmulatorUpdates, withDates } from "../emulatorUpdates";
+import { EmuStandalone, activeSwitchEmulator, emulatorAdvice, loadEmulatorStatus, resumeInstall, startStandaloneInstall, switchEmulators, useAnyInstall, useEmulatorStatus } from "../emulator";
+import { EmulatorUpdates, EmulatorUpdatesSection, failures, runProgress, useEmulatorUpdates, useFocusKept, withDates } from "../emulatorUpdates";
 // Settings ▸ Emulators — every emulator Ludo drives, one row each in the same
 // shape: the name, where it lives, and a line about how it was found. A opens
 // that emulator's own page (RetroArch/RetroDECK: its cores) or its build choice
@@ -30,7 +30,10 @@ export function EmulatorsPage() {
   const ready = updates.ready;
   const run = updates.state?.run;
   const [builds, setBuilds] = useState<Record<string, BuildSet>>({});
-  const keys = (status?.standalone || []).map((e) => e.key).join(',');
+  const installing = useAnyInstall();
+  useEffect(() => { resumeInstall(); }, []);
+  // Only what is here: an emulator just installed gets its builds, too.
+  const keys = (status?.standalone || []).filter((e) => e.installed).map((e) => e.key).join(',');
   const loadBuilds = () => {
     keys.split(',').filter(Boolean).forEach((key) => {
       listEmulatorBuilds(key)
@@ -110,22 +113,21 @@ export function EmulatorsPage() {
         onClick={() => libNavigate('/romm-sync-cores')}
         right={<FaChevronRight size={12} style={{ color: V2.fgFaint }} />} />
     );
-    for (const e of status.standalone || []) {
+    for (const e of (status.standalone || []).filter((s) => s.installed)) {
       const set = builds[e.key];
       const chosen = set?.list.find((b) => b.path === set.selected);
       const inUse = chosen?.path || set?.list.find((b) => b.current)?.path || e.executable;
       rows.push(
         <V2CardRow key={e.key} icon={<FaGamepad size={15} />} title={e.name}
-          subtitle={e.installed ? (
+          subtitle={
             <span style={{ wordBreak: 'break-all' }}>
               {showPath(inUse || t('emulators.detected'))}
               <span style={{ color: V2.fgFaint }}>
                 {'  ·  '}{chosen ? t('emulators.chosenByYou') : t('folders.detected')}
               </span>
-            </span>
-          ) : t('emulators.notInstalled')}
-          onClick={e.installed && set ? () => pickBuild(e.key) : undefined}
-          right={e.installed ? <FaChevronRight size={12} style={{ color: V2.fgFaint }} /> : undefined} />
+            </span>}
+          onClick={set ? () => pickBuild(e.key) : undefined}
+          right={<FaChevronRight size={12} style={{ color: V2.fgFaint }} />} />
       );
     }
   }
@@ -141,7 +143,7 @@ export function EmulatorsPage() {
         <div style={{ fontSize: '24px', fontWeight: 800, letterSpacing: '-0.01em' }}>{t('folders.emulators')}</div>
         {(ready.length > 0 || run?.active) && (
           <div style={{ marginLeft: 'auto' }}>
-            <GameActionButton icon={<FaDownload size={14} />} variant="emphasized" disabled={!!run?.active}
+            <GameActionButton icon={<FaDownload size={14} />} variant="emphasized" disabled={!!run?.active || installing.active}
               label={run?.active && run.back ? t('emuUpdates.goingBack')
                 : run?.active ? t('emuUpdates.runningOf', { n: run.position, total: run.count })
                 : t('emuUpdates.updateAll', { count: ready.length })}
@@ -151,7 +153,7 @@ export function EmulatorsPage() {
       </div>
       {/* With no emulator at all, "up to date" would be a strange thing to read. */}
       {(!status || status.installed || status.standalone?.some((e) => e.installed))
-        && <EmulatorUpdatesSection updates={updates} />}
+        && <EmulatorUpdatesSection updates={updates} blocked={installing.active} />}
       <PreviousVersionsSection updates={updates} />
       <V2SettingsSection title={t('addons.installedHeading')}>
         {/* Hairlines inside one card, first/last told they sit in its rounded
@@ -185,7 +187,45 @@ export function EmulatorsPage() {
           </div>
         </V2SettingsSection>
       )}
+      <AvailableSection emulators={(status?.standalone || []).filter((e) => !e.installed && e.installable)}
+        updating={!!run?.active} />
     </Focusable>
+  );
+}
+
+// The emulators that aren't here and that Ludo can get from Flathub.
+function AvailableSection({ emulators, updating }: { emulators: EmuStandalone[]; updating: boolean }) {
+  const install = useAnyInstall();
+  const [refused, setRefused] = useState('');
+  const list = useFocusKept(emulators.map((e) => e.key).join(' '));
+  if (!emulators.length) return null;
+  const idle = !install.active && !updating;
+  return (
+    <V2SettingsSection title={t('emulators.availableHeading')}>
+      {refused && <div role="alert" style={{ fontSize: '12px', lineHeight: 1.35, margin: '0 2px 10px', color: V2.danger }}>{refused}</div>}
+      <div ref={list} style={{
+        display: 'flex', flexDirection: 'column',
+        borderRadius: V2.radiusCard, background: V2.surface,
+        border: `1px solid ${V2.border}`, overflow: 'hidden',
+      }}>
+        {emulators.map((e, i) => {
+          const mine = install.key === e.key;
+          const now = mine && install.active;
+          const error = mine && !now ? install.error : null;
+          return (
+            <V2CardRow key={e.key} focusable divider={i > 0} first={i === 0} last={i === emulators.length - 1}
+              danger={!!error}
+              icon={now ? <FaSync size={14} style={{ animation: 'spin 1s linear infinite' }} /> : <FaGamepad size={15} />}
+              title={e.name}
+              subtitle={now ? (install.pct == null ? t('emuUpdates.preparing')
+                : t('emulators.installingPercent', { percent: install.pct }))
+                : error || t('emulators.forGames', { platform: e.installable })}
+              onClick={idle ? async () => setRefused(await startStandaloneInstall(e.key)) : undefined}
+              right={idle ? <RowActionPill label={t('port.install')} /> : undefined} />
+          );
+        })}
+      </div>
+    </V2SettingsSection>
   );
 }
 

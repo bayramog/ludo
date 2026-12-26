@@ -697,3 +697,55 @@ def test_one_source_that_breaks_hides_no_other_older_version(env):
     finish(env.u)
     assert env.toasts == [('mgba could not go back to its older version',
                            'The older version is no longer there')]
+
+
+def _install(env, answer, key='pcsx2'):
+    """(answer to the page, final state, flatpaks asked for)"""
+    asked = []
+
+    def install_emulator(progress_callback, app_id):
+        asked.append((app_id, env.u.exclusive()))       # None: the lock is held
+        progress_callback('Downloading', 40)
+        progress_callback('Downloading', 10)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    env.b._retroarch.install_emulator = install_emulator
+    said = asyncio.run(env.b.install_standalone_emulator(key))
+    for _ in range(200):
+        if not env.b._emu_install['active']:
+            break
+        time.sleep(0.01)
+    return said, asyncio.run(env.b.emulator_install_state()), asked
+
+
+def test_install_a_standalone_emulator(env):
+    said, state, asked = _install(env, {'success': True})
+    assert said == {'success': True} and asked == [('net.pcsx2.PCSX2', None)]
+    assert state['installed'] and state['key'] == 'pcsx2' and state['pct'] == 40 and not state['error']
+    lock = env.u.exclusive()
+    assert lock, 'the lock was kept'
+    lock.release()
+
+
+@pytest.mark.parametrize('answer, key', [
+    ({'success': False, 'message': 'Not enough free space: 5 MB left'}, 'emuUpdates.noSpace'),
+    (OSError('boom'), 'emuUpdates.other')])
+def test_an_install_that_fails_says_why_and_frees_the_lock(env, answer, key):
+    _, state, _ = _install(env, answer)
+    assert not state['installed'] and state['error'] and state['error_key'] == key
+    lock = env.u.exclusive()
+    assert lock
+    lock.release()
+
+
+def test_an_install_is_refused(env, monkeypatch):
+    assert _install(env, {'success': True}, 'eden')[0]['reason'] == 'unknown'
+    lock = env.u.exclusive()
+    assert _install(env, {'success': True})[0]['reason'] == 'elsewhere'
+    lock.release()
+    monkeypatch.setattr(env.u, '_playing', lambda: True)
+    assert _install(env, {'success': True})[0]['reason'] == 'playing'
+    env.b._emu_install = {**env.b._emu_install, 'active': True, 'key': 'cemu'}
+    assert asyncio.run(env.b.install_standalone_emulator('pcsx2'))['reason'] == 'busy'
+    assert asyncio.run(env.b.install_emulator())['success'] is False

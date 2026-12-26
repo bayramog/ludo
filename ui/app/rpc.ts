@@ -103,6 +103,8 @@ export const downloadCore = callable<[string], any>("download_core");
 export const getEmulatorStatus = callable<[boolean?], any>("get_emulator_status");
 export const repairEmulatorPaths = callable<[string[]?], any>("repair_emulator_paths");
 export const installEmulator = callable<[], any>("install_emulator");
+/** One of the emulators marked `installable`, from Flathub. */
+export const installStandaloneEmulator = callable<[string], { success: boolean; reason?: string }>("install_standalone_emulator");
 export const emulatorInstallState = callable<[], any>("emulator_install_state");
 // Newer builds of the emulators and cores installed here, and the run that
 // installs them. `group` says which kind an update is.

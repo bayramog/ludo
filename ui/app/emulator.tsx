@@ -1,6 +1,6 @@
-import { emulatorInstallState, getEmulatorStatus, getPlatformSync, installEmulator, refreshFromRomm, setPlatformSync } from "./rpc";
+import { emulatorInstallState, getEmulatorStatus, getPlatformSync, installEmulator, installStandaloneEmulator, refreshFromRomm, setPlatformSync } from "./rpc";
 import { useEffect, useRef, useState } from "react";
-import { t, setTextDefault } from "./i18n";
+import { t, tMsg, setTextDefault } from "./i18n";
 import { toaster } from "./toast";
 import { _broadcastLibRefresh } from "./events";
 import { PlatformIcon, V2SettingsRow, V2Switch } from "./kit";
@@ -81,6 +81,8 @@ export type EmuStandalone = {
   // emulator not in use when both are known, or an `optional` one (PCSX2 for
   // PS2, which a platform MAY use in place of its core) that is not pinned.
   optional?: boolean; active?: boolean;
+  // The console it is for when it isn't here and Ludo can install it.
+  installable?: string;
 };
 
 // ── Emulator status ─────────────────────────────────────────────────────────
@@ -174,6 +176,8 @@ export type EmuInstall = {
   // read — the size varies hugely with whether the KDE runtime tags along, so
   // there is no sane fallback number to invent.
   bytesDone: number | null; bytesTotal: number | null;
+  // The standalone emulator it installs; '' for RetroDECK or RetroArch.
+  key?: string;
 };
 
 export const _emuInstallSubs = new Set<() => void>();
@@ -195,8 +199,10 @@ export function _pollInstall() {
       const r = await emulatorInstallState();
       _publishInstall({
         active: !!r?.active, phase: r?.phase || '',
-        pct: r?.pct ?? null, detail: r?.detail || '', error: r?.error || null,
+        pct: r?.pct ?? null, detail: r?.detail || '',
+        error: r?.error ? tMsg(r.error_key, r.error_vars, r.error) : null,
         bytesDone: r?.bytes_done ?? null, bytesTotal: r?.bytes_total ?? null,
+        key: r?.key || '',
       });
       if (!r?.active) {
         clearInterval(_emuInstallPoll); _emuInstallPoll = null;
@@ -205,7 +211,13 @@ export function _pollInstall() {
         // Cores page needs to re-read too.
         await loadEmulatorStatus(true);
         if (_wizardOpen) return;
-        if (r?.error) toaster.toast({ title: emulatorAdvice(_emuStatus).name, body: r.error });
+        if (r?.key) {
+          const e = _emuStatus?.standalone?.find((s) => s.key === r.key);
+          // A failure is said on its row, a toast being easy to miss.
+          if (r.installed && e) {
+            toaster.toast({ title: e.name, body: e.active === false ? t('emulators.installedChoose') : t('port.installed') });
+          }
+        } else if (r?.error) toaster.toast({ title: emulatorAdvice(_emuStatus).name, body: r.error });
         else if (r?.installed) {
           // Folders the install moved off the emulator that was removed. Worth
           // saying: it changes where saves and BIOS files land from now on.
@@ -238,7 +250,35 @@ export async function startEmulatorInstall() {
   }
 }
 
+/** Shows again an install that outlived the page that started it. */
+export async function resumeInstall() {
+  const r = await emulatorInstallState().catch(() => null);
+  if (r?.active) _pollInstall();
+}
+
+/** Why it was not started, or ''. */
+export async function startStandaloneInstall(key: string): Promise<string> {
+  if (_emuInstall.active) return '';
+  const idle = { phase: '', pct: null, detail: '', error: null, bytesDone: null, bytesTotal: null };
+  _publishInstall({ ...idle, active: true, key });
+  const r = await installStandaloneEmulator(key).catch(() => null);
+  if (r?.success) { _pollInstall(); return ''; }
+  _publishInstall({ ...idle, active: false });
+  return r?.reason === 'playing' ? t('emuUpdates.closeGame')
+    : r?.reason === 'elsewhere' ? t('emuUpdates.elsewhere') : t('emuInstall.couldNotStart');
+}
+
+const NO_INSTALL: EmuInstall = { active: false, phase: '', pct: null, detail: '', error: null,
+                                 bytesDone: null, bytesTotal: null };
+
+/** The install of RetroDECK or RetroArch. */
 export function useEmulatorInstall(): EmuInstall {
+  const install = useAnyInstall();
+  return install.key ? NO_INSTALL : install;
+}
+
+/** The one running or last run, of whichever emulator. */
+export function useAnyInstall(): EmuInstall {
   const [, force] = useState(0);
   useEffect(() => {
     const f = () => force((n) => n + 1);

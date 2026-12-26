@@ -151,6 +151,9 @@ export const POPULATED_FIXTURES = {
     standalone: [
       { key: "eden", name: "Eden", installed: true, executable: "/home/t/AppImages/eden.AppImage", platforms: ["switch"] },
       { key: "cemu", name: "Cemu", installed: true, executable: "flatpak:info.cemu.Cemu", platforms: ["wii u"] },
+      { key: "rpcs3", name: "RPCS3", installed: false, executable: null, platforms: [], optional: true, active: false,
+        installable: "PlayStation 3" },
+      { key: "ryujinx", name: "Ryujinx", installed: false, executable: null, platforms: [], active: false, installable: "" },
     ],
     stale_paths: [], save_dirs: {}, bios_dir: "/home/t/bios",
     configured_paths: {}, default_paths: {}, expected_paths: {},

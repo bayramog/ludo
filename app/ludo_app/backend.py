@@ -99,7 +99,7 @@ try:
         build_sync_status, is_path_validly_downloaded, detect_retrodeck,
         platform_folder_candidates,
         flatpak_app_installed,
-        find_standalone_builds, standalone_spec,
+        INSTALLABLE_STANDALONES, find_standalone_builds, standalone_spec,
         _extract_archive, _archive_member_names, archive_launches_as_is, WIIU_SLUGS, resolve_wiiu_rom,
         always_unpacked,
         get_desktop_tile_status, add_desktop_tile, remove_desktop_tile,
@@ -112,7 +112,8 @@ try:
     )
     from romm_sync_engine import ps3_games, ps3_link
     from .ps3_add_ons import Ps3AddOns
-    from .emulator_updates import EmulatorUpdates
+    from .emulator_updates import WHY, EmulatorUpdates
+    from romm_sync_engine.updates import failure
     from romm_sync_engine import retrodeck_vita3k, vita_games
     from romm_sync_engine import shadps4, xenia
     from romm_sync_engine.i18n_msg import msg_fields
@@ -1073,7 +1074,7 @@ class LudoBackend:
     # Class-level default so emulator_install_state() answers before one starts.
     _emu_install: dict = {'active': False, 'phase': '', 'pct': None,
                           'detail': '', 'error': None, 'installed': False,
-                          'repaired': []}
+                          'repaired': [], 'key': ''}
 
     # Detached Switch firmware install: the task handle plus the progress the
     # frontend polls while it runs. Class-level defaults because _stop_sync,
@@ -6127,6 +6128,38 @@ class LudoBackend:
             logging.error(f"repair_emulator_paths error: {e}", exc_info=True)
             return {'success': False, 'message': str(e)}
 
+    @staticmethod
+    def _new_install(key=''):
+        """_emu_install as an install begins, of standalone emulator `key` or,
+        without one, of RetroDECK or RetroArch."""
+        return {'active': True, 'phase': 'Starting…', 'pct': None, 'detail': '',
+                'error': None, 'installed': False, 'repaired': [],
+                'bytes_done': None, 'bytes_total': None, 'key': key}
+
+    def _install_progress(self, phase, pct, detail='', done=None, total=None):
+        # Never let the reported percentage go backwards: flatpak
+        # restarts its own counter per component, and a bar that jumps
+        # back reads as a failed retry.
+        prev = self._emu_install.get('pct')
+        if pct is None:
+            # Lines like "Installation complete." carry no number. Hold
+            # the last one rather than dropping the bar back to
+            # indeterminate right as the install finishes.
+            pct = prev
+        elif prev is not None and pct < prev:
+            pct = prev
+        self._emu_install['phase'] = phase
+        self._emu_install['pct'] = pct
+        self._emu_install['detail'] = detail or ''
+        # Same one-way rule for the byte counter, and for the same
+        # reason: it sits next to the bar, so the two must agree.
+        if total:
+            self._emu_install['bytes_total'] = total
+        if done is not None:
+            prev_done = self._emu_install.get('bytes_done')
+            self._emu_install['bytes_done'] = (
+                done if prev_done is None else max(prev_done, done))
+
     async def install_emulator(self):
         """Start installing the emulator for this machine — RetroDECK, or
         RetroArch on ARM — as a per-user flatpak, in the background.
@@ -6140,40 +6173,16 @@ class LudoBackend:
             if not ra:
                 return {'success': False, 'message': 'RetroArch interface unavailable'}
             if self._emu_install.get('active'):
+                if self._emu_install.get('key'):
+                    return {'success': False, 'message': 'Another emulator is being installed'}
                 return {'success': True, 'message': 'Install already running'}
 
             support = ra.emulator_install_support()
             if not support['available']:
                 return {'success': False, 'message': support['reason']}
 
-            self._emu_install = {'active': True, 'phase': 'Starting…',
-                                 'pct': None, 'detail': '', 'error': None,
-                                 'installed': False, 'repaired': [],
-                                 'bytes_done': None, 'bytes_total': None}
-
-            def progress(phase, pct, detail='', done=None, total=None):
-                # Never let the reported percentage go backwards: flatpak
-                # restarts its own counter per component, and a bar that jumps
-                # back reads as a failed retry.
-                prev = self._emu_install.get('pct')
-                if pct is None:
-                    # Lines like "Installation complete." carry no number. Hold
-                    # the last one rather than dropping the bar back to
-                    # indeterminate right as the install finishes.
-                    pct = prev
-                elif prev is not None and pct < prev:
-                    pct = prev
-                self._emu_install['phase'] = phase
-                self._emu_install['pct'] = pct
-                self._emu_install['detail'] = detail or ''
-                # Same one-way rule for the byte counter, and for the same
-                # reason: it sits next to the bar, so the two must agree.
-                if total:
-                    self._emu_install['bytes_total'] = total
-                if done is not None:
-                    prev_done = self._emu_install.get('bytes_done')
-                    self._emu_install['bytes_done'] = (
-                        done if prev_done is None else max(prev_done, done))
+            self._emu_install = self._new_install()
+            progress = self._install_progress
 
             def run():
                 try:
@@ -6244,6 +6253,64 @@ class LudoBackend:
             self._emu_install = {'active': False, 'phase': '', 'pct': None,
                                  'error': str(e), 'installed': False}
             return {'success': False, 'message': str(e)}
+
+    async def install_standalone_emulator(self, key: str):
+        """Install a standalone emulator (INSTALLABLE_STANDALONES) from Flathub
+        in the background; emulator_install_state() tells how far."""
+        try:
+            return await asyncio.to_thread(self._start_standalone_install, key)
+        except Exception as e:
+            logging.error(f"install_standalone_emulator error: {e}", exc_info=True)
+            return {'success': False, 'reason': 'error', 'message': str(e)}
+
+    def _start_standalone_install(self, key):
+        ra = self._retroarch
+        if not ra or key not in INSTALLABLE_STANDALONES:
+            return {'success': False, 'reason': 'unknown'}
+        if self._emu_install.get('active'):
+            return {'success': False, 'reason': 'busy'}
+        if self._emulator_updates._playing():
+            return {'success': False, 'reason': 'playing'}
+        # The updates' lock: two flatpak runs at once would wait on each other,
+        # and the Decky plugin may be open as well.
+        lock = self._emulator_updates.exclusive()
+        if not lock:
+            return {'success': False, 'reason': 'elsewhere'}
+        spec = standalone_spec(key)
+        self._emu_install = self._new_install(key)
+
+        def run():
+            state = self._emu_install
+            try:
+                r = ra.install_emulator(progress_callback=self._install_progress,
+                                        app_id=spec['flatpak_id'])
+                if r.get('success'):
+                    state['installed'] = True
+                    logging.info(f"[EMU-INSTALL] {spec['name']} installed")
+                else:
+                    logging.warning(f"[EMU-INSTALL] {spec['name']}: {r.get('message')}")
+                    state.update(self._install_error(r.get('message')))
+            except Exception as e:
+                logging.error(f"[EMU-INSTALL] {spec['name']}: {e}", exc_info=True)
+                state.update(self._install_error(e))
+            finally:
+                lock.release()
+                state['detail'] = ''
+                state['active'] = False
+
+        try:
+            threading.Thread(target=run, daemon=True, name='emulator-install').start()
+        except RuntimeError:        # no thread to be had
+            lock.release()
+            self._emu_install['active'] = False
+            raise
+        return {'success': True}
+
+    @staticmethod
+    def _install_error(error):
+        """What to tell the user of a failed install, as an update's is told."""
+        why = WHY.get(failure(error)['why'], WHY[''])
+        return {'error': str(why), **msg_fields('error', why)}
 
     async def emulator_install_state(self):
         """Progress of the install started by install_emulator(). `pct` is None
