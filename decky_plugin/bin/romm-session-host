@@ -150,8 +150,9 @@ def main():
     # output to the log. Tee its stderr so a failure is diagnosable.
     try:
         with open(LOG, "a", encoding="utf-8") as logfh:
+            out = subprocess.DEVNULL if spec.get("quiet") else logfh
             proc = subprocess.Popen(argv, env=env, cwd=(cwd if cwd and os.path.isdir(cwd) else None),
-                                    stdout=logfh, stderr=logfh)
+                                    stdout=out, stderr=out)
         rc = proc.wait()
         _log("launcher exited rc=%s" % rc)
         # Stay the running game a moment longer. Steam applies a navigation

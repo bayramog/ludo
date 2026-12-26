@@ -10,8 +10,8 @@ The units are the ones Sigil builds, which is what Argosy pushes: a PS2 card
 holding just the game, a GameCube game's .gci (a flat zip when it has
 several), and otherwise the game's save folders in one zip: a PSP or PS3 game's
 SAVEDATA, a 3DS title's data and extdata, a Wii title's data, an Xbox game's
-UDATA, Xenia's content folder, a Wii U title's account and common saves, a
-Switch title's account and device saves. They go up as 'neutral', the name
+UDATA, Xenia's content folder, shadPS4's savedata folder, a Wii U title's
+account and common saves, a Switch title's account and device saves. They go up as 'neutral', the name
 RomM's channels give a unit any emulator of the platform can be given.
 """
 
@@ -23,7 +23,7 @@ import zipfile
 from pathlib import Path
 
 from . import (cemu_saves, emulator_saves, folder_saves, gamecube_saves, ps2_memcard, ps3_games,
-               retrodeck_vita3k, save_channels, sigil_saves, switch_emulators, title_ids,
+               retrodeck_vita3k, save_channels, shadps4, sigil_saves, switch_emulators, title_ids,
                vita_games, xbox_saves, xenia)
 
 
@@ -636,6 +636,49 @@ class Xbox360Unit(_FolderUnit):
         return '' if saves else 'Xenia has no profile yet. Create one in Xenia first'
 
 
+class Ps4Unit(_FolderUnit):
+    """A PS4 game's saves, from shadPS4's savedata folder."""
+
+    kind = 'ps4'
+
+    def _units(self):
+        return self.m._ps4_units()
+
+    def _saves(self):
+        """(save id, shadPS4's folder for its saves), None for what is unknown."""
+        title, base = self.m._ps4_title(self.rom_id), self.m._shadps4_data_dir()
+        return title, shadps4.save_folder(base, title) if title and base else None
+
+    def _collects(self):
+        return [lambda: shadps4.has_save(self._saves()[1])]
+
+    def stamp(self):
+        return shadps4.EMULATOR, None
+
+    def busy(self):
+        return super().busy() or ('shadPS4' if shadps4.is_running() else None)
+
+    def contents(self, data):
+        title = self.m._ps4_title(self.rom_id)
+        if not title:
+            return _files_of(data, 'a PS4 save')
+        try:
+            return shadps4.read(io.BytesIO(data), title)[0]
+        except (zipfile.BadZipFile, OSError, ValueError) as e:
+            raise UnreadableSave(f'not a PS4 save: {e}') from e
+
+    def waits(self, names):
+        if not self.m._ps4_title(self.rom_id):
+            return 'the game does not say which one it is'
+        base = self.m._shadps4_data_dir()
+        if base is None:
+            return 'shadPS4 is not here yet'
+        try:
+            return '' if shadps4.prepare(base) else shadps4.OLD_SAVES
+        except OSError as e:
+            return str(e)
+
+
 class WiiUUnit(_PackedUnit):
     """A Wii U title's account and common saves, from Cemu or its core.
     ``meta/`` travels along, but Cemu writes it on first boot: it is no save."""
@@ -775,4 +818,4 @@ class SwitchUnit(_PackedUnit):
 # (AutoSyncManager._unit_without_save).
 UNITS = {'ps2': Ps2Unit, 'gamecube': GciUnit, 'psp': PspUnit, '3ds': N3dsUnit,
          'wii': WiiUnit, 'xbox': XboxUnit, 'ps3': Ps3Unit, 'psvita': VitaUnit, 'xbox360': Xbox360Unit,
-         'wiiu': WiiUUnit, 'switch': SwitchUnit}
+         'ps4': Ps4Unit, 'wiiu': WiiUUnit, 'switch': SwitchUnit}

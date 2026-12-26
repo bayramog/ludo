@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, useState } from "react";
-import { t, tLanguage } from "./i18n";
+import { t, tLanguage, tMsg } from "./i18n";
 import { LibGame, LibGroup } from "./types";
 import { _dlSucceeded, _setDlActive, awaitDownload, claimDownloadStart, releaseDownloadStart, runCollectionBatch, useDownloadProgress, useIsDownloading } from "./downloads";
 import { V2, fmtPlayTime, roundBtn} from "./theme";
@@ -638,7 +638,8 @@ export const GameTile = memo(function GameTile({ game, onOpen, onActiveCover, fo
       // No success toast — the screen transitions to the launch immediately, so
       // the toast just races the thing it announces. Surface failures only.
       if (!r?.success && !offerCoreInstall(r, () => void doLaunch())) {
-        toaster.toast({ title: t('common.launchFailed'), body: r?.message || t('common.error') });
+        toaster.toast({ title: t('common.launchFailed'),
+          body: tMsg(r?.message_key, r?.message_vars, r?.message || t('common.error')) });
       }
     } catch (e) { toaster.toast({ title: t('common.launchFailed'), body: String(e) }); }
     finally { setBusy(null); }

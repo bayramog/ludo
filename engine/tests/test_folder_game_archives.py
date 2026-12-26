@@ -16,7 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from romm_sync_engine import cemu_saves, ps3_games, xenia  # noqa: E402
+from romm_sync_engine import cemu_saves, ps3_games, shadps4, xenia  # noqa: E402
 from romm_sync_engine.sync_core import RomMClient, resolve_wiiu_rom  # noqa: E402
 from test_folder_unpack_progress import Body, Details, Session  # noqa: E402
 
@@ -59,6 +59,12 @@ def download(root, slug, game, file_ids=None):
 
 
 def main():
+    with tempfile.TemporaryDirectory() as d:
+        dest, ok, _why = download(d, 'ps4', zipped({'CUSA00265/eboot.bin': b'x'}))
+        found = shadps4.resolve_rom(dest)
+        check('ps4: its archive is unpacked', (ok, found and found.name), (True, 'eboot.bin'))
+        check("ps4: the DLC's archive is left", (dest / 'Extra.zip').is_file(), True)
+
     for slug, resolve in (('ps3', ps3_games.resolve_rom), ('xbox360', xenia.resolve_rom)):
         with tempfile.TemporaryDirectory() as d:
             dest, ok, why = download(d, slug, zipped({'Game.iso': b'disc' * 100}))
