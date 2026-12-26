@@ -2690,7 +2690,8 @@ def _find_7z():
     """Locate a 7-Zip CLI binary, returning its path or None.
 
     Search order: $ROMM_7ZIP env override, the 7zz bundled for this machine in
-    bin/<arch>/ inside this package (SteamOS and handheld distros ship no 7z,
+    bin/<arch>/ on Linux or bin/windows-x86_64/7za.exe on Windows
+    (SteamOS and handheld distros ship no 7z,
     and the Decky zip carries no py7zr), a bin/7zz beside the package, then
     anything on PATH.
     """
@@ -2702,8 +2703,14 @@ def _find_7z():
     here = Path(__file__).resolve().parent
     machine = (_plat.machine() or '').lower()
     machine = {'amd64': 'x86_64', 'arm64': 'aarch64'}.get(machine, machine)
-    for cand in (here / 'bin' / machine / '7zz', here / 'bin' / '7zz',
-                 here.parent / 'bin' / '7zz'):
+    # The two 7zz files in the source tree are Linux ELF binaries.
+    bundled = ()
+    if sys.platform == 'win32' and machine == 'x86_64':
+        bundled = (here / 'bin' / 'windows-x86_64' / '7za.exe',)
+    elif sys.platform.startswith('linux'):
+        bundled = (here / 'bin' / machine / '7zz', here / 'bin' / '7zz',
+                   here.parent / 'bin' / '7zz')
+    for cand in bundled:
         if not cand.is_file():
             continue
         if not os.access(cand, os.X_OK):

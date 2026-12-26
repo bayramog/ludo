@@ -53,6 +53,15 @@ def drive(path):
     fat = ((length // cluster + 1) * 4 + 0xfff) & ~0xfff
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, 'wb') as f:
+        if sys.platform == 'win32':
+            # Mark the file sparse before extending it to the retail size.
+            import ctypes
+            import msvcrt
+            returned = ctypes.c_ulong()
+            handle = ctypes.c_void_p(msvcrt.get_osfhandle(f.fileno()))
+            if not ctypes.windll.kernel32.DeviceIoControl(
+                    handle, 0x900C4, None, 0, None, 0, ctypes.byref(returned), None):  # FSCTL_SET_SPARSE
+                raise ctypes.WinError()
         f.truncate(0x1DD156000)
         f.seek(start)
         f.write(struct.pack('<4sIIIH', b'FATX', 1, 32, 1, 0).ljust(0x1000, b'\xff'))

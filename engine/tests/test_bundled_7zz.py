@@ -43,6 +43,14 @@ def main():
         check(f'{arch}/7zz is committed and executable',
               f.is_file() and os.access(f, os.X_OK))
 
+    with mock.patch.object(sys, 'platform', 'win32'), \
+            mock.patch.object(platform, 'machine', return_value='AMD64'), \
+            mock.patch.dict(os.environ, {'ROMM_7ZIP': ''}), \
+            mock.patch.object(shutil, 'which', return_value=None):
+        check('Windows never runs the Linux x86_64 binary', sync_core._find_7z() is None)
+
+    if not sys.platform.startswith('linux'):
+        return 1 if FAILS else 0
     here = BIN / _machine() / '7zz'
     if not here.is_file():
         print(f'SKIP no 7zz for {_machine()}')
