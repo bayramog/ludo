@@ -3008,8 +3008,9 @@ def _sevenzip_total_size(exe, archive_path):
     """
     import subprocess, re
     try:
-        out = subprocess.run([exe, 'l', '-slt', str(archive_path)],
-                             capture_output=True, text=True, timeout=60).stdout
+        out = subprocess.run([exe, 'l', '-slt', '-sccUTF-8', str(archive_path)],
+                             capture_output=True, encoding='utf-8', errors='replace', timeout=60,
+                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)).stdout
     except Exception:
         return 0
     total = 0
@@ -3080,7 +3081,8 @@ def _extract_7z_cli(exe, archive_path, dest_dir, emit):
     total = _sevenzip_total_size(exe, archive_path)
     emit(0)
     cmd = [exe, 'x', '-y', '-bso0', '-bse0', f'-o{dest_dir}', str(archive_path)]
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
 
     stop = threading.Event()
     def _watch():

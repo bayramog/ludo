@@ -8,7 +8,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from unittest.mock import patch
 from urllib.request import Request, urlopen
 import zipfile
 
@@ -102,25 +101,7 @@ def check_saves(root):
     sys.path.append(str(tests))
     import test_xbox_saves as xbox
 
-    image = xbox.drive(root / "Kayıtlar" / "hdd.img")
-    original = image.stat().st_size
-    xbox.put(image, xbox.OTHER, xbox.unit(xbox.OTHER, {"slot/data": b"keep"}))
-    writes = []
-    callback = saves._WRITE_AT_FN
-
-    def record(fn):
-        def write_at(ctx, path, offset, data, size):
-            writes.append((offset, size))
-            return fn(ctx, path, offset, data, size)
-        return callback(write_at)
-
-    with patch.object(saves, "_WRITE_AT_FN", record):
-        xbox.put(image, xbox.GAME, xbox.unit(xbox.GAME, {"slot/data": b"progress"}))
-    assert any(offset > 0 and size > 0 for offset, size in writes)
-    assert image.stat().st_size == original
-    assert xbox.files(image, xbox.GAME)["slot/data"] == b"progress"
-    assert xbox.files(image, xbox.OTHER)["slot/data"] == b"keep"
-    print(f"Sigil V2 issued {len(writes)} write_at calls and preserved the other save", flush=True)
+    xbox.write_at_roundtrip(root)
 
 
 def main():

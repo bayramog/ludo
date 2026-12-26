@@ -109,6 +109,10 @@ def stage(resources, scratch, source, seven):
     subprocess.run([sys.executable, "-m", "pip", "--isolated", "install",
                     "--disable-pip-version-check", "--only-binary=:all:", "--require-hashes",
                     "--no-compile", "--target", site, "-r", LOCK], check=True)
+    # pip's command launchers point back at the build interpreter.
+    for scripts in ("Scripts", "bin"):
+        if (site / scripts).is_dir():
+            (site / scripts).rename(scratch / scripts)
     stage_sources(resources, site)
     notices = resources / "notices"
     notices.mkdir()
@@ -123,7 +127,7 @@ def stage(resources, scratch, source, seven):
     shutil.copy2(scratch / "extra/x64/7za.exe", native)
     shutil.copy2(scratch / "extra/License.txt", notices / "7-Zip-LICENSE.txt")
     for file in python.rglob("*"):
-        if file.suffix.lower() in (".exe", ".dll", ".pyd"):
+        if file.is_file() and file.suffix.lower() in (".exe", ".dll", ".pyd"):
             check_machine(file)
     manifest = {
         "python": PYTHON, "python_sha256": PYTHON_SHA256,
@@ -153,7 +157,7 @@ def main():
         scratch = Path(tmp)
         stage(scratch / "resources", scratch, args.sigil.resolve(), seven)
         (scratch / "resources").rename(output)
-    print(f"Staged Windows x64 backend at {output}")
+    print("Staged Windows x64 backend")
 
 
 if __name__ == "__main__":

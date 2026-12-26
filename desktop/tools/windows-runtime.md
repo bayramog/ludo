@@ -46,7 +46,8 @@ so a clean Windows 11 installation remains a separate release check.
   `uv pip compile engine/pyproject.toml desktop/backend/requirements.txt --python-version 3.14 --python-platform x86_64-pc-windows-msvc --only-binary :all: --generate-hashes -o resolved.txt`.
   Run `python -m pip download --only-binary=:all: --require-hashes -r resolved.txt -d wheels`.
   Keep each selected distribution's exact version and the matching wheel hash
-  from `python -m pip hash wheels/*.whl` in `windows-requirements.txt`.
+  from `Get-ChildItem wheels/*.whl | ForEach-Object { python -m pip hash $_.FullName }`
+  in `windows-requirements.txt`.
   Check the desktop requirements against both projects' runtime dependencies.
   Rerun the embedded job after any change. Wheel metadata and license files stay
   with their distributions.
