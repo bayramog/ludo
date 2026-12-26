@@ -7,7 +7,7 @@ import { launchGame, prepareSteamLaunch, downloadCore, getSyncEpoch, setCoreOver
 import { askSaveConflict } from "./saveConflict";
 import { askPs3Link } from "./ps3Link";
 import { useEffect, useRef, useState } from "react";
-import { t } from "./i18n";
+import { t, tMsg } from "./i18n";
 import { V2_FOCUS_STYLE } from "./focus";
 import { V2 } from "./theme";
 import { FaChevronRight, FaCog, FaPlay, FaPuzzlePiece, FaDownload, FaSync, FaTimes} from "react-icons/fa";
@@ -401,7 +401,8 @@ export async function runLaunch(romId: number, gameName: string, disc: string | 
       romId, gameName, disc, label, setBusy, onDone, siblingRomId))) {
       // The picker owns the outcome now — no toast.
     } else {
-      toaster.toast({ title: r?.title || t('common.launchFailed'), body: r?.message || t('common.error') });
+      toaster.toast({ title: r?.title || t('common.launchFailed'),
+        body: tMsg(r?.message_key, r?.message_vars, r?.message || t('common.error')) });
       // Self-heal a stale "downloaded" tile: if launch failed because the files
       // aren't actually there (deleted off-device in a prior session, cache not
       // yet reconciled), flip every cached surface back to not-downloaded so the

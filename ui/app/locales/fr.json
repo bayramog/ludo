@@ -748,6 +748,7 @@
   "launch.downloadedBiosFirst_one": "{{count}} fichier BIOS manquant téléchargé d'abord : {{files}}",
   "launch.downloadedBiosFirst_other": "{{count}} fichiers BIOS manquants téléchargés d'abord : {{files}}",
   "launch.gameStillRunning": "Un jeu tourne encore",
+  "engine.ps4NeedsUnpacked": "shadPS4 ne peut pas lancer un fichier .pkg. Il lui faut le jeu décompressé.",
   "launch.quitFirst": "Quittez-le avant d'en lancer un autre.",
   "profiles.notSignedIn": "Pas encore connecté",
   "profiles.couldNotSwitch": "Impossible de changer de profil",

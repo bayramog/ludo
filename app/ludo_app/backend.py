@@ -114,7 +114,8 @@ try:
     from .ps3_add_ons import Ps3AddOns
     from .emulator_updates import EmulatorUpdates
     from romm_sync_engine import retrodeck_vita3k, vita_games
-    from romm_sync_engine import xenia
+    from romm_sync_engine import shadps4, xenia
+    from romm_sync_engine.i18n_msg import msg_fields
     SYNC_CORE_AVAILABLE = True
 except ImportError as e:
     logging.warning(f"sync_core not available: {e}")
@@ -9561,6 +9562,9 @@ class LudoBackend:
         if p.is_dir() and vita_games.is_vita(platform_slug):
             target = vita_games.resolve_rom(p)
             return str(target) if target else None
+        if p.is_dir() and shadps4.is_ps4(platform_slug):
+            target = shadps4.resolve_rom(p)
+            return str(target) if target else None
         # And an Xbox 360 one, unless it is a game on several discs.
         if (p.is_dir() and xenia.is_xbox360(platform_slug)
                 and len(xenia.images(p)) < 2):
@@ -9667,7 +9671,7 @@ class LudoBackend:
             slug = g.get('platform_slug')
             if vita_games.is_vita(slug) or always_unpacked(slug) and not (
                     xenia.is_xbox360(slug) and len(xenia.images(g['local_path'])) > 1):
-                # One launch file per Wii U, PS3 or Vita title; there is nothing to pick.
+                # One launch file per Wii U, PS3, PS4 or Vita title; there is nothing to pick.
                 return {'success': True, 'discs': [], 'last': ''}
             discs = self._list_local_discs(g['local_path'], g.get('platform_slug'))
             last = self._get_last_disc(rom_id)
@@ -13405,7 +13409,8 @@ class LudoBackend:
                 except Exception as e:
                     logging.warning(f"could not persist last version: {e}")
             out = {'success': bool(ok),
-                   'message': msg or ('Launched' if ok else 'Launch failed')}
+                   'message': msg or ('Launched' if ok else 'Launch failed'),
+                   **msg_fields('message', msg)}
             if bios:
                 # Attached on success too: RetroArch "launches" fine and then
                 # sits on a black screen, so the warning is most useful exactly
@@ -14397,7 +14402,8 @@ class LudoBackend:
                 regions=g.get('regions'))
             if err or not cmd:
                 return {'success': False, 'steam_host': False,
-                        'message': err or 'Could not resolve launch command'}
+                        'message': err or 'Could not resolve launch command',
+                        **msg_fields('message', err)}
             # Eden binds player 1 to one pad by GUID, and a binding made with a
             # controller that is not the one in the user's hands leaves the game
             # running with no input at all. Repoint it if -- and only if -- the
@@ -14418,6 +14424,8 @@ class LudoBackend:
             # pass NO env — overriding it would clobber Steam's overlay preload.
             spec = {'argv': [str(c) for c in cmd], 'rom_name': g.get('name', ''),
                     'ts': time.time()}
+            if shadps4.APP_ID in cmd:
+                spec['quiet'] = True   # it logs without end
             spec_path = (CONFIG_DIR
                          / 'session' / 'launch-spec.json')
             spec_path.parent.mkdir(parents=True, exist_ok=True)

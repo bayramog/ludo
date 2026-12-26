@@ -33,10 +33,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from romm_sync_engine import (cemu_saves, emulator_saves, ps3_games, save_channels, sigil_saves, switch_emulators, sync_core,
+from romm_sync_engine import (cemu_saves, emulator_saves, ps3_games, save_channels, shadps4, sigil_saves, switch_emulators, sync_core,
                               xbox_saves, xenia)
 from romm_sync_engine.sync_core import AutoSyncManager  # noqa: E402
 import test_ps3_saves as ps3  # noqa: E402
+import test_ps4_saves as ps4  # noqa: E402
 import test_vita_saves as vita  # noqa: E402
 import test_wii_saves as wii  # noqa: E402
 import test_xbox360_saves as x360  # noqa: E402
@@ -130,7 +131,7 @@ class Device:
         m._title_id_index = None
         # Never the emulators of the machine the tests run on.
         m._ps3_bases = lambda: []
-        m._xenia_data_dir = lambda: None
+        m._xenia_data_dir = m._shadps4_data_dir = lambda: None
         m._eden_inventory_entries = m._cemu_inventory_entries = lambda: []
 
         def resolve(op, path, updated=None):
@@ -404,6 +405,32 @@ class Xbox360(Device):
         return zipped({f'{x360.GAME}/00000001/{n}': d for n, d in files.items()})
 
 
+class Ps4(Device):
+    slug, rom_ext, core, library = 'ps4', '', 'shadps4', 'shadps4'
+    stamp = ('shadps4', None)
+    modes, read_while_running, can_be_unmatched = ('core',), True, False
+    SFO = {f'{d}/sce_sys/param.sfo': ps4.SAVE_SFO for d in ('World@P1', 'Settings')}
+    ONE = {'World@P1/db/1.ldb': b'old' * 100, **SFO}
+    TWO = {**ONE, 'Settings/options.txt': b'second'}
+    NEWER = {**ONE, 'World@P1/db/1.ldb': b'newer' * 100}
+    OTHER = {**ONE, 'World@P1/db/1.ldb': b'other' * 100}
+    FOREIGN = zipped({'CUSA99999/World/db': b'z', 'CUSA99999/World/sce_sys/param.sfo': ps4.SAVE_SFO})
+
+    def __init__(self, tmp, name, server, **kw):
+        super().__init__(tmp, name, server, **kw)
+        root = tmp / 'roms' / 'ps4' / 'Folder'
+        ps4.game(root)
+        self.game['local_path'] = str(root)
+        self.base = self.root / 'shadPS4'
+        self.m._shadps4_data_dir = lambda: self.base
+
+    folder = property(lambda self: self.base / 'home/1000/savedata' / ps4.TITLE)
+
+    @staticmethod
+    def pack(files):
+        return zipped({f'{ps4.TITLE}/{n}': d for n, d in files.items()})
+
+
 class WiiU(Device):
     slug, rom_ext, core, library = 'wiiu', '.wua', 'cemu', 'cemu'
     stamp = ('cemu', None)
@@ -491,7 +518,7 @@ class Switch(Device):
 
 
 BASE = (GameCube, Psp, N3ds)
-KINDS = BASE + ((Wii, Xbox, Ps3, Vita) if sigil_saves.available() else ()) + (Xbox360, WiiU, WiiUCore, Switch)
+KINDS = BASE + ((Wii, Xbox, Ps3, Vita) if sigil_saves.available() else ()) + (Xbox360, Ps4, WiiU, WiiUCore, Switch)
 
 
 @contextlib.contextmanager
@@ -658,7 +685,7 @@ def test_wrong_saves():
 @contextlib.contextmanager
 def emulator_running(cls):
     """The emulator of a platform RetroArch has no part in."""
-    module, name = {Xbox360: (xenia, 'is_running'), WiiU: (emulator_saves, 'cemu_is_running'),
+    module, name = {Xbox360: (xenia, 'is_running'), Ps4: (shadps4, 'is_running'), WiiU: (emulator_saves, 'cemu_is_running'),
                     WiiUCore: (emulator_saves, 'cemu_is_running'),
                     Switch: (emulator_saves, 'switch_is_running'),
                     Xbox: (xbox_saves, 'is_running'), Ps3: (ps3_games, 'is_running')}[cls]
