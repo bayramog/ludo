@@ -109,7 +109,7 @@ export function useEmulatorUpdates(): EmulatorUpdates {
 
 /** Keeps the pad where it is in a list whose rows go once updated: on the row
  *  that takes the place of the one it was on. */
-function useFocusKept(keys: string) {
+export function useFocusKept(keys: string) {
   const list = useRef<HTMLDivElement>(null);
   const shown = useRef(keys);
   const at = useRef(-1);
@@ -148,7 +148,8 @@ export const runProgress = (run: EmulatorUpdatesState['run']) => (run.waiting ? 
 export const failures = (run?: EmulatorUpdatesState['run']) =>
   new Map((run?.failed || []).map((f) => [f.id, tMsg(f.message_key, undefined, f.message)]));
 
-export function EmulatorUpdatesSection({ updates }: { updates: EmulatorUpdates }) {
+/** `blocked` while an emulator is being installed: one download at a time. */
+export function EmulatorUpdatesSection({ updates, blocked }: { updates: EmulatorUpdates; blocked?: boolean }) {
   const { state, looking, refused, look, install, setAuto } = updates;
   const [coresOpen, setCoresOpen] = useState(false);
   const items = state?.items || [];
@@ -162,7 +163,7 @@ export function EmulatorUpdatesSection({ updates }: { updates: EmulatorUpdates }
 
   const updateRow = (u: EmulatorUpdate) => {
     const now = updating && run?.id === u.id;
-    const idle = !run?.active && !u.desktop_only;
+    const idle = !run?.active && !blocked && !u.desktop_only;
     const error = failed.get(u.id);
     const versions = withDates(u.current ? `${u.current} → ${u.latest}` : u.latest);
     return (
@@ -205,7 +206,7 @@ export function EmulatorUpdatesSection({ updates }: { updates: EmulatorUpdates }
         rows.push(
           <V2CardRow key="all-cores" icon={<FaDownload size={14} />} focusable
             title={t('emuUpdates.allCores')}
-            onClick={run?.active ? undefined : () => install(picked.map((c) => c.id))} />
+            onClick={run?.active || blocked ? undefined : () => install(picked.map((c) => c.id))} />
         );
       }
       rows.push(...cores.map(updateRow));

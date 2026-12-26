@@ -29,7 +29,7 @@ from . import events as _events
 from . import proc_watch
 from .flatpak_updates import progress_in
 from .i18n_msg import Msg, msg_fields
-from .updates import GITHUB_ANSWER_LASTS, CheckFailed, UpdateFailed, failure, https_only
+from .updates import GITHUB_ANSWER_LASTS, ROOM, CheckFailed, UpdateFailed, failure, https_only
 from . import libretro_systems
 from . import (cemu_saves, eden_config, emulator_saves, folder_saves, gamecube_saves,
                pcsx2_standalone, play_sessions, ps2_memcard, save_channels,
@@ -1418,6 +1418,16 @@ STANDALONE_EMULATORS = {
 # value), and without that the platform stays on RetroArch. Same spec shape as
 # above, so detection and the build picker work unchanged.
 OPTIONAL_STANDALONE_EMULATORS = {**pcsx2_standalone.specs(), **rpcs3_standalone.specs()}
+
+
+# The standalone emulators Ludo offers to install, by the console the UI names.
+# Only what Flathub carries, for x86_64 alone, and no Switch emulator.
+INSTALLABLE_STANDALONES = {
+    'pcsx2': 'PlayStation 2',
+    'rpcs3': 'PlayStation 3',
+    shadps4.KEY: 'PlayStation 4',
+    'cemu': 'Wii U',
+}
 
 
 def standalone_spec(key):
@@ -10443,8 +10453,26 @@ class RetroArchInterface:
                 out.append({'key': key, 'name': spec['name'],
                             'installed': bool(exe), 'executable': exe,
                             'platforms': list(spec['platforms']) if active else [],
-                            'optional': optional, 'active': active})
+                            'optional': optional, 'active': active,
+                            # The console it is for when Ludo can install it.
+                            'installable': ('' if exe or self._cannot_install_standalone(key)
+                                            else INSTALLABLE_STANDALONES[key])})
         return out
+
+    @staticmethod
+    def _cannot_install_standalone(key):
+        """Why Ludo can't install standalone emulator `key` here, or ''."""
+        import platform as _plat
+        if key not in INSTALLABLE_STANDALONES:
+            return f'Not an emulator Ludo installs: {key}'
+        if sys.platform != 'linux' or _plat.machine().lower() not in ('x86_64', 'amd64'):
+            return 'Not available for this device'
+        if not shutil.which('flatpak'):
+            return 'Flatpak is not installed'
+        # Root's own flatpaks are invisible to the user who has to launch them.
+        if hasattr(os, 'geteuid') and os.geteuid() == 0:
+            return 'Ludo is running as root'
+        return ''
 
     @staticmethod
     def _eden_user_args(executable):
@@ -13116,7 +13144,8 @@ class RetroArchInterface:
     def install_emulator(self, progress_callback=None, app_id=None):
         """Install an emulator as a per-user flatpak.
 
-        `app_id` is RETROARCH_APP_ID or RETRODECK_APP_ID. It defaults to
+        `app_id` is RETROARCH_APP_ID, RETRODECK_APP_ID or the flatpak of one of
+        INSTALLABLE_STANDALONES. It defaults to
         RetroArch, not to emulator_install_target(): this module is shared, and
         a caller written before RetroDECK was installable must keep getting what
         it asked for. Ludo passes the target explicitly.
@@ -13132,21 +13161,28 @@ class RetroArchInterface:
 
         Returns {'success': bool, 'message': str, 'status': emulator_status()}.
         """
-        support = self.emulator_install_support()
-        if not support['available']:
-            return {'success': False, 'message': support['reason'],
+        standalone = next((k for k in INSTALLABLE_STANDALONES
+                           if app_id and standalone_spec(k)['flatpak_id'] == app_id), '')
+        if standalone:
+            refused = self._cannot_install_standalone(standalone)
+        else:
+            support = self.emulator_install_support()
+            refused = '' if support['available'] else support['reason']
+        if refused:
+            return {'success': False, 'message': refused,
                     'status': self.emulator_status()}
 
         import subprocess
 
         app_id = app_id or self.RETROARCH_APP_ID
-        if app_id not in (self.RETROARCH_APP_ID, self.RETRODECK_APP_ID):
+        if not standalone and app_id not in (self.RETROARCH_APP_ID, self.RETRODECK_APP_ID):
             return {'success': False, 'message': f'Not an emulator Ludo installs: {app_id}',
                     'status': self.emulator_status()}
         if app_id == self.RETRODECK_APP_ID and not self.retrodeck_exists_here():
             return {'success': False, 'message': 'RetroDECK is not available for this device',
                     'status': self.emulator_status()}
-        name = self._INSTALL_LABELS[app_id]
+        name = (standalone_spec(standalone)['name'] if standalone
+                else self._INSTALL_LABELS[app_id])
 
         env = self._host_subprocess_env()
 
@@ -13194,6 +13230,12 @@ class RetroArchInterface:
         total_bytes, step_sizes = self._probe_install_size(env, app_id)
         if total_bytes:
             print(f"📦 {name} install: {total_bytes / 1000 ** 2:.0f} MB to download")
+        # Unpacked, a download takes about twice its size, beside the download.
+        if standalone and total_bytes:
+            free = shutil.disk_usage(Path.home()).free
+            if free < 3 * total_bytes + ROOM:
+                return {'success': False, 'status': self.emulator_status(),
+                        'message': f'Not enough free space: {free / 1000 ** 2:.0f} MB left'}
 
         # 3. The install itself. Hundreds of MB plus the runtime, so the timeout
         #    is generous and progress is streamed rather than waited on.
@@ -13289,7 +13331,9 @@ class RetroArchInterface:
         #    command) was resolved against "no emulator" and is now wrong.
         report('Finishing')
         status = self.refresh_installation()
-        if not status.get('installed'):
+        found = (find_standalone_executable(standalone, standalone_spec(standalone), self.settings)
+                 if standalone else status.get('installed'))
+        if not found:
             return {'success': False,
                     'message': f'{name} installed but could not be detected — try restarting Ludo',
                     'status': status}

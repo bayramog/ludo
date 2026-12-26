@@ -282,4 +282,36 @@ describe("Emulator updates", { skip: SKIP }, () => {
     assert.ok(text.includes("Everything is up to date"), text.slice(0, 400));
     assert.ok(!text.includes("Update all"));
   }));
+
+  const answer = (r, rpc, result, calls) => r.page.route(`**/api/${rpc}`, (route) => {
+    calls?.push(route.request().postDataJSON().args[0]);
+    return route.fulfill({ contentType: "application/json", body: JSON.stringify({ result: result() }) });
+  });
+
+  test("an emulator that isn't here can be installed", () => onPage(base, async (r, picks) => {
+    const { text } = await r.probe();
+    assert.ok(!text.includes("Ryujinx"), "one Ludo can't install is listed");
+    const calls = [];
+    let state = { active: true, key: "rpcs3", pct: 42 };
+    await answer(r, "install_standalone_emulator", () => ({ success: true }), calls);
+    await answer(r, "emulator_install_state", () => state);
+    await row(r, "For PlayStation 3 games").click();
+    await row(r, "Installing… 42%").click();
+    await r.page.getByText("Update all (3)").click();
+    await r.settle(300);
+    assert.deepEqual([calls, picks], [["rpcs3"], []], "one download at a time");
+    state = { active: false, key: "rpcs3", error: "in English", error_key: "emuUpdates.noSpace" };
+    await row(r, "Not enough free space on the disk").click();
+    await sent(calls, ["rpcs3", "rpcs3"]);
+  }));
+
+  test("an install refused says why", () => onPage(base, async (r) => {
+    await answer(r, "install_standalone_emulator", () => ({ success: false, reason: "playing" }));
+    await row(r, "For PlayStation 3 games").click();
+    await r.page.getByText("Close the game or emulator first.").waitFor();
+  }));
+
+  test("an install that outlived its page is shown", () => onPage(base, async (r) => {
+    await row(r, "Installing… 7%").waitFor();
+  }, { more: { emulator_install_state: { active: true, key: "rpcs3", pct: 7 } } }));
 });
