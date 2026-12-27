@@ -8190,7 +8190,43 @@ class RomMClient:
         
         return None
 
-class RetroArchInterface:
+class _SwitchAddOns:
+    """The Switch updates/DLC folder: a launch and a sync both need it."""
+
+    def switch_rom_dir(self):
+        """The Switch platform's ROM directory, or None when there isn't one."""
+        try:
+            base = Path(self.settings.get('Download', 'rom_directory', '') or '')
+            if not str(base) or str(base) == '.':
+                return None
+            for name in (platform_folder_name('switch'), 'switch'):
+                candidate = base / name
+                if candidate.is_dir():
+                    return candidate
+        except Exception:
+            pass
+        return None
+
+    def switch_extcontent_dir(self):
+        """The existing updates/DLC folder, or None."""
+        rom_dir = self.switch_rom_dir()
+        return switch_content.extcontent_dir(rom_dir) if rom_dir else None
+
+    def refresh_ryujinx_add_ons(self):
+        """List the updates/DLC folder's files in Ryujinx, which takes add-ons
+        by path. Cheap when nothing changed. Returns False when it can't, or
+        when Ryujinx is not the emulator in use."""
+        if switch_emulators.active(self.settings) != 'ryujinx':
+            return False
+        folder = self.switch_extcontent_dir()
+        base = ryujinx.data_dir(self.settings)
+        if base is None or folder is None:
+            return False
+        ryujinx.refresh_add_ons(base, folder, emulator_saves.find_prod_keys())
+        return True
+
+
+class RetroArchInterface(_SwitchAddOns):
     """Interface for RetroArch network commands and file monitoring"""
     
     def __init__(self, settings=None):
@@ -10504,19 +10540,6 @@ class RetroArchInterface:
             logging.warning(f"Ryujinx user for this profile unavailable: {e}")
         return args
 
-    def refresh_ryujinx_add_ons(self):
-        """List the updates/DLC folder's files in Ryujinx, which takes add-ons
-        by path. Cheap when nothing changed. Returns False when it can't, or
-        when Ryujinx is not the emulator in use."""
-        if switch_emulators.active(self.settings) != 'ryujinx':
-            return False
-        folder = self.switch_extcontent_dir()
-        base = ryujinx.data_dir(self.settings)
-        if base is None or folder is None:
-            return False
-        ryujinx.refresh_add_ons(base, folder, emulator_saves.find_prod_keys())
-        return True
-
     @staticmethod
     def _cemu_account_args(executable):
         """-a <id> so Cemu plays as the current profile's own account, whose
@@ -10565,12 +10588,14 @@ class RetroArchInterface:
             grants = [f'--filesystem={grant_root}:ro']
             if key == 'cemu' and executable == retrodeck_cemu.EXECUTABLE:
                 grants += retrodeck_cemu.run_options()
-            if key == 'ryujinx':
-                # It opens updates and DLC where they are, and a data folder
-                # set by the user can be anywhere.
+            if key in ('eden', 'ryujinx'):
+                # They open updates and DLC where they are: beside the folder
+                # of a game that has its own.
                 extra = self.switch_extcontent_dir()
                 if extra:
                     grants.append(f'--filesystem={extra}:ro')
+            if key == 'ryujinx':
+                # A data folder set by the user can be anywhere.
                 custom = ryujinx.configured_data_dir()
                 if custom and custom.is_dir():
                     grants.append(f'--filesystem={custom}')
@@ -14510,7 +14535,7 @@ class RetroArchInterface:
         except Exception as e:
             return False, f"Failed to toggle setting: {e}"
 
-class AutoSyncManager:
+class AutoSyncManager(_SwitchAddOns):
     """Manages automatic synchronization of saves/states between RetroArch and RomM"""
     
     def __init__(self, romm_client, retroarch, settings, log_callback, get_games_callback, parent_window=None, rom_removed_callback=None):
@@ -19463,25 +19488,6 @@ class AutoSyncManager:
         if mode == switch_content.MODE_EXTCONTENT:
             self.register_switch_extcontent_dir()
         return mode
-
-    def switch_rom_dir(self):
-        """The Switch platform's ROM directory, or None when there isn't one."""
-        try:
-            base = Path(self.settings.get('Download', 'rom_directory', '') or '')
-            if not str(base) or str(base) == '.':
-                return None
-            for name in (platform_folder_name('switch'), 'switch'):
-                candidate = base / name
-                if candidate.is_dir():
-                    return candidate
-        except Exception:
-            pass
-        return None
-
-    def switch_extcontent_dir(self):
-        """The existing updates/DLC folder, or None."""
-        rom_dir = self.switch_rom_dir()
-        return switch_content.extcontent_dir(rom_dir) if rom_dir else None
 
     def register_switch_extcontent_dir(self):
         """Create the extcontent folder and tell the emulator about it.
