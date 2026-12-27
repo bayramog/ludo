@@ -37,7 +37,7 @@ const SKIP = !playwright
     : false;
 
 /**
- * The eleven routes startApp() registers, and a phrase each one owns.
+ * The routes startApp() registers, and a phrase each one owns.
  *
  * The phrase is the assertion that matters. "It mounted" only proves React
  * survived; a page that renders its shell and silently drops its body still
@@ -50,6 +50,9 @@ const ROUTES = [
   { path: "/romm-sync-stats", says: "PLATFORMS" },
   { path: "/romm-sync-cores", says: "Emulator Cores" },
   { path: "/romm-sync-emulators", says: "Emulators" },
+  { path: "/romm-sync-emulator-settings", says: "Global settings" },
+  { path: "/romm-sync-emulator-settings-global", says: "Applies to the emulators" },
+  { path: "/romm-sync-emulator-settings-one", says: "No emulator selected" },
   { path: "/romm-sync-bios", says: "BIOS" },
   { path: "/romm-sync-platforms", says: "Platforms" },
   { path: "/romm-sync-regions", says: "Region order" },

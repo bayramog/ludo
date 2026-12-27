@@ -118,6 +118,9 @@ try:
     from romm_sync_engine import retrodeck_vita3k, vita_games
     from romm_sync_engine import shadps4, xenia
     from romm_sync_engine.i18n_msg import msg_fields
+    from romm_sync_engine.emulator_config import languages as console_languages
+    from romm_sync_engine.emulator_config.language import EmulatorLanguage
+    from romm_sync_engine.emulator_config.retroarch import core_key
     SYNC_CORE_AVAILABLE = True
 except ImportError as e:
     logging.warning(f"sync_core not available: {e}")
@@ -1328,6 +1331,8 @@ class LudoBackend:
         self._emulator_updates = EmulatorUpdates(self) if SYNC_CORE_AVAILABLE else None
         RomMClient.region_order_source = self._saved_region_order
         RomMClient.language_source = self._saved_language
+        if SYNC_CORE_AVAILABLE:
+            console_languages.follow_steam(self._host.in_steam)
         logging.info(f"Ludo backend {self._host.version} on host "
                      f"{self._host.name!r} (updates from {self._host.asset_suffix})")
 
@@ -2087,6 +2092,7 @@ class LudoBackend:
         offline. Called after every successful fetch. Best-effort: never raises
         into the caller (a failed snapshot must not break a working session)."""
         try:
+            self._platforms_may_have_changed()
             url = self._settings.get('RomM', 'url') if self._settings else ''
             self._persist_group_rows(url)
             data = {
@@ -2280,6 +2286,7 @@ class LudoBackend:
                     logging.warning("Snapshot platform marks unusable; ignoring")
             logging.info(f"Hydrated {len(self._available_games)} games from snapshot "
                          f"(fetched {self._snapshot_fetched_at})")
+            self._platforms_may_have_changed()
             return self._snapshot_fetched_at
         except Exception as e:
             logging.warning(f"Failed to hydrate library snapshot: {e}")
@@ -5096,6 +5103,7 @@ class LudoBackend:
                     except Exception as e:
                         logging.warning(f"could not point RetroArch at the save folder: {e}")
                 status = ra.refresh_installation()
+                self._settle_emulators()
             return {'success': True, 'changed': changed, **status}
         except Exception as e:
             logging.error(f"set_library_paths error: {e}", exc_info=True)
@@ -6257,6 +6265,7 @@ class LudoBackend:
                             self._start_sync()
                         except Exception as e:
                             logging.error(f"restart after emulator install: {e}", exc_info=True)
+                        self._settle_emulators()
                 except Exception as e:
                     logging.error(f"install_emulator error: {e}", exc_info=True)
                     self._emu_install['error'] = str(e)
@@ -6310,6 +6319,7 @@ class LudoBackend:
                 if r.get('success'):
                     state['installed'] = True
                     logging.info(f"[EMU-INSTALL] {spec['name']} installed")
+                    self._settle_emulators()
                 else:
                     logging.warning(f"[EMU-INSTALL] {spec['name']}: {r.get('message')}")
                     state.update(self._install_error(r.get('message')))
@@ -6401,19 +6411,8 @@ class LudoBackend:
                 return {'success': False, 'mappings': [], 'available_cores': [],
                         'message': 'RetroArch interface unavailable'}
             available = sorted(ra.get_available_cores().keys())
-            # Unique platforms (slug + label) that have at least one DOWNLOADED
-            # game — the core choice only matters for games you can actually
-            # launch locally, so platforms with nothing downloaded are hidden.
-            seen, rows = set(), []
-            for g in (self._available_games or []):
-                if not g.get('is_downloaded'):
-                    continue
-                slug = g.get('platform_slug') or (g.get('romm_data') or {}).get('platform_slug')
-                if not slug or slug in seen:
-                    continue
-                seen.add(slug)
-                label = self._platform_name_for(g)
-                rows.append(self._core_mapping(label, slug))
+            rows = [self._core_mapping(label, slug)
+                    for slug, label in self._played_platforms().items()]
             rows.sort(key=lambda r: (r['platform_name'] or '').lower())
             support = ra.core_download_support()
             return {'success': True, 'available_cores': available, 'mappings': rows,
@@ -6424,6 +6423,18 @@ class LudoBackend:
         except Exception as e:
             logging.error(f"get_core_mappings error: {e}", exc_info=True)
             return {'success': False, 'mappings': [], 'available_cores': [], 'message': str(e)}
+
+    def _played_platforms(self) -> dict:
+        """{slug: label} of the platforms that have at least one DOWNLOADED
+        game — the core choice only matters for games you can actually launch
+        locally, so platforms with nothing downloaded are hidden."""
+        found = {}
+        for g in list(self._available_games or []):
+            if g.get('is_downloaded'):
+                slug = g.get('platform_slug') or (g.get('romm_data') or {}).get('platform_slug')
+                if slug and slug not in found:
+                    found[slug] = self._platform_name_for(g)
+        return found
 
     def _core_mapping(self, label, slug):
         """One platform's row on the Emulator Cores page."""
@@ -6441,7 +6452,64 @@ class LudoBackend:
             info['standalone'] = standalone
             info['resolved_core'] = standalone['name'] if standalone['installed'] else ''
             info['source'] = 'standalone' if standalone['installed'] else 'none'
+        # What runs the platform's games, as the emulators' settings name it.
+        core = info.get('resolved_core')
+        info['emulator'] = (standalone.get('key') if standalone
+                            else core_key(core) if core else '')
         return info
+
+    # ── the emulators in use, and their settings ────────────────────────────
+
+    def _emulators_used(self) -> dict:
+        """{key: name} of the emulators and cores here that run the user's
+        games, by the keys of the emulators' settings."""
+        used = {}
+        for slug, label in self._played_platforms().items():
+            row = self._core_mapping(label, slug)
+            standalone = row.get('standalone') or {}
+            if row['emulator'] and row.get('resolved_core'):
+                used[row['emulator']] = (
+                    self.core_label(row['resolved_core'])
+                    if row['emulator'].startswith('core_')
+                    else standalone.get('name') or row['resolved_core'])
+        # Standalone emulators, then cores, each by name.
+        return dict(sorted(used.items(), key=lambda e: (
+            e[0].startswith('core_'), e[1].casefold())))
+
+    def _emulator_language(self):
+        return EmulatorLanguage(self._retroarch, self._settings, self._emulators_used())
+
+    # The platforms the emulators were last settled for.
+    _settled_platforms: frozenset = frozenset()
+
+    def _platforms_may_have_changed(self):
+        """The library was read or changed: a platform with its first game can
+        bring in an emulator that hasn't had the user's settings yet."""
+        try:
+            if not self._retroarch or not self._settings:
+                return
+            platforms = frozenset(self._played_platforms())
+            if platforms != self._settled_platforms:
+                self._settled_platforms = platforms
+                self._settle_emulators()
+        except Exception as e:      # the library matters more
+            logging.error(f"looking for new platforms: {e}", exc_info=True)
+
+    def _settle_emulators(self):
+        """Give the emulators in use the settings chosen for them, in the
+        background. Called when which ones are in use may have changed."""
+        if not self._retroarch or not self._settings:
+            return
+
+        def run():
+            try:
+                # Asked first: most users never chose anything.
+                if EmulatorLanguage(self._retroarch, self._settings).in_use():
+                    done = self._emulator_language().settle()
+                    logging.info(f"Emulators in use, their settings: {done}")
+            except Exception as e:
+                logging.error(f"settling the emulators: {e}", exc_info=True)
+        threading.Thread(target=run, daemon=True, name='settle-emulators').start()
 
     async def download_core(self, core: str):
         """Install one core from the libretro buildbot (RetroArch's own core
@@ -6461,6 +6529,7 @@ class LudoBackend:
                 lock.release()
             if result.get('success'):
                 logging.info(f"Installed emulator core: {core}")
+                self._settle_emulators()    # it can be a platform's from now on
             elif result.get('why'):
                 said = (CORE_DAMAGED if result['why'] == 'damaged'
                         else WHY.get(result['why'], WHY['']))
@@ -6507,6 +6576,7 @@ class LudoBackend:
             if not ra:
                 return {'success': False, 'message': 'RetroArch interface unavailable'}
             ra.set_core_override(slug, core or '')
+            self._settle_emulators()
             # Recompute so the UI reflects the new source/resolved core.
             label = slug
             for g in (self._available_games or []):
@@ -10852,6 +10922,50 @@ class LudoBackend:
             logging.error(f"get_romm_artwork error: {e}", exc_info=True)
             return {'success': False, 'art': {}}
 
+    async def get_emulator_languages(self):
+        """Emulator settings: the language of all, this machine's own, each
+        emulator with its choices and what it is set to now (`used` for those
+        that run the user's games), and under `others` the ones in use Ludo has
+        nothing to set in."""
+        try:
+            if not self._retroarch or not self._settings:
+                return {'success': False, 'message': 'RetroArch interface unavailable'}
+            return {'success': True, **await asyncio.to_thread(
+                lambda: self._emulator_language().describe())}
+        except Exception as e:
+            logging.error(f"get_emulator_languages error: {e}", exc_info=True)
+            return {'success': False, 'message': str(e)}
+
+    async def set_emulator_language(self, emulator, choice=''):
+        """Save a language choice and write it into the emulators it is for:
+        one, or 'default' for all those without a choice of their own.
+
+        `results` has what came of each; `success` only means the choice was
+        saved. One that couldn't be set now is set when it next starts a game.
+        """
+        try:
+            if not self._retroarch or not self._settings:
+                return {'success': False, 'message': 'RetroArch interface unavailable'}
+            return {'success': True, **await asyncio.to_thread(
+                lambda: self._emulator_language().choose(
+                    str(emulator or ''), str(choice or '')))}
+        except Exception as e:
+            logging.error(f"set_emulator_language error: {e}", exc_info=True)
+            return {'success': False, 'message': str(e)}
+
+    async def set_emulator_region(self, emulator, region=''):
+        """The same for the console region of one emulator, '' for the one that
+        goes with its language."""
+        try:
+            if not self._retroarch or not self._settings:
+                return {'success': False, 'message': 'RetroArch interface unavailable'}
+            return {'success': True, **await asyncio.to_thread(
+                lambda: self._emulator_language().choose_region(
+                    str(emulator or ''), str(region or '')))}
+        except Exception as e:
+            logging.error(f"set_emulator_region error: {e}", exc_info=True)
+            return {'success': False, 'message': str(e)}
+
     async def list_emulator_builds(self, key='eden'):
         """Every install of a standalone emulator, plus which one is selected.
 
@@ -10907,6 +11021,7 @@ class LudoBackend:
                     return {'success': False, 'status': 'running'}
                 self._settings.set('Emulators', 'switch_emulator', key)
                 logging.info(f"Switch emulator set to {key}")
+                self._settle_emulators()
                 copied = 0
                 try:
                     copied = sync.carry_switch_saves()['copied']
@@ -10931,6 +11046,7 @@ class LudoBackend:
                 return {'success': False, 'message': 'Settings unavailable'}
             self._settings.set('Emulators', f'{key}_path', str(path or ''))
             logging.info(f"{key} build set to {path or 'automatic'}")
+            self._settle_emulators()        # another build, another settings file
             return {'success': True}
         except Exception as e:
             logging.error(f"set_emulator_build error: {e}", exc_info=True)

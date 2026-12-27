@@ -189,9 +189,9 @@ cp -r "${SCRIPT_DIR}/dist/assets"          "${TMP_DIR}/${PLUGIN_NAME}/dist/"   #
 cp -rL "${SCRIPT_DIR}/py_modules/"* "${TMP_DIR}/${PLUGIN_NAME}/py_modules/"
 # Remove unnecessary files
 rm -rf "${TMP_DIR}/${PLUGIN_NAME}/py_modules/__pycache__" "${TMP_DIR}/${PLUGIN_NAME}/py_modules/bin" "${TMP_DIR}/${PLUGIN_NAME}/py_modules/"*.dist-info \
-    "${TMP_DIR}/${PLUGIN_NAME}/py_modules/_native/"*/*.dist-info \
-    "${TMP_DIR}/${PLUGIN_NAME}/py_modules/romm_sync_engine/__pycache__" \
-    "${TMP_DIR}/${PLUGIN_NAME}/py_modules/ludo_app/__pycache__"
+    "${TMP_DIR}/${PLUGIN_NAME}/py_modules/_native/"*/*.dist-info
+find "${TMP_DIR}/${PLUGIN_NAME}/py_modules/romm_sync_engine" "${TMP_DIR}/${PLUGIN_NAME}/py_modules/ludo_app" \
+    -name __pycache__ -type d -prune -exec rm -rf {} +
 # The artwork is package data of ludo_app now, so the `cp -rL py_modules/*`
 # above already vendored it at py_modules/ludo_app/assets/ — which is where
 # backend.py looks. This copy is only for the plugin-root logo Decky Loader

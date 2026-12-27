@@ -70,6 +70,41 @@ export const listEmulatorBuilds = callable<[string], {
 // Eden or Ryujinx for Switch games. Copies the saves over to the one picked.
 export const setSwitchEmulator = callable<[string], {
   success: boolean; status: string; copied?: number }>("set_switch_emulator");
+/** An emulator or core Ludo can set the console language of. Its choice:
+ *  '' follows the one for all, else like that one. */
+export type EmulatorSettings = {
+  key: string; name: string; choice: string;
+  /** Does it run any of the user's games? */
+  used: boolean;
+  /** The one it is in now, '' when that can't be told. */
+  language: string;
+  languages: string[];
+  /** Its own console region, '' for the one that goes with its language. */
+  region_choice: string;
+  /** The region it is set to now, and the one its language gives. */
+  region: string; region_auto: string;
+  /** Empty when the emulator has no region to set. */
+  regions: string[];
+};
+export type EmulatorSettingResult = { key: string; name: string;
+  status: "changed" | "already" | "restored" | "untouched" | "running" | "no-config" | "unsupported" | "failed" };
+export type AllEmulatorSettings = {
+  success: boolean; message?: string;
+  /** For all of them: 'off', 'system' or a language code. */
+  choice: string;
+  /** This machine's own language, '' when unknown. */
+  system: string;
+  languages: string[]; emulators: EmulatorSettings[];
+  /** The emulators and cores in use with nothing to set. */
+  others: { key: string; name: string }[];
+};
+export const getEmulatorLanguages = callable<[], AllEmulatorSettings>("get_emulator_languages");
+/** For one emulator, or 'default' for all without a choice of their own. */
+export const setEmulatorLanguage = callable<[string, string],
+  AllEmulatorSettings & { results?: EmulatorSettingResult[] }>("set_emulator_language");
+/** For one emulator, '' for the region of its language. */
+export const setEmulatorRegion = callable<[string, string],
+  AllEmulatorSettings & { results?: EmulatorSettingResult[] }>("set_emulator_region");
 export const setEmulatorBuild = callable<[string, string], any>("set_emulator_build");
 export const getSyncIndicator = callable<[], any>("get_sync_indicator");
 // Notification switches: the master mute and the connect/disconnect pair.

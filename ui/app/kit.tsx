@@ -1294,25 +1294,33 @@ export function Shimmer({ style }: { style?: any }) {
 // The same row, but flat: no card of its own, so several can live inside ONE
 // surface separated by hairlines (see FoldersSection). Highlight is drawn inset
 // instead of as a border, which keeps the card's outline unbroken.
-export function V2CardRow({ icon, title, subtitle, onClick, right, danger, divider, first, last, focusable, autoFocus }:
+export function V2CardRow({ icon, title, subtitle, onClick, right, danger, disabled, bareIcon, divider, first, last, focusable, autoFocus, focusRef }:
   { icon?: any; title: any; subtitle?: any; onClick?: () => void; right?: any;
     danger?: boolean; divider?: boolean; first?: boolean; last?: boolean;
+    // Greyed out, and still reachable: the pad can read what isn't available.
+    disabled?: boolean;
+    // No chip behind the icon, as in V2SettingsRow.
+    bareIcon?: boolean;
     // Takes the pad's focus when the page mounts.
     autoFocus?: boolean;
+    // The row's element, for useAutoFocus.
+    focusRef?: React.MutableRefObject<any>;
     // A read-only row the pad can still land on, so a long list can be
     // scrolled through. Steam drops a Focusable that has no action.
     focusable?: boolean }) {
   const { active, highlightHandlers } = useRowHighlight();
-  const interactive = !!onClick;
-  const reachable = interactive || !!focusable;
+  const interactive = !!onClick && !disabled;
+  const reachable = interactive || !!focusable || !!disabled;
   const accent = danger ? V2.danger : V2.brand;
   // The highlight ring has to follow the CARD's corners, not its own: a row in
   // the middle is square, but the top and bottom rows sit in the card's rounded
   // ends. One pixel less than the card radius, because the card's 1px border
   // sits outside this ring.
   const end = `calc(${V2.radiusCard} - 1px)`;
+  // On what the row holds: a shell takes a dimmed Focusable out of the way.
+  const opacity = disabled ? 0.5 : 1;
   return (
-    <Focusable noFocusRing autoFocus={autoFocus} {...rowA11y(right, interactive)}
+    <Focusable noFocusRing autoFocus={autoFocus} {...rowA11y(right, interactive)} aria-disabled={disabled || undefined} ref={focusRef}
       onActivate={interactive ? onClick : reachable ? () => {} : undefined}
       onClick={interactive ? onClick : undefined}
       {...highlightHandlers}
@@ -1330,17 +1338,17 @@ export function V2CardRow({ icon, title, subtitle, onClick, right, danger, divid
       }}>
       {icon && (
         <div style={{
-          flexShrink: 0, width: '32px', height: '32px', borderRadius: V2.radiusMd,
+          opacity, flexShrink: 0, width: '32px', height: '32px', borderRadius: V2.radiusMd,
           display: 'flex', alignItems: 'center', justifyContent: 'center',
-          background: danger ? 'rgba(255,80,80,0.12)' : V2.bgElevated,
-          color: danger ? V2.danger : V2.brandHover,
+          background: bareIcon ? 'transparent' : danger ? 'rgba(255,80,80,0.12)' : V2.bgElevated,
+          color: danger ? V2.danger : bareIcon ? V2.fg2 : V2.brandHover,
         }}>{icon}</div>
       )}
-      <div style={{ flex: '1 1 auto', minWidth: 0, display: 'flex', flexDirection: 'column', gap: '2px' }}>
+      <div style={{ opacity, flex: '1 1 auto', minWidth: 0, display: 'flex', flexDirection: 'column', gap: '2px' }}>
         <div style={{ fontSize: '14px', fontWeight: 600, color: danger ? V2.danger : V2.fg }}>{title}</div>
         {subtitle && <div style={{ fontSize: '12px', color: V2.fgMuted, lineHeight: 1.35 }}>{subtitle}</div>}
       </div>
-      {right != null && <div style={{ flexShrink: 0 }}>
+      {right != null && <div style={{ opacity, flexShrink: 0 }}>
         <RowActive.Provider value={active && interactive}>{right}</RowActive.Provider></div>}
     </Focusable>
   );

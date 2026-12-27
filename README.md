@@ -31,6 +31,8 @@ and launches the game — without leaving the couch or touching a keyboard.
 - **Emulator updates** — a daily check for newer cores, RetroDECK and standalone
   emulators, installed one by one or all at once, and a
   way back to the version before.
+- **Game language** — set the console language of the emulators and cores you use at once,
+  or one by one with its region; checked each time a game starts.
 - **Gamepad-first** — the entire interface is built to be driven by a controller.
 
 ## Install

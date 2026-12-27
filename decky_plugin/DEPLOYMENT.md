@@ -51,9 +51,10 @@ cp app/ludo_app/*.py "$DEST/py_modules/ludo_app/"
 # Decky entry point change (main.py — rare; bootstrap and HostProfile only):
 cp decky_plugin/main.py "$DEST/main.py"
 
-# Sync engine change (engine/romm_sync_engine/*.py — sync_core, bios_manager, …):
-# DEST has a real copy, not a symlink:
-cp engine/romm_sync_engine/*.py "$DEST/py_modules/romm_sync_engine/"
+# Sync engine change (engine/romm_sync_engine/ — sync_core, bios_manager, …, and
+# the emulator_config subpackage). DEST has a real copy, not a symlink:
+# --remove-destination: overwriting libsigil.so in place crashes a running Ludo.
+cp -r --remove-destination engine/romm_sync_engine/. "$DEST/py_modules/romm_sync_engine/"
 ```
 
 Notes:

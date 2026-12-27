@@ -185,6 +185,23 @@ def cmdline_is_retroarch(cmdline, comm, own_app_id):
                  or 'content' in cmd or 'bwrap' in cmd))
 
 
+def retroarch_is_running(own_app_id=None):
+    """Is RetroArch open, by the rules above? Also under the name a core gave
+    its main thread."""
+    try:
+        pids = [int(d) for d in os.listdir(_PROC) if d.isdigit()]
+    except OSError:
+        return False
+    for pid in pids:
+        stat = _read_stat(pid)
+        if pid == os.getpid() or not stat or stat[3] or _dead(stat[1]):
+            continue
+        if (classify_comm(stat[0]) == 'retroarch'
+                or cmdline_is_retroarch(_read_cmdline(pid), stat[0], own_app_id)):
+            return True
+    return False
+
+
 def steam_game_running():
     """Is a game started from Steam open, whatever plays it? Steam runs each
     under its own ``reaper SteamLaunch AppId=...``. The one Ludo itself was
