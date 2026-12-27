@@ -124,6 +124,10 @@ def check(root):
 
 
 if __name__ == '__main__':
+    # Like desktop/backend/server.py, set only the log streams to UTF-8.
+    # The isolated Windows runtime ignores PYTHONIOENCODING on redirected pipes.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding='utf-8', errors='backslashreplace')
     with tempfile.TemporaryDirectory() as directory, \
             patch.dict(os.environ, dict.fromkeys(('APPDATA', 'LOCALAPPDATA', 'HOME', 'USERPROFILE'), directory)), \
             patch.object(sync_core, 'IS_WINDOWS', True):
