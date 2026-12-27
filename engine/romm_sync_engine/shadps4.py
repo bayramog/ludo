@@ -36,10 +36,16 @@ SLUGS = ('ps4', 'ps4--1', 'playstation-4', 'playstation4', 'playstation_4',
 KEY = 'shadps4'
 EMULATOR = 'shadps4'
 APP_ID = 'net.shadps4.shadPS4'
+# RetroArch's shadPS4 core, and the folder it keeps its files in.
+CORE = 'shadps4'
+CORE_DIR = 'shadPS4'
 # The tag of a real console's saves on RomM.
 CONSOLE = 'ps4'
 PKG_MESSAGE = Msg('engine.ps4NeedsUnpacked',
                   "shadPS4 can't start a .pkg file. It needs the unpacked game.")
+ZAR_MESSAGE = Msg('engine.ps4ZarOnCore',
+                  "The shadPS4 core can't open a .zar file. It needs the unpacked game, "
+                  "or shadPS4 itself.")
 OLD_SAVES = 'shadPS4 has saves in its old place. Open it once to move them'
 
 _BACKUP = 'sce_bu_'
@@ -154,6 +160,24 @@ def data_dir(executable):
     if executable != f'flatpak:{APP_ID}':
         return None
     return Path.home() / '.var/app' / APP_ID / 'data/shadPS4'
+
+
+def core_data_dir(system_dir):
+    """The same for the core: a folder of its own, laid out alike, in the system
+    folder RetroArch hands it."""
+    return Path(system_dir) / CORE_DIR if system_dir else None
+
+
+def packs(on_core):
+    """The cache folder of the zips Ludo packed last from shadPS4, or its core."""
+    return 'ps4_core' if on_core else 'ps4'
+
+
+def endless_log(cmd):
+    """Does this command start shadPS4 or its core? Both log without end, so
+    nothing may keep what they print."""
+    return any(str(c) == APP_ID or Path(str(c)).name.startswith(f'{CORE}_libretro.')
+               for c in cmd)
 
 
 def _exists(path):

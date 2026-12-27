@@ -99,6 +99,7 @@ LIBRETRO_DB_BY_FOLDER = {
     'satellaview': ['Nintendo - Satellaview'],
     'saturn': ['Sega - Saturn'],
     'vita': ['Sony - PlayStation Vita'],
+    'ps4': ['Sony - PlayStation 4'],
     'scd': ['Sega - Mega-CD - Sega CD'],
     'segacd': ['Sega - Mega-CD - Sega CD'],
     'scummvm': ['ScummVM'],
@@ -161,7 +162,7 @@ NO_LIBRETRO_DB = frozenset([
     'bbcmicro', 'c128', 'casioloopy', 'coco', 'crvision', 'daphne', 'dragon32',
     'electron', 'fm7', 'fmtowns', 'gamate', 'gamecom', 'gmaster', 'gp32',
     'hyperneogeo64', 'jaguarcd', 'mac', 'model2', 'playdate', 'playdia',
-    'ps4', 'pv1000', 'supracan', 'switch', 'switch2', 'ti83', 'ti99',
+    'pv1000', 'supracan', 'switch', 'switch2', 'ti83', 'ti99',
     'windows', 'xbox360', 'zxnext',
 ])
 

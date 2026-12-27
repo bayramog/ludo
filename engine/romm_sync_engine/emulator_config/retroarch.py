@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from .. import paths, proc_watch
 from .base import Edit, EmulatorConfig
 from .files import CoreOptions
-from .sony import VITA_LANGUAGES
+from .sony import PS4_LANGUAGES, VITA_LANGUAGES
 
 _NAMED = {
     'ja': ('Japanese',), 'en': ('English',), 'fr': ('French',), 'es': ('Spanish',),
@@ -66,6 +66,9 @@ CORES = {
     'vita3k': Core(
         'Vita3K', 'Vita3K (RetroArch)', 'vita3k_sys_lang',
         {code: tuple(map(str, numbers)) for code, numbers in VITA_LANGUAGES.items()}),
+    'shadps4': Core(
+        'shadPS4', 'shadPS4 (RetroArch)', 'shadps4_console_language',
+        {code: tuple(map(str, numbers)) for code, numbers in PS4_LANGUAGES.items()}),
     # Still under the core's old name, reicast.
     'flycast': Core('Flycast', 'Flycast', 'reicast_language', _NAMED),
     'kronos': Core('Kronos', 'Kronos', 'kronos_language_id', _NAMED),
