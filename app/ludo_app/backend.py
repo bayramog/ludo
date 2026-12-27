@@ -10001,6 +10001,11 @@ class LudoBackend:
             return (self._platform_slug_to_name or {}).get(slug) or slug
         return 'Unknown'
 
+    def _steam_collection_name(self, g):
+        """The Steam collection a game's shortcut joins; '' for none."""
+        name = self._platform_name_for(g)
+        return '' if name == 'Unknown' else name
+
     async def get_library_groups(self, mode: str = 'platform'):
         """Return library entry groups for the chosen mode ('platform'|'collection').
 
@@ -11410,7 +11415,7 @@ class LudoBackend:
                 try:
                     return steam_game_shortcuts.add_game_shortcut(
                         rom_id, name, exe, start_dir=start_dir, launch_options=args,
-                        cover_path=cover, platform_name=g.get('platform_name') or '')
+                        cover_path=cover, platform_name=self._steam_collection_name(g))
                 finally:
                     if cover:
                         try:
@@ -11451,7 +11456,7 @@ class LudoBackend:
                 icon_path = self._write_grid_icon(int(appid), art['icon'])
             return {'success': True, 'icon_path': icon_path,
                     'name': g.get('display_name') or g.get('name') or '',
-                    'platform_name': g.get('platform_name') or '',
+                    'platform_name': self._steam_collection_name(g),
                     'art': {k: base64.b64encode(v).decode('ascii') for k, v in art.items()}}
         except Exception as e:
             logging.error(f"get_game_steam_art error: {e}", exc_info=True)

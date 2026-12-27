@@ -1863,6 +1863,7 @@ function GamePage() {
       // swap its tab for "Loading details…" for as long as RomM takes to
       // answer, seconds right after a download.
       load(true);
+      void loadVersions(false);
     }
     prevDownloading.current = downloading;
   }, [downloading]);
@@ -2122,6 +2123,9 @@ function GamePage() {
       const res = await deleteGame(game.rom_id);
       if (res?.success) {
         setIsDownloaded(false);
+        // Deleting takes every version with it, and with versions the buttons
+        // follow this list rather than isDownloaded.
+        setOnDiskIds(new Set());
         libCacheSetDownloaded(game.rom_id, false);
       } else {
         toaster.toast({ title: t('tile.deleteFailed'), body: res?.message || t('common.unknownError') });
