@@ -3,7 +3,7 @@
 import test, { describe } from "node:test";
 import assert from "node:assert/strict";
 import { distIsBuilt, launchBrowser, openRoute, startServer } from "./support/render-harness.mjs";
-import { POPULATED_FIXTURES, RPC_FIXTURES } from "./support/fixtures.mjs";
+import { RPC_FIXTURES } from "./support/fixtures.mjs";
 
 let playwright;
 try { playwright = await import("playwright"); } catch { /* optional dependency */ }
@@ -23,7 +23,7 @@ const status = {
 
 async function onPage(path, method, run) {
   const srv = await startServer({ fixtures: {
-    ...POPULATED_FIXTURES,
+    // Start from a clean profile: no Linux install or rollback history.
     get_config: { ...RPC_FIXTURES.get_config, windows: true },
     get_emulator_status: status,
     list_emulator_builds: { success: true, builds: [], selected: "" },
