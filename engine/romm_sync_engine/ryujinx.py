@@ -52,6 +52,9 @@ def configured_data_dir(settings=None):
 
 def data_dir_for(executable, settings=None):
     """The data folder the Ryujinx at ``executable`` uses, existing or not."""
+    if os.name == 'nt':
+        from . import windows_emulators
+        return windows_emulators.data_dir('ryujinx', executable, settings)
     own = configured_data_dir(settings)
     if own:
         return own

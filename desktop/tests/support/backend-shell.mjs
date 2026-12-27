@@ -14,7 +14,8 @@ export function bootShell({ packaged, resources, desktop, paths, platform = "win
   ipc.handle = () => {};
   const sink = () => new Writable({ write(_data, _enc, done) { done(); } });
   const proc = Object.assign(new EventEmitter(), {
-    platform, argv: [], env, resourcesPath: resources, stdout: sink(), stderr: sink(),
+    platform, argv: [], env, resourcesPath: resources, execPath: paths.join(desktop, "Ludo.exe"),
+    stdout: sink(), stderr: sink(),
   });
   const app = Object.assign(new EventEmitter(), {
     isPackaged: packaged, getPath: () => desktop, setName() {}, setPath() {},

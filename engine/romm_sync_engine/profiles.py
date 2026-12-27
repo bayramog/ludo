@@ -43,7 +43,8 @@ _STEAMID64_BASE = 76561197960265728
 # Settings sections that describe the machine rather than the person, copied
 # into a new profile so it starts with the same game folder and emulators.
 _MACHINE_SECTIONS = ('BIOS', 'Emulators', 'System')
-_MACHINE_KEYS = {'Download': ('rom_directory',)}
+_MACHINE_KEYS = {'Download': ('rom_directory',),
+                 'RetroArch': ('custom_path', 'cores_directory', 'config_directory')}
 
 
 def _file():

@@ -105,6 +105,18 @@ for (const mode of ["development", "packaged layout", "occupied port"]) {
       return reply.result;
     };
     assert.equal((await rpc("get_profiles")).current, "default");
+    if (windows) {
+      const state = path.join(env.LOCALAPPDATA, "ludo");
+      assert.ok(fs.existsSync(path.join(state, "profiles.json")));
+      assert.ok(!fs.existsSync(path.join(env.USERPROFILE, ".config", "ludo")));
+      assert.equal(await rpc("get_check_on_startup"), false);
+      const update = await rpc("check_for_update", "stable", "-x86_64.AppImage");
+      assert.equal(update.available, false);
+      assert.match(update.message, /manual/i);
+      assert.equal((await rpc("apply_appimage_update", "Ludo.AppImage")).success, false);
+      assert.equal((await rpc("download_update", "")).success, false);
+      assert.ok(!fs.existsSync(path.join(state, "updates")));
+    }
     const firstConfig = await rpc("get_config");
     assert.ok(firstConfig.rom_directory.includes("Kullanıcı İzmir 東京"));
     const created = await rpc("create_profile", "İzmir 東京");

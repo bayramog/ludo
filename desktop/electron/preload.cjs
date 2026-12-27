@@ -60,7 +60,7 @@ if (process.argv.includes("--ludo-debug")) window.__ludoDebugFlag = true;
 window.__rommDesktop = {
   quit() { ipcRenderer.send("romm:quit"); },
   // Relaunch after the AppImage has been swapped by a self-update.
-  restart() { ipcRenderer.send("romm:restart"); },
+  restart: process.platform === "win32" ? undefined : () => ipcRenderer.send("romm:restart"),
   // Start a fresh backend (it picks the profile chosen in the app) and reload.
   reloadBackend() { ipcRenderer.send("romm:reload-backend"); },
   // {exe, startDir, args} describing how to relaunch this shell — handed to the

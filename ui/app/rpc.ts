@@ -71,6 +71,9 @@ export const listEmulatorBuilds = callable<[string], {
 export const setSwitchEmulator = callable<[string], {
   success: boolean; status: string; copied?: number }>("set_switch_emulator");
 export const setEmulatorBuild = callable<[string, string], any>("set_emulator_build");
+export const setWindowsEmulatorPaths = callable<[string, string, string], {
+  success: boolean; message?: string;
+}>("set_windows_emulator_paths");
 export const getSyncIndicator = callable<[], any>("get_sync_indicator");
 // Notification switches: the master mute and the connect/disconnect pair.
 // The setter takes both, nulls meaning "leave that one alone".
@@ -105,7 +108,10 @@ export const repairEmulatorPaths = callable<[string[]?], any>("repair_emulator_p
 export const installEmulator = callable<[], any>("install_emulator");
 export const emulatorInstallState = callable<[], any>("emulator_install_state");
 // Folder-only setter — save_config is the wizard's, and rewrites credentials.
-export const setLibraryPaths = callable<[string?, string?, string?, string?], any>("set_library_paths");
+export const setLibraryPaths = callable<[
+  roms?: string, saves?: string, bios?: string, exe?: string,
+  cores?: string, states?: string, config?: string,
+], any>("set_library_paths");
 export const getDownloadableCores = callable<[boolean], any>("get_downloadable_cores");
 export const getConfig = callable<[], any>("get_config");
 export const logout = callable<[boolean], any>("logout");

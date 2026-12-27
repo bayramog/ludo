@@ -116,6 +116,9 @@ def title_id(rom_path):
 
 def data_dir(executable):
     """Where Xenia keeps its settings and saves (it may not exist yet)."""
+    if os.name == 'nt':
+        from . import windows_emulators
+        return windows_emulators.data_dir('xenia', executable)
     if executable:
         beside = Path(executable).parent
         if (beside / 'portable.txt').is_file():

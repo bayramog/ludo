@@ -131,6 +131,10 @@ def eden_data_dirs(extra=None):
         path = Path(extra).expanduser()
         return [path] if path.is_dir() else []
 
+    if os.name == 'nt':
+        path = eden_data_dir_for(switch_emulators.executable('eden'))
+        return [path] if path.is_dir() else []
+
     candidates = []
     env = os.environ.get('EDEN_DATA_DIR')
     if env:
@@ -147,6 +151,9 @@ def eden_data_dirs(extra=None):
 
 def eden_data_dir_for(executable):
     """The data directory the Eden at ``executable`` uses, existing or not."""
+    if os.name == 'nt':
+        from . import windows_emulators
+        return windows_emulators.data_dir('eden', executable)
     if str(executable or '').startswith('flatpak:'):
         return Path(EDEN_DATA_DIRS[0]).expanduser()
     return Path(os.environ.get('EDEN_DATA_DIR') or EDEN_DATA_DIRS[1]).expanduser()
@@ -156,9 +163,7 @@ def eden_install_data_dir():
     """Data directory of the Eden Ludo would launch, or None when no Eden is
     installed. Unlike eden_data_dirs, it need not exist yet: Eden makes it on
     its first start."""
-    from . import sync_core
-    exe = sync_core.find_standalone_executable(
-        'eden', sync_core.STANDALONE_EMULATORS['eden'])
+    exe = switch_emulators.executable('eden')
     return eden_data_dir_for(exe) if exe else None
 
 

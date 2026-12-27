@@ -552,6 +552,7 @@ export function SettingsPage() {
     }
   };
   const [serverInfo, setServerInfo] = useState<string>('');
+  const [manualUpdates, setManualUpdates] = useState(false);
   const [rdDetected, setRdDetected] = useState<boolean>(!!_settingsShape?.rd);
   const [rdButton, setRdButton] = useState<boolean>(!!_settingsShape?.rdButton);
 
@@ -620,6 +621,7 @@ export function SettingsPage() {
       const cfg = await getConfig();
       const url = cfg?.url || '';
       setRdDetected(!!cfg?.retrodeck_detected);
+      setManualUpdates(!!cfg?.windows);
       // The account name only feeds the Account section's subtitle — and the
       // backend serves it from cache — so its round-trip must not hold the
       // page's first paint alongside the shape reads. It lands when it lands.
@@ -1499,6 +1501,10 @@ export function SettingsPage() {
       </V2SettingsSection>
 
       <V2SettingsSection title={t('updates.title')}>
+        {manualUpdates ? (
+          <V2SettingsRow icon={<FaDownload size={15} />} title={`v${version || '…'}`}
+            subtitle={t('updates.manualWindows')} />
+        ) : (
         <div style={{
           display: 'flex', flexDirection: 'column', gap: '12px', padding: '16px',
           borderRadius: V2.radiusCard, background: V2.surface, border: `1px solid ${V2.border}`,
@@ -1617,6 +1623,7 @@ export function SettingsPage() {
             description={t('updates.checkOnStartupHint')}
           />
         </div>
+        )}
       </V2SettingsSection>
 
       <RecentActivitySection />

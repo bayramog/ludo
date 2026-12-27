@@ -43,7 +43,7 @@ from .install_socket import InstallSocket, ScanSocket
 from .release_token import release_token
 
 # Claim our app identity before anything reads or writes engine state. Ludo
-# keeps ~/.config/ludo; it shares nothing with the GTK app.
+# owns its per-user state directory, separate from the GTK app.
 from romm_sync_engine import paths as _paths  # noqa: E402
 from romm_sync_engine import events as _events  # noqa: E402
 # The one collection Ludo keeps for itself: what is downloaded on this
@@ -65,8 +65,16 @@ _paths.set_client_name("Ludo")
 _paths.set_library_dir_name("Ludo")
 from romm_sync_engine import (  # noqa: E402
     eden_config, emulator_saves, ryujinx, switch_content, switch_emulators, switch_nsz,
-    switch_options, title_ids)
+    switch_options, title_ids, windows_emulators)
 from . import mod_packages  # noqa: E402
+
+
+def _device_platform(settings):
+    # Older desktop builds persisted Linux on every OS. Never register a
+    # Windows install as a Steam Deck, including during device-code pairing.
+    if sys.platform == 'win32':
+        return 'Windows'
+    return settings.get('Device', 'device_platform', 'SteamOS')
 
 
 def _default_roms_dir() -> str:
@@ -4924,9 +4932,9 @@ class LudoBackend:
 
             import socket
             try:
-                hostname = socket.gethostname() or 'SteamOS'
+                hostname = socket.gethostname() or _device_platform(settings)
             except Exception:
-                hostname = 'SteamOS'
+                hostname = _device_platform(settings)
 
             ds = load_decky_settings()
             needs_onboarding = ds.get('needs_onboarding', False)
@@ -4955,6 +4963,7 @@ class LudoBackend:
                 # re-opening after a successful pair.
                 'configured':         bool(url and ((username and has_password) or has_token)) and not needs_onboarding,
                 'retrodeck_detected': retrodeck is not None,
+                'windows': sys.platform == 'win32',
             }
         except Exception as e:
             logging.error(f"get_config error: {e}", exc_info=True)
@@ -5005,7 +5014,10 @@ class LudoBackend:
     async def set_library_paths(self, rom_directory: str = None,
                                 save_directory: str = None,
                                 bios_directory: str = None,
-                                emulator_path: str = None):
+                                emulator_path: str = None,
+                                cores_directory: str = None,
+                                state_directory: str = None,
+                                config_directory: str = None):
         """Change one or more library folders, without touching anything else.
 
         save_config() is the wizard's method: it rewrites credentials, clears the
@@ -5023,6 +5035,18 @@ class LudoBackend:
                 ('BIOS', 'custom_path', bios_directory),
                 ('RetroArch', 'custom_path', emulator_path),
             )
+            if sys.platform == 'win32':
+                fields += (
+                    ('RetroArch', 'cores_directory', cores_directory),
+                    ('Download', 'state_directory', state_directory),
+                    ('RetroArch', 'config_directory', config_directory),
+                )
+                for group, key, value in fields:
+                    if value and value.strip():
+                        if key == 'custom_path' and group == 'RetroArch':
+                            windows_emulators.validate_executable(value.strip())
+                        else:
+                            windows_emulators.validate_directory(value.strip())
             changed = []
             for section, key, value in fields:
                 if value is None:
@@ -5057,7 +5081,7 @@ class LudoBackend:
                     pass
                 # A save folder is only half a decision — RetroArch has to be
                 # told, or it keeps writing next to the ROM.
-                if save_directory is not None:
+                if save_directory is not None or state_directory is not None:
                     try:
                         ra.align_retroarch_config()
                     except Exception as e:
@@ -6073,6 +6097,9 @@ class LudoBackend:
             # info`, so keep it off the event loop.
             status = await loop.run_in_executor(
                 None, ra.refresh_installation if refresh else ra.emulator_status)
+            if sys.platform == 'win32':
+                status['windows_emulators'] = await asyncio.to_thread(
+                    windows_emulators.status, self._settings)
             return {'success': True, **status}
         except Exception as e:
             logging.error(f"get_emulator_status error: {e}", exc_info=True)
@@ -7235,6 +7262,15 @@ class LudoBackend:
         """
         device_id = settings.get('Device', 'device_id', '')
         if not device_id:
+            if sys.platform == 'win32':
+                # Two PCs can have the same display name. Reuse this profile's
+                # first pairing attempt, even after renaming the computer.
+                from uuid import uuid4
+                ident = settings.get('Device', 'client_identifier', '')
+                if not ident:
+                    ident = f'ludo-{uuid4().hex[:24]}'
+                    settings.set('Device', 'client_identifier', ident)
+                return ident
             return f"ludo-{hashlib.sha256(name.encode()).hexdigest()[:24]}"
         client = self._romm_client
         if client and client.authenticated:
@@ -7288,7 +7324,7 @@ class LudoBackend:
             import socket as _socket
             device_id = self._romm_client.register_device(
                 device_name=self._settings.get('Device', 'device_name', _socket.gethostname()),
-                platform=self._settings.get('Device', 'device_platform', 'SteamOS'),
+                platform=_device_platform(self._settings),
                 client=self._settings.get('Device', 'client', 'Ludo-Decky'),
                 client_version=self._host.version,
             )
@@ -7458,7 +7494,7 @@ class LudoBackend:
                 None,
                 lambda: RomMClient(url).device_auth_init(
                     ident, name,
-                    platform=settings.get('Device', 'device_platform', 'SteamOS'),
+                    platform=_device_platform(settings),
                     client_version=self._host.version,
                 ),
             )
@@ -10693,6 +10729,37 @@ class LudoBackend:
             logging.error(f"get_romm_artwork error: {e}", exc_info=True)
             return {'success': False, 'art': {}}
 
+    async def set_windows_emulator_paths(self, key: str, executable: str, data_directory: str):
+        """Pin an installation and its existing data folder, or clear either override."""
+        if sys.platform != 'win32' or key not in windows_emulators.specs():
+            return {'success': False, 'message': 'Unknown emulator'}
+        if not self._settings:
+            return {'success': False, 'message': 'Settings unavailable'}
+        try:
+            # Validate the pair before changing either half. A missing data
+            # folder must not silently select a different installation.
+            exe, data = executable.strip(), data_directory.strip()
+            if exe:
+                exe = str(windows_emulators.validate_executable(exe))
+            if data:
+                folder = windows_emulators.validate_directory(data)
+                if not folder.is_dir():
+                    raise ValueError('Choose an existing emulator data directory.')
+                data = str(folder)
+            changes = {f'{key}_path': exe, f'{key}_data_dir': data}
+            if all(self._settings.get('Emulators', k, '') == v for k, v in changes.items()):
+                return {'success': True}
+            self._stop_sync()
+            try:
+                for option, value in changes.items():
+                    self._settings.set('Emulators', option, value)
+            finally:
+                self._start_sync()
+            return {'success': True}
+        except Exception as e:
+            logging.warning("could not change %s installation: %s", key, e)
+            return {'success': False, 'message': str(e)}
+
     async def list_emulator_builds(self, key='eden'):
         """Every install of a standalone emulator, plus which one is selected.
 
@@ -10704,7 +10771,8 @@ class LudoBackend:
         `current`, marking what automatic resolves to right now.
         """
         try:
-            spec = standalone_spec(key)
+            spec = (windows_emulators.specs().get(key) if sys.platform == 'win32'
+                    else standalone_spec(key))
             if not spec:
                 return {'success': False, 'builds': [], 'selected': ''}
             builds = await asyncio.to_thread(
@@ -10722,7 +10790,7 @@ class LudoBackend:
                     # Both Eden builds carry the same app id, so they share
                     # saves, NAND, firmware and config. Worth saying on screen:
                     # "will switching lose my saves" is the obvious worry.
-                    'shares_state': True}
+                    'shares_state': sys.platform != 'win32'}
         except Exception as e:
             logging.error(f"list_emulator_builds error: {e}", exc_info=True)
             return {'success': False, 'builds': [], 'selected': ''}
@@ -10768,6 +10836,9 @@ class LudoBackend:
                 return {'success': False, 'message': 'Unknown emulator'}
             if not self._settings:
                 return {'success': False, 'message': 'Settings unavailable'}
+            if sys.platform == 'win32':
+                return await self.set_windows_emulator_paths(
+                    key, path or '', self._settings.get('Emulators', f'{key}_data_dir', ''))
             self._settings.set('Emulators', f'{key}_path', str(path or ''))
             logging.info(f"{key} build set to {path or 'automatic'}")
             return {'success': True}

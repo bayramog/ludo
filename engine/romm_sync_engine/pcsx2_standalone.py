@@ -183,6 +183,9 @@ def data_dir(executable, key=KEY):
 
     ARMSX2 follows the same rule with its own name, without the old ~/PCSX2.
     """
+    if os.name == 'nt':
+        from . import windows_emulators
+        return windows_emulators.data_dir(key, executable)
     if str(executable or '') == retrodeck.EXECUTABLE:
         return Path(os.path.realpath(RETRODECK_CONFIG.expanduser()))
     if str(executable or '').startswith('flatpak:'):

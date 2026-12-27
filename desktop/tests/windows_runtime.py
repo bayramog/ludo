@@ -44,6 +44,11 @@ def check_backend(root):
                 try:
                     with urlopen(rpc, timeout=5) as response:
                         assert json.load(response)["result"]["current"] == "default"
+                    assert (root / "Local" / "ludo" / "profiles.json").is_file()
+                    assert not (root / ".config" / "ludo").exists()
+                    config = Request(f"http://127.0.0.1:{port}/api/get_config", data=b'{"args":[]}')
+                    with urlopen(config, timeout=10) as response:
+                        assert json.load(response)["result"]["windows"] is True
                     break
                 except OSError:
                     if child.poll() is not None or time.monotonic() > deadline:
@@ -92,10 +97,10 @@ def check_saves(root):
     # anything from the checkout in place of the staged packages.
     tests = root / "tests"
     tests.mkdir()
-    for name in ("test_xbox_saves", "test_wii_saves", "test_save_convert",
+    for name in ("test_xbox_saves", "test_wii_saves", "test_save_convert", "test_windows_retroarch",
                  "test_sigil_saves", "test_switch_nsz"):
         shutil.copy2(ROOT / f"engine/tests/{name}.py", tests)
-    for name in ("test_save_convert", "test_sigil_saves", "test_switch_nsz"):
+    for name in ("test_save_convert", "test_sigil_saves", "test_switch_nsz", "test_windows_retroarch"):
         subprocess.run([PYTHON, "-B", tests / f"{name}.py"], cwd=root, check=True, timeout=60)
 
     sys.path.append(str(tests))
@@ -111,7 +116,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="Ludo İzmir 東京 ") as tmp:
         root = Path(tmp)
         os.environ["PATH"] = str(Path(os.environ["SystemRoot"]) / "System32")
-        for key in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP",
+        # Windows treats Ludo and ludo as the same path. Keep the library
+        # (under USERPROFILE) separate from the backend's local machine state.
+        (root / "Local").mkdir()
+        os.environ["LOCALAPPDATA"] = str(root / "Local")
+        for key in ("HOME", "USERPROFILE", "APPDATA", "TEMP", "TMP",
                     "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"):
             os.environ[key] = str(root)
         for key in ("LUDO_PROFILE", "ROMM_7ZIP", "LUDO_SIGIL_LIB"):

@@ -27,7 +27,17 @@ let _wizardOpen = false;
  */
 export function setWizardOpen(v: boolean) { _wizardOpen = v; }
 
+export type WindowsEmulator = {
+  key: string; name: string;
+  executable: string; data_directory: string;
+  // Keep the raw overrides separate from current detection. Choosing a folder
+  // must not pin the current build (or vice versa).
+  custom_path: string; custom_data_directory: string;
+};
+
 export type EmuStatus = {
+  windows?: boolean;
+  windows_emulators?: WindowsEmulator[];
   installed: boolean;
   kind: 'retrodeck' | 'flatpak' | 'snap' | 'native' | 'none';
   executable: string | null;
@@ -59,12 +69,12 @@ export type EmuStatus = {
  * What to tell someone with no emulator, in one place so the wizard, the Home
  * banner and the Emulator pages cannot drift apart.
  *
- * Ludo supports the flatpak RetroDECK and the flatpak RetroArch, nothing else,
- * and is RetroDECK-first: `name` is RetroDECK wherever it exists and RetroArch
+ * On Linux Ludo is RetroDECK-first: `name` is RetroDECK wherever it exists and RetroArch
  * where it cannot (ARM), so a screen never names an emulator this machine
  * can't have. Never point at a distro package. Keep `text` short.
  */
 export function emulatorAdvice(status: EmuStatus | null): { name: string; text: string } {
+  if (status?.windows) return { name: 'RetroArch', text: t('emu.windowsSetup') };
   const i = status?.install;
   const name = i?.name || 'RetroDECK';
   const need = t('emu.neededToPlay', { name });
@@ -115,6 +125,8 @@ export async function loadEmulatorStatus(refresh = false): Promise<EmuStatus | n
       if (r?.success) {
         publishEmulatorStatus({
           installed: !!r.installed,
+          windows: !!r.windows,
+          windows_emulators: r.windows_emulators || [],
           kind: r.kind || 'none',
           executable: r.executable || null,
           cores_dir: r.cores_dir || null,
@@ -127,7 +139,8 @@ export async function loadEmulatorStatus(refresh = false): Promise<EmuStatus | n
           configured_paths: r.configured_paths || {},
           default_paths: r.default_paths || {},
           expected_paths: r.expected_paths || {},
-          install: r.emulator_install || { available: false, reason: '' },
+          install: r.windows ? { available: false, reason: '', name: 'RetroArch' }
+            : r.emulator_install || { available: false, reason: '' },
         });
       }
     } catch { /* leave the last known answer in place */ }

@@ -75,6 +75,11 @@ export function FoldersSection() {
   // correct path. A ROM folder is ours to choose, so it has no detected value.
   const expected = status.expected_paths || {};
   const detected: Record<string, string> = {
+    roms: expected.roms || defaults.roms || '',
+    exe: status.executable || '',
+    cores: status.cores_dir || expected.cores || '',
+    config: expected.config || '',
+    states: status.save_dirs?.states || expected.states || '',
     saves: status.save_dirs?.saves || expected.saves || '',
     bios: status.bios_dir || expected.bios || '',
   };
@@ -86,7 +91,10 @@ export function FoldersSection() {
         kind === 'roms' ? value : undefined,
         kind === 'saves' ? value : undefined,
         kind === 'bios' ? value : undefined,
-        kind === 'exe' ? value : undefined);
+        kind === 'exe' ? value : undefined,
+        kind === 'cores' ? value : undefined,
+        kind === 'states' ? value : undefined,
+        kind === 'config' ? value : undefined);
       if (r?.success) {
         // The reply IS a fresh emulator_status, so the rows (and any stale
         // warning that just cleared) update without a second round-trip.
@@ -97,6 +105,8 @@ export function FoldersSection() {
           core_count: r.core_count ?? status.core_count,
           stale_paths: r.stale_paths || [], save_dirs: r.save_dirs || {},
           standalone: r.standalone || status.standalone || [],
+          windows_emulators: r.windows_emulators ?? status.windows_emulators,
+          retroarch_save_dir: r.retroarch_save_dir || '',
           bios_dir: r.bios_dir || '', configured_paths: r.configured_paths || {},
           default_paths: r.default_paths || status.default_paths || {},
           expected_paths: r.expected_paths || status.expected_paths || {},
@@ -112,7 +122,8 @@ export function FoldersSection() {
   const pick = async (kind: string, current: string) => {
     try {
       const res = await openFilePicker(
-        FileSelectionType.FOLDER, pickerStart(current), false, true);
+        kind === 'exe' ? FileSelectionType.FILE : FileSelectionType.FOLDER,
+        pickerStart(current), kind === 'exe', kind !== 'exe');
       if (res?.realpath) await write(kind, res.realpath);
     } catch { /* the user dismissed the picker */ }
   };
@@ -134,11 +145,13 @@ export function FoldersSection() {
   // A on a row opens the actions menu (choose / back to default) rather than the
   // picker directly — see FolderActionsModal.
   const openActions = (kind: string, label: string, inUse: string) => {
-    const def = defaults[kind] ?? '';
+    // Windows defaults depend on the current install. Reset the override so
+    // moving a portable emulator later also moves the detected folders.
+    const def = status.windows ? '' : defaults[kind] ?? '';
     const configured = cfg[kind] || '';
     showModal(
       <FolderActionsModal
-        label={label} current={inUse} def={def}
+        label={label} current={inUse} def={def} file={kind === 'exe'}
         // Already default when nothing is configured, or when what IS configured
         // is exactly what we would have chosen anyway.
         isDefault={!configured || configured === def}
@@ -151,7 +164,7 @@ export function FoldersSection() {
     const configured = cfg[kind] || '';
     // RetroArch's own save folder wins over ours, so a choice here would do
     // nothing: show the real folder and send them to RetroArch to change it.
-    const owned = kind === 'saves' ? status.retroarch_save_dir || '' : '';
+    const owned = kind === 'saves' && !status.windows ? status.retroarch_save_dir || '' : '';
     const inUse = owned || configured || detected[kind] || '';
     const bad = staleFor(kind);
     return (
@@ -176,7 +189,7 @@ export function FoldersSection() {
                   // wrong here — it read "Not set · set by you" — and so was
                   // implying a problem: the BIOS folder is legitimately empty
                   // until the emulator's own one is known.
-                  : t('folders.emulatorsOwn')}
+                  : kind === 'exe' ? t('folders.autoDetect') : t('folders.emulatorsOwn')}
             </span>
           </span>
         )}
@@ -188,8 +201,7 @@ export function FoldersSection() {
     );
   };
 
-  // The emulator override is not a folder and has no picker — it only ever needs
-  // clearing, which hands detection back to Ludo.
+  // Only Windows offers executable selection. Other hosts can clear an override.
   const exeStale = staleFor('exe');
   const exeOverride = cfg.exe || '';
 
@@ -212,7 +224,7 @@ export function FoldersSection() {
       danger={!status.installed && !installedNames.length}
       title={t('folders.emulators')}
       subtitle={installedNames.length ? installedNames.join(' · ')
-        : t('folders.noEmulatorInstall', { name: emulatorAdvice(status).name })}
+        : status.windows ? t('emu.windowsSetup') : t('folders.noEmulatorInstall', { name: emulatorAdvice(status).name })}
       onClick={() => libNavigate('/romm-sync-emulators')}
       right={<FaChevronRight size={12} style={{ color: V2.fgFaint }} />} />
   );
@@ -222,7 +234,11 @@ export function FoldersSection() {
     row('roms', t('folders.romFolder'), <FaBoxOpen size={15} />, t('folders.setByYou')),
     row('saves', t('folders.saveFolder'), <FaSave size={15} />, t('folders.setByYou')),
     row('bios', t('folders.biosFolder'), <FaPuzzlePiece size={15} />, t('folders.setByYou')),
-    (exeOverride || exeStale) ? (
+    status.windows && row('states', t('folders.stateFolder'), <FaSave size={15} />, t('folders.setByYou')),
+    status.windows && row('cores', t('folders.coreFolder'), <FaPuzzlePiece size={15} />, t('folders.setByYou')),
+    status.windows && row('config', t('folders.configFolder'), <FaBoxOpen size={15} />, t('folders.setByYou')),
+    status.windows ? row('exe', 'RetroArch.exe', <FaGamepad size={15} />, t('folders.setByYou'))
+      : (exeOverride || exeStale) ? (
       <V2CardRow key="exe" icon={<FaGamepad size={15} />} danger={!!exeStale}
         title={t('folders.emulatorPath')}
         subtitle={busy === 'exe' ? t('folders.saving') : exeStale
@@ -270,9 +286,9 @@ export function FoldersSection() {
 // rather than jumping straight into the picker: choosing a folder is only half
 // of what people want to do with one, and "back to the default" needs to say
 // what the default IS before you commit to it.
-function FolderActionsModal({ label, current, def, isDefault, onChoose, onReset, closeModal }:
+function FolderActionsModal({ label, current, def, file, isDefault, onChoose, onReset, closeModal }:
   {
-    label: string; current: string; def: string; isDefault: boolean;
+    label: string; current: string; def: string; file?: boolean; isDefault: boolean;
     onChoose: () => void; onReset: () => void; closeModal?: () => void;
   }) {
   const panelRef = useRef<HTMLDivElement>(null);
@@ -319,7 +335,7 @@ function FolderActionsModal({ label, current, def, isDefault, onChoose, onReset,
             }}>{current || t('folders.notSet')}</div>
           </div>
           <div style={{ height: '1px', background: V2.border, margin: '0 4px 4px' }} />
-          <UserMenuRow icon={<FaBoxOpen size={14} />} label={t('folders.chooseFolder')}
+          <UserMenuRow icon={<FaBoxOpen size={14} />} label={file ? t('emulators.chooseExe') : t('folders.chooseFolder')}
             onSelect={() => act(onChoose)} />
           {/* Only when it would actually change something — a reset that is a
               no-op is noise, and worse, it implies the current value is wrong. */}
@@ -412,7 +428,10 @@ export function SetupWizard() {
   // the user mid-install, shifting every index after it.
   const [hasEmuStep, setHasEmuStep] = useState<boolean | null>(null);
   useEffect(() => {
-    if (emu && hasEmuStep === null) setHasEmuStep(!emu.installed);
+    if (emu && hasEmuStep === null) {
+      const standaloneReady = emu.windows && emu.standalone.some((e) => e.installed);
+      setHasEmuStep(!emu.installed && !standaloneReady);
+    }
   }, [emu, hasEmuStep]);
   // Platforms step — optional, and only offered when the choice is worth making.
   // A three-platform, 200-game server has nothing to gain from it, and a step
@@ -557,7 +576,7 @@ export function SetupWizard() {
         const c = await getConfig();
         setUrl(c.url || ''); setUsername(c.username || '');
         setRomDir(c.rom_directory || ''); setSaveDir(c.save_directory || ''); setBiosDir(c.bios_directory || '');
-        setDeviceName(c.device_name || ''); setDeviceNameDefault(c.device_name_default || 'SteamOS');
+        setDeviceName(c.device_name || ''); setDeviceNameDefault(c.device_name_default || (c.windows ? 'Windows' : 'SteamOS'));
         setHasPassword(c.has_password || false);
       } catch { /* ignore */ }
       try { const l = await getRommLogo(); setLogo(l?.data_uri || null); } catch { /* ignore */ }
@@ -1116,6 +1135,21 @@ export function SetupWizard() {
                 {emuInstall.error && !active && (
                   <div style={{ fontSize: '13px', color: V2.danger }}>❌ {emuInstall.error}</div>
                 )}
+                {!done && !active && emu?.windows && (
+                  <GameActionButton variant="emphasized" label={`RetroArch.exe · ${t('wizard.browse')}`}
+                    icon={<FaGamepad size={14} />} onClick={async () => {
+                      const picked = await openFilePicker(FileSelectionType.FILE, '', true, false).catch(() => null);
+                      if (!picked?.realpath) return;
+                      try {
+                        const result = await setLibraryPaths(undefined, undefined, undefined, picked.realpath);
+                        if (!result?.success) {
+                          toaster.toast({ title: 'RetroArch', body: result?.message || t('folders.couldNotUpdate') });
+                          return;
+                        }
+                        await loadEmulatorStatus(true);
+                      } catch { toaster.toast({ title: 'RetroArch', body: t('folders.couldNotUpdate') }); }
+                    }} />
+                )}
                 {!done && !active && canInstall && (
                   <GameActionButton variant="emphasized" label={emuInstall.error ? t('wizard.tryAgain') : t('emu.installRetroArch', { name: advice.name })}
                     icon={<FaDownload size={14} />} onClick={startEmulatorInstall} />
@@ -1159,7 +1193,7 @@ export function SetupWizard() {
               ] as [string, string, string, (v: string) => void][]).map(([lbl, key, val, raw]) => {
                 const set = markDir(key, raw);
                 // RetroArch's own save folder wins, so a field here would be ignored.
-                if (key === 'saves' && emu?.retroarch_save_dir) return (
+                if (key === 'saves' && emu?.retroarch_save_dir && !emu.windows) return (
                   <div key={lbl} style={{ display: 'flex', alignItems: 'flex-end', gap: '10px', width: '100%' }}>
                     <div style={{ flex: '1 1 auto', minWidth: 0 }}>
                       <div style={{ fontSize: '11px', fontWeight: 700, letterSpacing: '0.06em', textTransform: 'uppercase',

@@ -21,6 +21,9 @@ const { listNativePads } = require("./native-pads.cjs");
 const { startNativeInput } = require("./native-input.cjs");
 const { backendEnv } = require("./backend-env.cjs");
 
+// Never use an inherited Linux launcher path for a Windows shortcut or restart.
+const appImage = process.platform === "linux" && process.env.APPIMAGE;
+
 // --profile=<name or id> opens that profile whatever Steam account launched us
 // (romm_sync_engine.profiles). The backend reads it as LUDO_PROFILE.
 {
@@ -500,7 +503,6 @@ function sendPadEvent(target, kind, payload) {
  */
 function syncLauncherEntry() {
   try {
-    const appImage = process.env.APPIMAGE;
     if (!appImage) return; // running from source, or an unpacked build
 
     const appsDir = path.join(app.getPath("home"), ".local", "share", "applications");
@@ -616,7 +618,7 @@ if (!app.requestSingleInstanceLock()) {
   // $APPIMAGE rather than the mounted binary, whose mountpoint disappears the
   // moment we exit.
   ipcMain.on("romm:restart", async () => {
-    const appImage = process.env.APPIMAGE;
+    if (process.platform === "win32") return;
     console.log(`[restart] APPIMAGE=${appImage || "(unset)"}`);
 
     if (appImage) {
@@ -656,7 +658,7 @@ if (!app.requestSingleInstanceLock()) {
     const o = opts || {};
     try {
       const res = await dialog.showOpenDialog(BrowserWindow.getFocusedWindow(), {
-        title: o.title || "Choose a folder",
+        title: o.title || (o.includeFiles ? "Choose a file" : "Choose a folder"),
         defaultPath: o.startPath || app.getPath("home"),
         buttonLabel: "Select",
         // showHiddenFiles: RetroArch and RetroDECK keep saves and BIOS under
@@ -696,7 +698,6 @@ if (!app.requestSingleInstanceLock()) {
   ipcMain.on("romm:launch-spec", (e) => {
     try {
       const quote = (p) => (/\s/.test(p) ? `"${p}"` : p);
-      const appImage = process.env.APPIMAGE;
       if (appImage) {
         e.returnValue = { exe: quote(appImage), startDir: path.dirname(appImage), args: "" };
       } else if (app.isPackaged) {

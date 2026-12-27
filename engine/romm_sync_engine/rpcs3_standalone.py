@@ -77,6 +77,9 @@ def config_dir(executable):
     the AppImage), else $XDG_CONFIG_HOME/rpcs3. The Flathub build keeps it
     inside its sandbox.
     """
+    if os.name == 'nt':
+        from . import windows_emulators
+        return windows_emulators.data_dir('rpcs3', executable)
     exe = str(executable)
     if exe.startswith('flatpak:'):
         return FLATPAK_CONFIG.expanduser()

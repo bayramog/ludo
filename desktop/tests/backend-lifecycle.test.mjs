@@ -32,6 +32,19 @@ for (const [mode, packaged, expected] of [
   });
 }
 
+test("a Windows shortcut ignores an inherited AppImage launcher", async () => {
+  const { ipc, events } = bootShell({
+    ...settings, packaged: true, env: { ...settings.env, APPIMAGE: "/tmp/Ludo.AppImage" },
+    existsSync: () => true,
+    spawn() { throw new Error("fixture launch failed"); },
+  });
+  const event = {};
+  ipc.emit("romm:launch-spec", event);
+  assert.equal(event.returnValue.exe, `"${path.win32.join(desktop, "Ludo.exe")}"`);
+  assert.equal(event.returnValue.startDir, desktop);
+  await once(events, "dialog");
+});
+
 test("split readiness, profile switch, PID reuse and close during restart", async () => {
   const children = [];
   const timers = new Map();

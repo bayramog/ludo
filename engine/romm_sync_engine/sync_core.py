@@ -28,7 +28,7 @@ from .save_channels import snapshots_supported
 from . import events as _events
 from . import proc_watch
 from .i18n_msg import Msg, msg_fields
-from . import libretro_systems
+from . import libretro_systems, windows_retroarch
 from . import (cemu_saves, eden_config, emulator_saves, folder_saves, gamecube_saves,
                pcsx2_standalone, play_sessions, ps2_memcard, save_channels,
                save_convert, switch_content,
@@ -1599,6 +1599,10 @@ def find_standalone_builds(key, spec, settings=None):
     decides what to do with it, and hiding the alternatives behind it would
     defeat the point.
     """
+    if IS_WINDOWS:
+        from . import windows_emulators
+        return windows_emulators.builds(key, spec)
+
     builds = []
     seen = set()
 
@@ -1683,6 +1687,10 @@ def find_standalone_executable(key, spec, settings=None):
     is not `usable` is passed over for one that is: a stable PCSX2 flatpak must
     not hide the nightly AppImage beside it.
     """
+    if IS_WINDOWS:
+        from . import windows_emulators
+        return windows_emulators.executable(key, spec, settings)
+
     if settings is not None:
         try:
             custom = (settings.get('Emulators', f'{key}_path', '') or '').strip()
@@ -2165,7 +2173,7 @@ class SettingsManager:
             self.config['Device'] = {
                 'device_id': '',
                 'device_name': socket.gethostname(),
-                'device_platform': 'Linux',
+                'device_platform': 'Windows' if IS_WINDOWS else 'Linux',
                 'client': client_name(),
                 'client_version': '1.6',
                 'sync_enabled': 'true'
@@ -2214,11 +2222,17 @@ class SettingsManager:
         device_defaults = {
             'device_id': '',
             'device_name': socket.gethostname(),
-            'device_platform': 'Linux',
+            'device_platform': 'Windows' if IS_WINDOWS else 'Linux',
             'client': client_name(),
             'client_version': '1.6',
             'sync_enabled': 'true'
         }
+
+        # W2 used the Linux default on Windows. Preserve the paired device
+        # and its token; only correct the platform for future registrations.
+        if IS_WINDOWS and self.config['Device'].get('device_platform') in ('Linux', 'SteamOS', ''):
+            self.config['Device']['device_platform'] = 'Windows'
+            modified = True
 
         # Add any missing Device fields
         for key, default_value in device_defaults.items():
@@ -8176,8 +8190,7 @@ class RetroArchInterface:
     """Interface for RetroArch network commands and file monitoring"""
     
     def __init__(self, settings=None):
-        self.settings = settings
-        self.settings = SettingsManager()
+        self.settings = settings if settings is not None else SettingsManager()
 
         # Discovery caches come first: everything below consults them, and both
         # the BIOS manager and (on Windows) config-dir lookup resolve eagerly,
@@ -8909,7 +8922,7 @@ class RetroArchInterface:
         # Check for custom path override first
         custom_path = self.settings.get('RetroArch', 'custom_path', '').strip()
 
-        if custom_path and Path(custom_path).exists():
+        if not IS_WINDOWS and custom_path and Path(custom_path).exists():
             self.retroarch_executable = custom_path
             print(f"🎮 Using custom RetroArch path: {custom_path}")
 
@@ -8974,9 +8987,30 @@ class RetroArchInterface:
                     else 'flatpak' if 'flatpak' in low
                     else 'snap' if 'snap' in low
                     else 'native')
+        windows_paths = {}
+        windows_defaults = {}
+        windows_expected = {}
+        if IS_WINDOWS:
+            kind = 'native' if exe else 'none'
+            windows_paths = {
+                'config': self.settings.get('RetroArch', 'config_directory', ''),
+                'cores': self.settings.get('RetroArch', 'cores_directory', ''),
+                'states': self.settings.get('Download', 'state_directory', ''),
+            }
+            windows_defaults = {
+                'config': str(windows_retroarch.config_dir(exe) or ''),
+                'cores': str(self._windows_core_dirs(defaults=True)[0]) if exe else '',
+                'states': self.expected_state_dir(),
+            }
+            windows_expected = {
+                'config': str(self.find_retroarch_config_dir() or ''),
+                'cores': str(self.cores_dir or ''),
+                'states': str(self.save_dirs.get('states') or ''),
+            }
         return {
             'installed': bool(exe),
             'kind': kind,
+            'windows': IS_WINDOWS,
             'executable': exe,
             'config_dir': str(self.find_retroarch_config_dir() or ''),
             'cores_dir': str(self.cores_dir or ''),
@@ -9001,14 +9035,14 @@ class RetroArchInterface:
             'configured_paths': {
                 kind: self.settings.get(section, key, '')
                 for section, key, _label, kind in self._PATH_SETTINGS
-            },
+            } | windows_paths,
             # What each folder would be if the user had never chosen one, so the
             # UI can offer "use the default" and show what that means. '' means
             # "clear it and let detection answer".
             'default_paths': {
                 kind: self._suggested_path(kind)
                 for _section, _key, _label, kind in self._PATH_SETTINGS
-            },
+            } | windows_defaults,
             # Where the detected emulator keeps things, whether or not those
             # directories exist yet — so a row can show the real answer instead
             # of "Not set" for an emulator that simply has not run.
@@ -9016,6 +9050,7 @@ class RetroArchInterface:
                 'roms': self.expected_rom_dir(),
                 'saves': self.expected_save_dir(),
                 'bios': self.expected_bios_dir(),
+                **windows_expected,
             },
             'core_download': self.core_download_support(),
             # Whether WE can install an emulator for them. Windows, a missing
@@ -9150,6 +9185,8 @@ class RetroArchInterface:
                     if not line.startswith(prefix):
                         continue
                     raw = line.split('=', 1)[1].strip().strip('"').strip()
+                    if IS_WINDOWS and key.endswith('_directory'):
+                        return windows_retroarch.resolve(raw, cfg_dir, self.retroarch_executable)
                     if not raw or raw == 'default' or raw.startswith(':'):
                         return ''
                     return str(Path(raw).expanduser())
@@ -9166,6 +9203,8 @@ class RetroArchInterface:
         exe = (self.retroarch_executable or '').lower()
         if not exe:
             return None
+        if IS_WINDOWS:
+            return self.find_retroarch_config_dir()
         if 'retrodeck' in exe:
             return Path.home() / 'retrodeck'
         if 'org.libretro.retroarch' in exe:
@@ -9177,10 +9216,13 @@ class RetroArchInterface:
     def _unconfigured_tree(self):
         """The config tree of a RetroArch that hasn't run yet, or None.
 
-        RetroDECK sets itself up before it can launch anything, and on Windows
-        _install_tree's path means nothing, so neither is in this state.
+        RetroDECK sets itself up before it can launch anything. On Windows
+        config discovery also returns a destination before the first run.
         """
-        if IS_WINDOWS or self.find_retroarch_config_dir():
+        if IS_WINDOWS:
+            tree = self._install_tree()
+            return tree if tree and not (tree / 'retroarch.cfg').is_file() else None
+        if self.find_retroarch_config_dir():
             return None
         tree = self._install_tree()
         return tree if tree and tree.name != 'retrodeck' else None
@@ -9243,6 +9285,13 @@ class RetroArchInterface:
             return ''
         return str(tree / 'saves')
 
+    def expected_state_dir(self):
+        configured = self._retroarch_cfg_value('savestate_directory')
+        if configured:
+            return configured
+        tree = self._install_tree()
+        return str(tree / 'states') if tree else ''
+
     def _suggested_path(self, kind):
         """Replacement for a stale path setting, or '' to clear it.
 
@@ -9298,7 +9347,8 @@ class RetroArchInterface:
         if not expected:
             return made
         parent = Path(expected).parent
-        dirs = [Path(expected), parent / 'states']
+        dirs = ([*self.save_dirs.values()] if IS_WINDOWS
+                else [Path(expected), parent / 'states'])
         if self.expected_bios_dir():
             dirs.append(Path(self.expected_bios_dir()))
         for d in dirs:
@@ -9348,6 +9398,13 @@ class RetroArchInterface:
                     or self.expected_save_dir())
         if not saves:
             out['reason'] = 'no save folder to point at'
+            return out
+        if IS_WINDOWS:
+            # Never persist a Ludo profile's overrides in a shared retroarch.cfg.
+            # The launch overlay applies the watcher's exact paths instead.
+            out.update(saves=str(self.save_dirs.get('saves', '')),
+                       states=str(self.save_dirs.get('states', '')),
+                       reason='Windows passes the selected folders at launch')
             return out
         states = str(Path(saves).parent / 'states') if Path(saves).name == 'saves' \
             else str(Path(saves) / 'states')
@@ -9494,31 +9551,9 @@ class RetroArchInterface:
         
         retroarch_candidates = []
 
-        # Windows has none of the Linux packaging below (no flatpak/snap/
-        # AppImage), so it's its own short search: the standard installer
-        # locations, Steam, then PATH for portable/scoop setups.
         if IS_WINDOWS:
-            win_paths = [
-                Path(os.environ.get('ProgramFiles', r'C:\Program Files')) / 'RetroArch' / 'retroarch.exe',
-                Path(os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)')) / 'RetroArch' / 'retroarch.exe',
-                Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'RetroArch' / 'retroarch.exe',
-                Path(r'C:\RetroArch-Win64\retroarch.exe'),
-                Path(os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)'))
-                    / 'Steam' / 'steamapps' / 'common' / 'RetroArch' / 'retroarch.exe',
-            ]
-            for i, p in enumerate(win_paths):
-                if p.is_file():
-                    retroarch_candidates.append({'type': 'windows', 'command': str(p),
-                                                 'priority': 1 + i})
-            on_path = shutil.which('retroarch')
-            if on_path and not any(c['command'] == on_path for c in retroarch_candidates):
-                retroarch_candidates.append({'type': 'path', 'command': on_path,
-                                             'priority': 6})
-            if retroarch_candidates:
-                best = min(retroarch_candidates, key=lambda x: x['priority'])
-                print(f"🎮 Selected RetroArch: {best['type']} - {best['command']}")
-                return best['command']
-            return None
+            return windows_retroarch.executable(
+                self.settings.get('RetroArch', 'custom_path', '').strip())
 
         # Method 1: Flatpak — see flatpak_app_installed() for why detection is
         # filesystem-first. We still use `flatpak run <id>` to launch.
@@ -9640,6 +9675,13 @@ class RetroArchInterface:
         if not self.cores_dir:
             return {}
         
+        if IS_WINDOWS:
+            # A read-only install may also have user-downloaded cores in AppData.
+            cores = {}
+            for folder in reversed(self._windows_core_dirs()):
+                cores.update(windows_retroarch.cores(folder))
+            return cores
+
         cores = {}
         for core_file in self.cores_dir.glob(_CORE_GLOB):
             # Remove the _libretro.so/.dll suffix to get core name
@@ -9816,8 +9858,9 @@ class RetroArchInterface:
         None if the path isn't under a roms directory."""
         try:
             parts = Path(rom_path).parts
-            if 'roms' in parts:
-                i = parts.index('roms')
+            folders = [p.lower() for p in parts] if IS_WINDOWS else parts
+            if 'roms' in folders:
+                i = folders.index('roms')
                 if i + 1 < len(parts):
                     return parts[i + 1]
         except Exception:
@@ -10513,7 +10556,7 @@ class RetroArchInterface:
             args = self._cemu_account_args(executable) + args
         elif key == 'xenia':
             args = xenia.launch_args(xenia.data_dir(executable)) + args
-        if spec.get('prelaunch') == 'cemu_audio_repair':
+        if not IS_WINDOWS and spec.get('prelaunch') == 'cemu_audio_repair':
             repair_cemu_audio_device(executable)
         if executable.startswith('flatpak:'):
             # The sandbox can't see a ROM outside the paths its manifest grants
@@ -10684,7 +10727,7 @@ class RetroArchInterface:
         if not self.retroarch_executable:
             return None, "RetroArch executable not found"
 
-        is_retrodeck = 'retrodeck' in self.retroarch_executable.lower()
+        is_retrodeck = not IS_WINDOWS and 'retrodeck' in self.retroarch_executable.lower()
 
         # An unpacked Wii U title is a folder; the core is handed one file.
         if (standalone_emulator_for_platform(platform_name, platform_slug)
@@ -10729,6 +10772,11 @@ class RetroArchInterface:
             cmd = ['flatpak', 'run',
                    '--command=/app/retrodeck/components/retroarch/bin/retroarch',
                    'net.retrodeck.retrodeck', '-L', sandbox_core, str(rom_path)]
+        elif IS_WINDOWS:
+            cmd = [self.retroarch_executable, '-L', core_path, str(rom_path)]
+            cfg = self.find_retroarch_config_dir() / 'retroarch.cfg'
+            if cfg.is_file():
+                cmd.extend(['--config', str(cfg)])
         elif 'flatpak' in self.retroarch_executable:
             cmd = ['flatpak', 'run', 'org.libretro.RetroArch', '-L', core_path, str(rom_path)]
         elif 'snap' in self.retroarch_executable:
@@ -10754,10 +10802,13 @@ class RetroArchInterface:
         # went without them. --appendconfig layers a small file over the
         # config for this run, which needs no config to already exist.
         overlay = self._launch_overlay_config(
-            None if 'retrodeck' in self.retroarch_executable.lower() else core_path,
+            None if is_retrodeck else core_path,
             load_auto_state=entry_slot == self.AUTO_STATE_SLOT)
         if overlay:
             cmd.extend(['--appendconfig', overlay])
+        elif IS_WINDOWS:
+            # Launching anyway could write progress outside the watched folders.
+            return None, 'Could not prepare the RetroArch launch configuration'
 
         # Saves land in a per-game folder for EVERY core, which is what lets a
         # save be matched to its game when the core names the file something
@@ -11370,6 +11421,10 @@ class RetroArchInterface:
             if load_auto_state:
                 lines.append('savestate_auto_load = "true"')
             own = self._profile_save_dirs()
+            if not own and IS_WINDOWS:
+                # Use the very same destinations as the save watcher, even on
+                # first run. The overlay is restored after this session.
+                own = self.save_dirs
             if own:
                 for path in own.values():
                     path.mkdir(parents=True, exist_ok=True)
@@ -11487,7 +11542,7 @@ class RetroArchInterface:
             configured = self.get_retroarch_config_setting('libretro_directory', '') or ''
             configured = configured.strip()
             if configured and configured not in (':', 'default'):
-                cfg = Path(configured.replace(':\\', '').replace(':/', '')).expanduser()
+                cfg = Path(configured.removeprefix(':\\').removeprefix(':/')).expanduser()
                 if not cfg.is_absolute():
                     cfg_dir = self.find_retroarch_config_dir()
                     cfg = Path(cfg_dir) / cfg if cfg_dir else cfg
@@ -11861,6 +11916,9 @@ class RetroArchInterface:
                         # and built <config>/~/... — which is how a downloaded
                         # core ended up in a directory actually named '~', where
                         # RetroArch could never see it.
+                        if IS_WINDOWS and key in ('libretro_directory', 'libretro_info_path'):
+                            return windows_retroarch.resolve(value, config_dir,
+                                                             self.retroarch_executable)
                         if value.startswith('~'):
                             value = str(Path(value).expanduser())
                         return value
@@ -12026,6 +12084,10 @@ class RetroArchInterface:
             for path in own.values():
                 path.mkdir(parents=True, exist_ok=True)
             return dict(own)
+        if IS_WINDOWS:
+            return {kind: Path(path) for kind, key in (
+                ('saves', 'savefile_directory'), ('states', 'savestate_directory'))
+                if (path := self._retroarch_cfg_value(key)) and Path(path).is_dir()}
         save_dirs = {}
         config_file = config_dir / 'retroarch.cfg'
 
@@ -12075,6 +12137,15 @@ class RetroArchInterface:
             for path in own.values():
                 path.mkdir(parents=True, exist_ok=True)
             return dict(own)
+        if IS_WINDOWS:
+            saves = self.settings.get('Download', 'save_directory', '').strip()
+            states = self.settings.get('Download', 'state_directory', '').strip()
+            paths = {'saves': saves or self.expected_save_dir(),
+                     'states': states or self.expected_state_dir()}
+            if not paths['saves']:
+                paths['saves'] = self._standalone_ps2_saves_dir()
+            return {k: Path(v) for k, v in paths.items() if v}
+
         save_dirs = {}
 
         # First, try to get the config directory and read configured paths
@@ -12364,6 +12435,11 @@ class RetroArchInterface:
 
     def find_retroarch_config_dir(self):
         """Find RetroArch config directory for the detected installation"""
+        if IS_WINDOWS:
+            return windows_retroarch.config_dir(
+                self.retroarch_executable,
+                self.settings.get('RetroArch', 'config_directory', '').strip())
+
         # Check for custom path override first
         custom_path = self.settings.get('RetroArch', 'custom_path', '').strip()
         if custom_path and Path(custom_path).exists():
@@ -12371,21 +12447,6 @@ class RetroArchInterface:
             if custom_config_dir.exists():
                 print(f"🔧 Using custom config directory: {custom_config_dir}")
                 return custom_config_dir
-
-        # Windows keeps retroarch.cfg beside the exe (portable, the default for
-        # the .7z build) or under %APPDATA% (installer build).
-        if IS_WINDOWS:
-            win_dirs = []
-            exe = self.retroarch_executable
-            if exe and Path(exe).is_file():
-                win_dirs.append(Path(exe).parent)
-            win_dirs.append(Path(os.environ.get('APPDATA', Path.home())) / 'RetroArch')
-            for d in win_dirs:
-                if (d / 'retroarch.cfg').is_file():
-                    return d
-            return None
-
-        # Standard detection logic
         possible_dirs = [
             # RetroDECK (correct path)
             Path.home() / '.var/app/net.retrodeck.retrodeck/config/retroarch',
@@ -12545,6 +12606,12 @@ class RetroArchInterface:
             'is_retrodeck': is_retrodeck
         }
 
+    def _windows_core_dirs(self, *, defaults=False):
+        return windows_retroarch.core_dirs(
+            self.retroarch_executable, self.find_retroarch_config_dir(),
+            self._retroarch_cfg_value('libretro_directory'),
+            '' if defaults else self.settings.get('RetroArch', 'cores_directory', '').strip())
+
     def find_cores_directory(self):
         """Find RetroArch cores directory with comprehensive installation support.
 
@@ -12553,19 +12620,11 @@ class RetroArchInterface:
         installed plain RetroArch flatpak (which may carry only a handful of
         cores) — otherwise we'd launch RetroDECK but read the wrong, smaller core
         set and report most cores "missing"."""
-        # Windows: cores live next to the exe in a portable install, or under
-        # %APPDATA% when RetroArch was installed per-user.
         if IS_WINDOWS:
-            win_dirs = []
-            exe = self.retroarch_executable
-            if exe and Path(exe).is_file():
-                win_dirs.append(Path(exe).parent / 'cores')
-            win_dirs.append(Path(os.environ.get('APPDATA', Path.home())) / 'RetroArch' / 'cores')
-            for d in win_dirs:
-                if d.exists() and any(d.glob(_CORE_GLOB)):
-                    print(f"🔧 Using cores directory: {d}")
-                    return d
-            return None
+            if not self.retroarch_executable:
+                return None
+            dirs = self._windows_core_dirs()
+            return next((d for d in dirs if windows_retroarch.cores(d)), dirs[0])
 
         # RetroDECK: cores ship read-only inside the flatpak (rd_extras), not in
         # the user config dir. The in-sandbox libretro_directory is
@@ -12898,6 +12957,13 @@ class RetroArchInterface:
             except Exception:
                 return None
 
+        if IS_WINDOWS:
+            for folder in self._windows_core_dirs():
+                hit = _usable(folder)
+                if hit:
+                    return hit
+            return None
+
         configured = self.get_retroarch_config_setting('libretro_directory', '')
         if configured and configured not in (':', 'default'):
             # RetroArch writes ":\cores"-style paths relative to its own install.
@@ -12915,9 +12981,7 @@ class RetroArchInterface:
             return Path(self.cores_dir)
 
         exe = (self.retroarch_executable or '').lower()
-        if IS_WINDOWS:
-            fallback = Path(os.environ.get('APPDATA', Path.home())) / 'RetroArch' / 'cores'
-        elif 'retrodeck' in exe:
+        if 'retrodeck' in exe:
             fallback = Path.home() / '.var/app/net.retrodeck.retrodeck/config/retroarch/cores'
         elif 'org.libretro.retroarch' in exe or 'flatpak' in exe:
             fallback = Path.home() / '.var/app/org.libretro.RetroArch/config/retroarch/cores'
@@ -13261,7 +13325,7 @@ class RetroArchInterface:
         if not self.retroarch_executable:
             return {'available': False, 'kind': 'no_emulator',
                     'reason': 'No emulator installed'}
-        if 'retrodeck' in (self.retroarch_executable or '').lower():
+        if not IS_WINDOWS and 'retrodeck' in (self.retroarch_executable or '').lower():
             n = len(self.get_available_cores())
             return {'available': False, 'kind': 'retrodeck',
                     'reason': f'RetroDECK manages its own cores'

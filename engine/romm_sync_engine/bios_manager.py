@@ -179,6 +179,11 @@ class BiosManager:
             except OSError as e:
                 self.log(f"⚠️ Could not use RetroArch's system directory {configured}: {e}")
 
+        if os.name == 'nt':
+            from .paths import library_dir
+            expected = getattr(self.retroarch, 'expected_bios_dir', lambda: '')()
+            return Path(expected) if expected else library_dir() / 'system'
+
         possible_dirs = [
             # RetroDECK
             Path.home() / 'retrodeck' / 'bios',

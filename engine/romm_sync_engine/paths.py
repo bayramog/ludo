@@ -2,12 +2,15 @@
 
 The engine is shared by more than one frontend, and each one owns its own
 state directory: the GTK app keeps ``~/.config/romm-retroarch-sync`` while
-Ludo uses ``~/.config/ludo``. Nothing is shared between them.
+Ludo uses ``~/.config/ludo`` or the Windows local app data directory.
+Nothing is shared between them.
 
 Frontends call :func:`set_app_id` once, before touching anything else in the
 engine. The default keeps the GTK app working without any changes on its side.
 """
 
+import os
+import sys
 from pathlib import Path
 
 DEFAULT_APP_ID = "romm-retroarch-sync"
@@ -31,7 +34,7 @@ def set_app_id(app_id: str) -> None:
     files across two locations.
     """
     global _app_id
-    if not app_id or "/" in app_id:
+    if not app_id or app_id.startswith(".") or any(c in app_id for c in "/\\:"):
         raise ValueError(f"invalid app id: {app_id!r}")
     if _locked and app_id != _app_id:
         raise RuntimeError(
@@ -102,7 +105,7 @@ def set_profile(profile_id: str) -> None:
     must happen before the first config_dir() call.
     """
     global _profile
-    if not profile_id or "/" in profile_id or profile_id.startswith("."):
+    if not profile_id or profile_id.startswith(".") or any(c in profile_id for c in "/\\:"):
         raise ValueError(f"invalid profile id: {profile_id!r}")
     if _profile_locked and profile_id != _profile:
         raise RuntimeError(
@@ -124,12 +127,23 @@ def machine_dir() -> Path:
     global _locked
     _locked = True
     d = Path.home() / ".config" / _app_id
+    if sys.platform == "win32":
+        # W2 already wrote profiles and paired device IDs under ~/.config.
+        # Never split an existing installation or use the executable's folder.
+        local = Path(os.environ.get("LOCALAPPDATA") or "")
+        if not local.is_absolute():
+            local = Path.home() / "AppData" / "Local"
+        current = local / _app_id
+        if current.is_dir() or not d.is_dir():
+            d = current
     d.mkdir(parents=True, exist_ok=True)
     return d
 
 
 def profile_dir(profile: str) -> Path:
     """Where a profile's own state lives (not created here)."""
+    if not profile or profile.startswith(".") or any(c in profile for c in "/\\:"):
+        raise ValueError(f"invalid profile id: {profile!r}")
     if profile == DEFAULT_PROFILE:
         return machine_dir()
     return machine_dir() / "profiles" / profile

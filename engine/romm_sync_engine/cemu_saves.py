@@ -80,6 +80,10 @@ class Install:
 
 def install_for(executable):
     """The install a Cemu executable uses: 'flatpak:<id>', an AppImage, or a binary."""
+    if os.name == 'nt':
+        from . import windows_emulators
+        root = windows_emulators.data_dir('cemu', executable)
+        return Install(root, root)
     home = Path.home()
     executable = str(executable or '')
     if executable.startswith('flatpak:'):

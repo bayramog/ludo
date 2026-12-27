@@ -80,8 +80,8 @@ DESKTOP_ARCH = {"amd64": "x86_64", "arm64": "aarch64"}.get(
     platform.machine().lower(), platform.machine().lower())
 DESKTOP_HOST = HostProfile(
     version=read_package_version(DESKTOP_DIR / "package.json"),
-    asset_suffix=f"-{DESKTOP_ARCH}.AppImage",
-    download_dir=Path.home() / ".config" / "ludo" / "updates",
+    asset_suffix=".exe" if sys.platform == "win32" else f"-{DESKTOP_ARCH}.AppImage",
+    download_dir=_paths.machine_dir() / "updates",
     name="desktop",
 )
 
@@ -417,6 +417,21 @@ def get_image(path: str = ""):
 
 
 LOCAL_RPC = {"host_list_dir": host_list_dir, "get_image": get_image}
+
+if sys.platform == "win32":
+    # Windows builds are updated manually. Avoid the Linux updater even when a
+    # caller supplies its own asset suffix or the parent process set APPIMAGE.
+    def _manual_update(*_args):
+        return {"success": False, "available": False,
+                "message": "Windows updates require a manual installation."}
+
+    LOCAL_RPC.update({
+        "get_check_on_startup": lambda: False,
+        "set_check_on_startup": _manual_update,
+        "check_for_update": _manual_update,
+        "download_update": _manual_update,
+        "apply_appimage_update": _manual_update,
+    })
 
 
 # ── HTTP ────────────────────────────────────────────────────────────────────

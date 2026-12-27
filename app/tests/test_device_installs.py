@@ -76,6 +76,38 @@ def test_a_finished_download_reports_done(backend):
     assert _handle(backend) == [('req-1', 'done', None)]
 
 
+def test_unicode_install_resolves_the_selected_windows_core(backend, tmp_path, monkeypatch):
+    """Use the real install worker, then inspect argv without launching a game."""
+    from romm_sync_engine import sync_core
+    root = tmp_path / 'Oyun Arşivi'
+    folder = root / 'Emülatör'
+    cores = folder / 'cores'
+    cores.mkdir(parents=True)
+    exe = folder / 'retroarch.exe'
+    exe.touch()
+    core = cores / 'gambatte_libretro.dll'
+    core.touch()
+    (cores / 'mgba_libretro.dll').touch()
+    monkeypatch.setattr(sync_core, 'IS_WINDOWS', True)
+    monkeypatch.setattr(sync_core, 'config_dir', lambda: tmp_path)
+    monkeypatch.setenv('APPDATA', str(tmp_path))
+    settings = sync_core.SettingsManager()
+    settings.set('RetroArch', 'custom_path', str(exe))
+    settings.set('Download', 'rom_directory', str(root / 'roms'))
+    settings.set('Download', 'save_directory', str(root / 'saves'))
+    settings.set('CoreOverrides', 'gb', 'gambatte')
+    backend._settings = settings
+    backend._romm_client = StubClient()
+    backend._game['file_name'] = 'Örnek Oyun.gb'
+    assert _handle(backend) == [('req-1', 'done', None)]
+    game, = (root / 'roms').rglob('Örnek Oyun.gb')
+    assert game.read_bytes() == b'rom'
+    ra = sync_core.RetroArchInterface(settings)
+    cmd, error = ra.build_launch_command(game, 'Game Boy', platform_slug='gb')
+    assert not error, error
+    assert cmd[:4] == [str(exe), '-L', str(core), str(game)]
+
+
 def test_a_failed_download_reports_failed_with_the_reason(backend):
     backend._romm_client = StubClient(ok=False)
     [(rid, status, reason)] = _handle(backend)

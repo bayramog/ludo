@@ -1,0 +1,134 @@
+"""Windows desktop integration at the app/engine boundary, with no real user data."""
+import asyncio
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from ludo_app import backend
+from romm_sync_engine import paths, sync_core, windows_emulators as windows
+
+
+class Settings:
+    def __init__(self):
+        self.values = {}
+
+    def get(self, section, key, fallback=''):
+        return self.values.get((section, key), fallback)
+
+    def set(self, section, key, value):
+        self.values[section, key] = value
+
+
+@pytest.fixture
+def desktop(monkeypatch, tmp_path):
+    for name in ('HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'ProgramFiles',
+                 'ProgramFiles(x86)', 'PATH'):
+        monkeypatch.setenv(name, str(tmp_path / name))
+    monkeypatch.setattr(windows, '_documents', lambda: tmp_path / 'Belgeler')
+    monkeypatch.setattr(backend, 'sys', SimpleNamespace(platform='win32'))
+    monkeypatch.setattr(sync_core, 'IS_WINDOWS', True)
+    b = backend.LudoBackend.__new__(backend.LudoBackend)
+    b._settings = Settings()
+    b._romm_client = None
+    b._stop_sync = lambda: None
+    b._start_sync = lambda: None
+    b._retroarch = None
+    return b
+
+
+def test_same_name_new_devices_do_not_share_an_identifier(desktop):
+    a, b = desktop._settings, Settings()
+    a.set('Device', 'device_platform', 'Linux')
+    assert backend._device_platform(a) == 'Windows'
+    ident = desktop._pairing_identifier(a, 'Ludo')
+    assert ident == desktop._pairing_identifier(a, 'Yeni ad')
+    assert ident != desktop._pairing_identifier(b, 'Ludo')
+    a.set('Device', 'device_id', 'linked')
+    a.set('Device', 'client_identifier', 'existing')
+    assert desktop._pairing_identifier(a, 'Ludo') == 'existing'
+
+
+def test_windows_settings_preserve_existing_device(desktop, tmp_path, monkeypatch):
+    monkeypatch.setattr(sync_core, 'config_dir', lambda: tmp_path)
+    settings = sync_core.SettingsManager()
+    assert settings.get('Device', 'device_platform') == 'Windows'
+    settings.set('Device', 'device_id', 'keep')
+    settings.set('Device', 'device_platform', 'Linux')
+    settings.load_settings()
+    assert settings.get('Device', 'device_platform') == 'Windows'
+    assert settings.get('Device', 'device_id') == 'keep'
+
+
+def test_windows_profile_roots_preserve_w2(desktop, tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, 'sys', SimpleNamespace(platform='win32'))
+    monkeypatch.setattr(paths, '_app_id', 'ludo')
+    monkeypatch.setattr(paths, '_locked', False)
+    legacy = Path.home() / '.config' / 'ludo'
+    legacy.mkdir(parents=True)
+    assert paths.machine_dir() == legacy
+    assert paths.profile_dir('p-a') == legacy / 'profiles' / 'p-a'
+    with pytest.raises(ValueError):
+        paths.profile_dir('x\\..\\other')
+    legacy.rmdir()
+    assert paths.machine_dir() == tmp_path / 'LOCALAPPDATA' / 'ludo'
+
+
+def test_windows_build_picker_and_custom_paths(desktop, tmp_path):
+    stable = tmp_path / 'ProgramFiles' / 'eden' / 'eden.exe'
+    nightly = Path.home() / 'Emulators' / 'Eden Nightly' / 'eden.exe'
+    data = tmp_path / 'Oyun Arşivi' / 'Kayıtlar'
+    for exe in (stable, nightly):
+        exe.parent.mkdir(parents=True)
+        exe.touch()
+    data.mkdir(parents=True)
+    spec = sync_core.standalone_spec('eden')
+    picker = asyncio.run(desktop.list_emulator_builds('eden'))
+    assert [b['path'] for b in picker['builds']] == list(map(str, (stable, nightly)))
+    assert [b['current'] for b in picker['builds']] == [True, False]
+    assert not picker['shares_state']
+    result = asyncio.run(desktop.set_windows_emulator_paths('eden', str(nightly), str(data)))
+    assert result['success']
+    assert sync_core.find_standalone_executable('eden', spec, desktop._settings) == str(nightly)
+    assert windows.data_dir('eden', nightly, desktop._settings) == data
+    before = desktop._settings.values.copy()
+    for key, exe, root in [('eden', str(stable), str(data / 'missing')),
+                           ('eden', str(data), ''), ('unknown', str(stable), '')]:
+        assert not asyncio.run(desktop.set_windows_emulator_paths(key, exe, root))['success']
+        assert desktop._settings.values == before
+    assert asyncio.run(desktop.set_windows_emulator_paths('eden', '', ''))['success']
+    assert sync_core.find_standalone_executable('eden', spec, desktop._settings) == str(stable)
+
+
+def test_standalone_without_retroarch(desktop, tmp_path):
+    exe = tmp_path / 'Oyun Arşivi' / 'Ryujinx.exe'
+    folder = exe.parent / 'portable'
+    folder.mkdir(parents=True)
+    exe.touch()
+    desktop._settings.set('Emulators', 'ryujinx_path', str(exe))
+    ra = sync_core.RetroArchInterface.__new__(sync_core.RetroArchInterface)
+    ra.settings = desktop._settings
+    ra.retroarch_executable = None
+    status = ra.standalone_emulator_status('Nintendo Switch', 'switch')
+    assert status['installed'] and status['executable'] == str(exe)
+    assert windows.data_dir('ryujinx', exe, desktop._settings) == folder
+    assert windows.data_dir('xenia', '', desktop._settings) == tmp_path / 'Belgeler' / 'Xenia'
+    assert windows.data_dir('pcsx2', '', desktop._settings) == tmp_path / 'Belgeler' / 'PCSX2'
+    assert windows.data_dir('eden', '', desktop._settings) == tmp_path / 'APPDATA' / 'eden'
+    assert not (tmp_path / 'APPDATA').exists()
+
+
+def test_library_paths_are_checked_as_a_group(desktop, tmp_path):
+    exe = tmp_path / 'RetroArch.exe'
+    exe.touch()
+    folder = str(tmp_path / 'Çekirdek Arşivi')
+    change = desktop.set_library_paths
+    assert not asyncio.run(change(folder, None, None, 'relative.exe'))['success']
+    assert desktop._settings.values == {}
+    result = asyncio.run(change(None, None, None, str(exe), folder, folder, folder))
+    assert result['success']
+    assert desktop._settings.get('RetroArch', 'cores_directory') == folder
+    assert desktop._settings.get('RetroArch', 'config_directory') == folder
+    assert desktop._settings.get('Download', 'state_directory') == folder
+    assert asyncio.run(change(state_directory=''))['success']
+    assert desktop._settings.get('Download', 'state_directory') == ''
