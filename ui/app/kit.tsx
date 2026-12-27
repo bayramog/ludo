@@ -8,7 +8,7 @@
 // re-deriving what a focusable thing has to do.
 
 import { createContext, useContext, useState, useEffect, useLayoutEffect, useRef, forwardRef, type Ref, ChangeEvent} from "react";
-import { t } from "./i18n";
+import { t, tMsg } from "./i18n";
 import { Focusable, TextField, GamepadButton, ModalRoot, useKeyboardBumpers} from "@ludo/host";
 import { V2, fmtBytes, formatEta, formatSpeed } from "./theme";
 import { V2Focus, V2_FOCUS_STYLE} from "./focus";
@@ -360,7 +360,7 @@ export function DownloadStatusRow({ romId, name, onCancel }: { romId: number; na
   // squeeze the game's name into an ellipsis.
   const sub = extracting
     ? (prog?.message ? [prog.message, prog.detail].filter(Boolean).join(' ') : t('kit.unpackingArchive'))
-    : [prog?.message, bytes, eta ? t('game.timeLeft', { eta }) : ''].filter(Boolean).join('  ·  ');
+    : [prog?.message || t('game.downloading'), prog?.detail, bytes, eta ? t('game.timeLeft', { eta }) : ''].filter(Boolean).join('  ·  ');
   const barColor = V2.brand;
   return (
     <div style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '10px 14px 12px' }}>
@@ -395,6 +395,9 @@ export function CollectionSyncStatusRow({ col, onStop }: { col: any; onStop?: ()
   const pct = typeof col.downloaded_pct === 'number'
     ? Math.max(0, Math.min(100, col.downloaded_pct))
     : (col.total ? Math.max(0, Math.min(100, (col.downloaded || 0) / col.total * 100)) : 0);
+  // What the game in flight is doing, when it isn't just downloading.
+  const step = [col.step && tMsg(col.step_key, col.step_vars, col.step),
+    col.step_detail && tMsg(col.step_detail_key, col.step_detail_vars, col.step_detail)].filter(Boolean).join('  ·  ');
   return (
     <div style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '10px 14px 12px' }}>
       <div style={{ flex: '1 1 auto', minWidth: 0 }}>
@@ -410,6 +413,7 @@ export function CollectionSyncStatusRow({ col, onStop }: { col: any; onStop?: ()
       <div style={{ height: '4px', borderRadius: '2px', background: V2.surface, marginTop: '7px', overflow: 'hidden' }}>
         <div style={{ height: '100%', width: `${pct}%`, background: V2.brand, borderRadius: '2px', transition: 'width 0.3s ease' }} />
       </div>
+      {step && <div style={{ fontSize: '10.5px', color: V2.fgMuted, marginTop: '5px' }}>{step}</div>}
       </div>
       {onStop && <CancelDownloadButton onCancel={onStop} />}
     </div>

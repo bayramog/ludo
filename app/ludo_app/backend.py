@@ -36,7 +36,8 @@ from urllib.parse import quote, urljoin
 from romm_sync_engine.settings_file import SETTINGS_ENCODING, read_settings
 from romm_sync_engine.process_lock import ProcessLock
 from romm_sync_engine.owned_tasks import OwnedTasks
-from romm_sync_engine.i18n_msg import Msg
+from romm_sync_engine import download_steps
+from romm_sync_engine.i18n_msg import Msg, msg_fields
 
 from .host import HostProfile
 from .install_socket import InstallSocket, ScanSocket
@@ -1022,6 +1023,18 @@ class _RPCWork:
         publish()
 
 
+_ADD_ON_DOWNLOADING = {
+    'update': Msg('engine.download.update', 'Downloading update…'),
+    'DLC': Msg('engine.download.dlc', 'Downloading DLC…'),
+    'add-on': Msg('engine.download.addOn', 'Downloading add-on…'),
+}
+_ADD_ON_DECOMPRESSING = {
+    'update': Msg('engine.download.decompressingUpdate', 'Decompressing update…'),
+    'DLC': Msg('engine.download.decompressingDlc', 'Decompressing DLC…'),
+    'add-on': Msg('engine.download.decompressingAddOn', 'Decompressing add-on…'),
+}
+
+
 class _ProgressTable(dict):
     """rom_id -> download progress entry, which nudges the UI on what matters.
 
@@ -1029,10 +1042,16 @@ class _ProgressTable(dict):
     nudge goes out only when a download starts, changes phase or message
     (downloading -> extracting, say), ends, or is dropped: the moments a user
     sees. Progress within a phase is read by the UI's one shared poller.
+
+    A message or detail given as a Msg also carries its locale key, so the UI
+    shows it in its own language.
     """
 
     def __setitem__(self, key, value):
         old = self.get(key)
+        if isinstance(value, dict):
+            value = {**value, **msg_fields('message', value.get('message')),
+                     **msg_fields('detail', value.get('detail'))}
         super().__setitem__(key, value)
         if (not isinstance(old, dict) or not isinstance(value, dict)
                 or old.get('state') != value.get('state')
@@ -5945,7 +5964,7 @@ class LudoBackend:
         if rom_id is not None:
             self._download_progress[rom_id] = {
                 'percent': percent, 'downloaded': 0, 'total': 0, 'speed': 0,
-                'eta': 0, 'state': 'extracting', 'message': 'Extracting…',
+                'eta': 0, 'state': 'extracting', 'message': download_steps.EXTRACTING,
             }
 
     def _maybe_unzip_download(self, dest: Path, rom_id: int = None,
@@ -6015,7 +6034,7 @@ class LudoBackend:
 
     # What the Downloads row says under a decompressing game: the step is new
     # and takes a while, so it names why it is happening.
-    _DECOMPRESS_DETAIL = 'so Eden can open it'
+    _DECOMPRESS_DETAIL = Msg('engine.download.soEdenCanOpen', 'so Eden can open it')
 
     def _maybe_decompress_switch(self, path: Path, rom_id: int = None) -> Path:
         """Turn a downloaded .nsz/.xcz into the .nsp/.xci Eden can open.
@@ -6045,7 +6064,8 @@ class LudoBackend:
                 if rom_id is not None:
                     self._download_progress[rom_id] = {
                         'percent': pct, 'downloaded': 0, 'total': 0, 'speed': 0,
-                        'eta': 0, 'state': 'extracting', 'message': 'Decompressing…',
+                        'eta': 0, 'state': 'extracting',
+                        'message': Msg('engine.download.decompressing', 'Decompressing…'),
                         'detail': self._DECOMPRESS_DETAIL,
                     }
             result = path
@@ -11792,13 +11812,19 @@ class LudoBackend:
                         # The game's own bar carries the add-on's download, so
                         # it says whose bytes these are.
                         if progress_callback:
-                            progress_callback(prog)
-                        cur = self._download_progress.get(rom_id)
-                        if cur is not None:
-                            cur['message'] = f'Downloading {noun}…'
+                            message, detail = download_steps.step(
+                                prog, plain=_ADD_ON_DOWNLOADING[noun])
+                            progress_callback({**prog, 'message': message, 'detail': detail})
                     ok, msg = self._romm_client.download_rom(
                         add_on_id, add_on.get('name') or file_name, target,
-                        _labelled)
+                        _labelled,
+                        cancellation_checker=lambda: rom_id in self._download_cancels)
+                    if not ok and rom_id in self._download_cancels:
+                        # What is here stays; the rest can still be fetched
+                        # from the game's page.
+                        logging.info(f"add-ons of rom {rom_id} cancelled by user")
+                        report['cancelled'] = True
+                        break
                     if not ok:
                         logging.warning(f"add-on download failed: {file_name}: {msg}")
                         report['failures'].append((file_name, msg or 'download failed'))
@@ -11807,7 +11833,7 @@ class LudoBackend:
                     self._download_progress[rom_id] = {
                         'percent': pct, 'downloaded': 0, 'total': 0, 'speed': 0,
                         'eta': 0, 'state': 'extracting',
-                        'message': f'Decompressing {noun}…',
+                        'message': _ADD_ON_DECOMPRESSING[noun],
                         'detail': self._DECOMPRESS_DETAIL,
                     }
                 result = sync.install_switch_add_on(target, on_decompress=_decompressing)
@@ -12553,7 +12579,9 @@ class LudoBackend:
             self._download_cancels.discard(rom_id)
             self._download_progress[rom_id] = {
                 'percent': 0, 'downloaded': 0, 'total': 0,
-                'speed': 0, 'eta': 0, 'state': 'downloading', 'message': '',
+                'speed': 0, 'eta': 0, 'state': 'downloading',
+                # Until the first bytes: RomM is still building a folder's zip.
+                'message': Msg('engine.download.preparing', 'Preparing…'),
             }
 
             def _worker():
@@ -12564,10 +12592,12 @@ class LudoBackend:
                             self._download_progress[rom_id] = {
                                 'percent': int(info['extracting']), 'downloaded': 0,
                                 'total': 0, 'speed': 0, 'eta': 0,
-                                'state': 'extracting', 'message': 'Extracting…',
+                                'state': 'extracting',
+                                'message': info.get('message') or download_steps.EXTRACTING,
                             }
                             return
                         prog = info.get('progress')  # 0..1
+                        message, detail = download_steps.step(info)
                         self._download_progress[rom_id] = {
                             'percent': int(round((prog or 0) * 100)),
                             # Unrounded, for fills that should move every
@@ -12577,7 +12607,8 @@ class LudoBackend:
                             'total': info.get('total', 0),
                             'speed': info.get('speed', 0),
                             'eta': info.get('eta', 0),
-                            'state': 'downloading', 'message': '',
+                            'state': 'downloading',
+                            'message': message, 'detail': detail,
                         }
                     except Exception:
                         pass
@@ -12612,9 +12643,13 @@ class LudoBackend:
                     # sits undownloaded beside it is not the game they meant.
                     sweep = (self._handle_switch_add_ons(rom_id, final, _on_progress)
                              if ok else None)
+                    self._download_cancels.discard(rom_id)
                     # RPCS3 too only knows the updates and DLC it installed.
                     ps3_fail = (self._ps3_add_ons.install_downloaded(
-                                    rom_id, final, lambda pct: _on_progress({'extracting': pct}))
+                                    rom_id, final, lambda pct: _on_progress({
+                                        'extracting': pct,
+                                        'message': Msg('engine.download.installingAddOns',
+                                                       'Installing updates and DLC…')}))
                                 if ok and ps3_games.is_ps3(platform_slug) else '')
                     # `g` was resolved before the download started, which can be
                     # minutes ago — long enough for the 5-minute library refresh
@@ -12729,6 +12764,13 @@ class LudoBackend:
                     base_missing = bool(
                         sweep and sweep.get('entry_file_installed')
                         and sweep.get('base') is None)
+                    if base_missing and sweep.get('cancelled'):
+                        # It was the base game that was being fetched.
+                        self._download_progress[rom_id] = {
+                            'percent': 0, 'downloaded': 0, 'total': 0,
+                            'speed': 0, 'eta': 0, 'state': 'cancelled', 'message': '',
+                        }
+                        return
                     base_note = ''
                     if base_missing:
                         fails = '; '.join(f"{n}: {m}" for n, m in sweep['failures'])

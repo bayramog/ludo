@@ -30,7 +30,7 @@ from . import proc_watch
 from .flatpak_updates import progress_in
 from .i18n_msg import Msg, msg_fields
 from .updates import GITHUB_ANSWER_LASTS, ROOM, CheckFailed, UpdateFailed, failure, https_only
-from . import libretro_systems
+from . import download_steps, libretro_systems
 from . import (cemu_saves, eden_config, emulator_saves, folder_saves, gamecube_saves,
                pcsx2_standalone, play_sessions, ps2_memcard, save_channels,
                save_convert, switch_content,
@@ -2353,9 +2353,17 @@ class DownloadProgress:
         self.total_size = total_size
         self.filename = filename
         self.downloaded = 0
+        self.attempt = 1
         self.start_time = time.time()
         self.last_update = self.start_time
         
+    def retrying(self, attempt, attempts, resuming):
+        """The connection dropped and ``attempt`` is about to start. The update
+        to show meanwhile; the ones that follow carry the attempt too."""
+        self.attempt, self.attempts = attempt, attempts
+        return {**self.update(0), 'speed': 0, 'eta': 0,
+                'reconnecting': 'resume' if resuming else 'restart'}
+
     def rewind(self, downloaded):
         """Reset the byte count after a transfer restarted from scratch.
 
@@ -2375,7 +2383,7 @@ class DownloadProgress:
             progress = self.downloaded / self.total_size
         else:
             # For unknown size, show as ongoing (never complete until manually set)
-            progress = min(0.9, self.downloaded / (1024 * 1024))  # Approach 90% for 1MB downloaded
+            progress = min(0.8, self.downloaded / (10 * 1024 * 1024))
         
         # Calculate speed and ETA
         elapsed = current_time - self.start_time
@@ -2396,8 +2404,14 @@ class DownloadProgress:
             'total': self.total_size if self.total_size > 0 else self.downloaded,
             'speed': speed,
             'eta': eta,
-            'filename': self.filename
+            'filename': self.filename,
+            **self.attempt_fields(),
         }
+
+    def attempt_fields(self):
+        """Which attempt this is, once there has been more than one."""
+        return ({'attempt': self.attempt, 'attempts': self.attempts}
+                if self.attempt > 1 else {})
 
 class CoverArtManager:
     """Manages cover art downloads and local caching for Steam grid images"""
@@ -6076,7 +6090,7 @@ class RomMClient:
     _DOWNLOAD_CHUNK = 256 * 1024
 
     def _stream_download(self, response, sink, url, params, total_size,
-                         on_chunk=None, on_rewind=None,
+                         on_chunk=None, on_rewind=None, on_retry=None,
                          cancellation_checker=None, rom_name='', log=None):
         """Write a streamed body into ``sink``, reconnecting when it drops.
 
@@ -6135,6 +6149,8 @@ class RomMClient:
                 logging.info(note)
                 if log:
                     log(note)
+                if on_retry:
+                    on_retry(attempt + 1, self._DOWNLOAD_ATTEMPTS, accepts_ranges)
                 time.sleep(delay)
                 if cancellation_checker and cancellation_checker():
                     raise DownloadCancelledException(f"Download cancelled: {rom_name}")
@@ -6150,8 +6166,16 @@ class RomMClient:
                     logging.debug("reconnect for %s failed: %s", rom_name, reconnect_error)
                     response = _FailedResponse(reconnect_error)
                     continue
-                if headers and response.status_code == 206:
+                page = 'text/html' in (response.headers.get('content-type') or '')
+                if headers and response.status_code == 206 and not page:
                     continue                    # appending where we stopped
+                if response.status_code >= 500 or (page and response.status_code < 300):
+                    # A proxy or server that is not back yet, or its waiting
+                    # page: as a refusal above.
+                    response.close()
+                    response = _FailedResponse(requests.exceptions.ConnectionError(
+                        f"reconnect returned HTTP {response.status_code}"))
+                    continue
                 if response.status_code not in (200, 206):
                     raise requests.exceptions.ConnectionError(
                         f"reconnect returned HTTP {response.status_code}")
@@ -6335,6 +6359,10 @@ class RomMClient:
             actual_downloaded = 0
             start_time = time.time()
 
+            def _retry(attempt, attempts, resuming):
+                if progress_callback:
+                    progress_callback(progress.retrying(attempt, attempts, resuming))
+
             # When using file_ids, we're downloading specific files (not a zip)
             # even if the parent ROM is a folder
             if is_folder and not file_ids:
@@ -6363,17 +6391,18 @@ class RomMClient:
                         # the resuming reader — a folder ROM is the largest
                         # thing here and so the likeliest to outlive a link.
                         def _folder_chunk(size):
-                            if progress_callback and total_size > 0:
+                            if progress_callback:
                                 progress_callback(progress.update(size))
 
                         def _folder_rewind():
-                            if progress_callback and total_size > 0:
+                            if progress_callback:
                                 progress.rewind(0)
                                 progress_callback(progress.update(0))
 
                         actual_downloaded = self._stream_download(
                             response, temp_file, full_url, params, total_size,
                             on_chunk=_folder_chunk, on_rewind=_folder_rewind,
+                            on_retry=_retry,
                             cancellation_checker=cancellation_checker,
                             rom_name=rom_name, log=getattr(self, 'log', None))
                 
@@ -6456,6 +6485,7 @@ class RomMClient:
                             return
                         # Unknown length: no fraction to report, so the bar
                         # creeps and the byte count carries the truth.
+                        progress.downloaded = _seen['n']
                         elapsed = time.time() - start_time
                         progress_callback({
                             'progress': min(0.8, _seen['n'] / (10 * 1024 * 1024)),
@@ -6464,6 +6494,7 @@ class RomMClient:
                             'speed': _seen['n'] / elapsed if elapsed > 0 else 0,
                             'eta': 0,
                             'filename': rom_name,
+                            **progress.attempt_fields(),
                         })
 
                     def _file_rewind():
@@ -6476,6 +6507,7 @@ class RomMClient:
                         actual_downloaded = self._stream_download(
                             response, f, full_url, params, total_size,
                             on_chunk=_file_chunk, on_rewind=_file_rewind,
+                            on_retry=_retry,
                             cancellation_checker=cancellation_checker,
                             rom_name=rom_name, log=getattr(self, 'log', None))
                     except BaseException:
@@ -6517,7 +6549,10 @@ class RomMClient:
 
                     if should_extract:
                         extract_dir = download_path.parent / download_path.stem
-                        if _extract_archive(download_path, extract_dir):
+                        if _extract_archive(
+                                download_path, extract_dir,
+                                lambda pct: progress_callback
+                                and progress_callback({'extracting': pct})):
                             download_path.unlink()
 
             # Verify the download
@@ -23640,6 +23675,7 @@ def build_sync_status(romm_client, collection_sync, auto_sync, available_games,
                 total_roms      = None
                 _dl_speed       = 0
                 _dl_pct         = None
+                _dl_step        = ('', '')
 
                 if is_auto_sync:
                     # Read counts from CollectionSyncManager's cache (no extra API calls)
@@ -23661,6 +23697,7 @@ def build_sync_status(romm_client, collection_sync, auto_sync, available_games,
                             sync_state      = 'syncing'
                             _dl_speed       = progress.get('speed', 0)
                             _dl_pct         = progress.get('downloaded_pct', None)
+                            _dl_step        = progress.get('step', _dl_step)
                             logging.info(f"[STATUS] Active download for "
                                          f"{collection_name}: {downloaded_roms}/{total_roms}")
                 # Non-auto-sync collections: use the cached rom_ids set and compute
@@ -23690,6 +23727,9 @@ def build_sync_status(romm_client, collection_sync, auto_sync, available_games,
                     collection_data['speed'] = _dl_speed
                 if sync_state == 'syncing' and _dl_pct is not None:
                     collection_data['downloaded_pct'] = _dl_pct
+                for field, said in zip(('step', 'step_detail'), _dl_step):
+                    if said:
+                        collection_data.update({field: said}, **msg_fields(field, said))
 
                 # Steam sync status per collection
                 if steam_manager:
@@ -24100,13 +24140,16 @@ class CollectionSyncManager:
             # games being downloaded), not in coarse per-game steps.
             def _chunk_progress(info, _coll=collection_name, _done=sync_done,
                                  _total_dl=total_to_download):
-                frac  = info.get('progress', 0.0)   # 0.0–1.0 within this ROM
+                # 0.0–1.0 within this ROM; one being unpacked is all here.
+                frac  = (1.0 if info.get('extracting') is not None
+                         else info.get('progress', 0.0))
                 speed = info.get('speed',    0.0)   # bytes/sec
                 pct = round((_done + frac) / _total_dl * 100.0, 1) if _total_dl > 0 else 0.0
                 if _coll in self.download_progress:
                     self.download_progress[_coll]['downloaded']     = _done
                     self.download_progress[_coll]['downloaded_pct'] = pct
                     self.download_progress[_coll]['speed']          = speed
+                    self.download_progress[_coll]['step'] = download_steps.step(info)
 
             # Download the ROM
             self.log(f"  ⬇️ Downloading {rom.get('name')}...")
@@ -24117,6 +24160,7 @@ class CollectionSyncManager:
                 self.download_progress[collection_name]['downloaded'] = sync_done
                 self.download_progress[collection_name]['downloaded_pct'] = round(sync_done / total_to_download * 100.0, 1) if total_to_download > 0 else 0.0
                 self.download_progress[collection_name]['speed'] = 0.0
+                self.download_progress[collection_name]['step'] = ('', '')
 
             success, message = self.romm_client.download_rom(
                 rom.get('id'),
