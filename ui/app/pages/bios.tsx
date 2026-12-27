@@ -362,13 +362,14 @@ export function BiosDetailModal({ slug, platformName, seed, onChanged, closeModa
                       ? <FaCheckCircle size={13} style={{ color: V2.success }} />
                       : <FaTimesCircle size={13} style={{ color: row.severity === 'required' ? V2.danger : V2.warning }} />}
                   label={`${f.name}  ·  ${fmtBytes(f.size)}${f.superseded ? `  ·  ${t('bios.superseded')}` : ''}${canSync ? changeNote(changeOf(f.name)) : ''}`}
+                  readable={canSync && !!changeOf(f.name)}
                   disabled onSelect={() => {}} />
               ))}
               {changes.filter((c) => c.kind === 'removed').map((c) => (
                 <UserMenuRow key={`removed-${c.name}`}
                   icon={<FaTrash size={12} style={{ color: V2.warning }} />}
                   label={`${c.name}  ·  ${t('bios.removedOnRomm')}`}
-                  disabled onSelect={() => {}} />
+                  readable disabled onSelect={() => {}} />
               ))}
               {(!sync || !sync.checked) && (
                 <div style={{ padding: '6px 12px 8px', fontSize: '11.5px', color: V2.fgMuted }}>
