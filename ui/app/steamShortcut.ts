@@ -25,7 +25,8 @@ function viaVdf(): boolean {
   return !!host.capabilities.shortcutTile;
 }
 
-export function useGameSteamShortcut(romId: number | undefined, name: string, enabled: boolean): GameSteamShortcut {
+export function useGameSteamShortcut(romId: number | undefined, name: string, enabled: boolean,
+  downloaded = false): GameSteamShortcut {
   const supported = enabled && romId != null && (viaVdf() || host.launcher.available);
   const [installed, setInstalled] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -42,7 +43,8 @@ export function useGameSteamShortcut(romId: number | undefined, name: string, en
       } catch { /* leave as is */ }
     })();
     return () => { live = false; };
-  }, [supported, romId]);
+    // Deleting a game takes its shortcut away too, so look again then.
+  }, [supported, romId, downloaded]);
 
   const toggle = () => {
     if (busy || romId == null) return;

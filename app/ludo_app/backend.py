@@ -11283,6 +11283,69 @@ class LudoBackend:
             return {'available': False, 'installed': False, 'appid': None,
                     'steam_running': False, 'deck_appid': None, 'reason': str(e)}
 
+    async def get_game_launch_info(self, rom_id: int):
+        """What a start from the game's own Steam shortcut has to do first:
+        nothing when it's here, download it when it isn't (#170).
+
+        Answered from memory and disk, never from RomM, so a downloaded game
+        still starts offline. `ready` is False until the library list is loaded
+        (Steam may just have started Ludo): "not known" means nothing before.
+        """
+        try:
+            rom_id = int(rom_id)
+            connected = bool(self._romm_client and self._romm_client.authenticated)
+            idx = self._games_index()
+            out = {'success': True, 'ready': bool(idx), 'connected': connected,
+                   'known': False, 'downloaded': False, 'game': None}
+            g = idx.get(rom_id)
+            if g:
+                game = self._serialize_game(g)
+            else:
+                # Regrouping can fold the version a shortcut was made for into
+                # another entry; it still starts and downloads by its own id.
+                parent = idx.get(self._variant_parent_index().get(rom_id))
+                if not parent:
+                    return out
+                here = self._variant_game(idx, rom_id, rom_id)
+                g = here or next((dict(parent, **s) for s in (parent.get('_sibling_files') or [])
+                                  if isinstance(s, dict) and s.get('id') == rom_id), None)
+                game = self._serialize_game(parent, is_downloaded=bool(here))
+                game['rom_id'] = rom_id
+                for k in ('sibling_roms', 'region_count', 'file_name', 'no_server_file'):
+                    game.pop(k, None)
+                if g and not here and _no_server_file(g):
+                    game['no_server_file'] = True
+                g = here or {'platform_slug': parent.get('platform_slug'),
+                             'file_name': (g or {}).get('fs_name')}
+            # Half a game is on disk while it downloads or unpacks: not here yet.
+            coming = (self._download_progress.get(rom_id) or {}).get('state') in (
+                'downloading', 'extracting')
+            downloaded = bool(game['is_downloaded']) and not coming
+            if not downloaded and not coming and g.get('file_name') and g.get('platform_slug'):
+                # Copied in by hand, or downloaded before the list knew it.
+                root = Path(self._settings.get('Download', 'rom_directory',
+                                               _default_roms_dir())).expanduser()
+                path, downloaded = await asyncio.to_thread(
+                    _resolve_download_path, root, g['platform_slug'], g['file_name'])
+                if downloaded:
+                    # The launch reads the list, so tell it.
+                    if idx.get(rom_id) is g:
+                        is_md, dc = _detect_multi_disc(str(path), True)
+                        g.update(is_downloaded=True, local_path=str(path),
+                                 is_multi_disc=is_md, disc_count=dc)
+                    else:
+                        self._record_variant_download(
+                            parent, rom_id, name=game.get('name'),
+                            file_name=g['file_name'], local_path=path)
+            game['is_downloaded'] = bool(downloaded)
+            if downloaded:
+                game.pop('no_server_file', None)
+            return dict(out, known=True, downloaded=bool(downloaded), game=game)
+        except Exception as e:
+            logging.error(f"get_game_launch_info error: {e}", exc_info=True)
+            return {'success': False, 'ready': True, 'connected': False, 'known': False,
+                    'downloaded': False, 'game': None, 'message': str(e)}
+
     async def set_game_steam_shortcut(self, rom_id: int, enabled: bool, exe: str = '',
                                       start_dir: str = '', launch_options: str = ''):
         """Desktop: add or remove a game's shortcut in shortcuts.vdf.
@@ -12698,7 +12761,7 @@ class LudoBackend:
             # frontend polls get_download_progress() to drive the fill UI and to learn
             # when it finished (state done/error).
             cur = self._download_progress.get(rom_id)
-            if cur and cur.get('state') == 'downloading':
+            if cur and cur.get('state') in ('downloading', 'extracting'):
                 return {'success': True, 'started': True, 'message': 'Already downloading'}
 
             self._download_cancels.discard(rom_id)
@@ -13114,7 +13177,8 @@ class LudoBackend:
             removed_saves = self._delete_saves_for_rom(rom_id)
             self._delete_vita_install(g, target)
             await asyncio.to_thread(self._ps3_add_ons.forget, g or {})
-            # Its Steam shortcut would launch a game that isn't here (#105).
+            # Deleting a game also takes it out of Steam. A shortcut may point
+            # at a game that was never downloaded (#170), but not outlive this.
             self._forget_steam_shortcuts([rom_id])
             if not target or not target.exists():
                 if g:

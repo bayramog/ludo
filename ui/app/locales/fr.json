@@ -257,6 +257,8 @@
   "game.adding": "Ajout…",
   "game.removing": "Retrait…",
   "game.inSteam": "Dans Steam",
+  "game.startsWhenDownloaded": "Démarre une fois téléchargé",
+  "game.percentDownloaded": "{{percent}} % téléchargés",
   "game.timeLeft": "{{eta}} restantes",
   "game.refreshFailed": "Échec de l'actualisation",
   "game.couldNotReachRomm": "RomM injoignable",

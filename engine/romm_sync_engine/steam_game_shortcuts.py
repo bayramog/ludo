@@ -22,7 +22,11 @@ depends on the shell:
 Desktop shortcuts are identified by their tags, which survive renames and exe
 changes: ``GAME_TAG`` marks them as ours, and ``ludo-rom:<id>`` says which game
 each one is.
+
+On both, the shortcut also joins a Steam collection named after its platform
+(#170): here through steam_collections.py, on the Deck through Steam's live API.
 """
+import functools
 import json
 import logging
 import tempfile
@@ -30,6 +34,7 @@ import threading
 import time
 from pathlib import Path
 
+from . import steam_collections
 from .paths import library_dir
 from .sync_core import (SteamGridImageGenerator, SteamVDFHandler,
                         find_steam_config_dir, is_steam_running)
@@ -47,6 +52,17 @@ ART_SUFFIXES = {
 }
 
 _registry_lock = threading.Lock()
+# Held from reading Steam's files to writing them back: two games added close
+# together would otherwise each write a list without the other.
+_steam_files_lock = threading.RLock()
+
+
+def _one_at_a_time(fn):
+    @functools.wraps(fn)
+    def locked(*args, **kwargs):
+        with _steam_files_lock:
+            return fn(*args, **kwargs)
+    return locked
 
 
 def _unsigned(appid):
@@ -174,6 +190,50 @@ def delete_grid_art(appid):
                     logging.debug(f"Could not delete {f}: {e}")
 
 
+# ─── Desktop: the platform's collection ─────────────────────────────────────
+# Best effort throughout: a shortcut without its collection still works.
+
+def _collect(config_dir, rom_id, name, appid):
+    """Put a game's shortcut in its platform's collection and remember where.
+    Returns whether the file was changed."""
+    if not name:
+        return False
+    try:
+        got = steam_collections.add_app(config_dir, name, appid)
+        if not got:
+            return False
+        with _registry_lock:
+            reg = _load_registry()
+            old = reg['collections'].get(str(rom_id))
+            new = {'id': got['id'], 'name': name, 'appid': _unsigned(appid)}
+            if old != new:
+                reg['collections'][str(rom_id)] = new
+                _save_registry(reg)
+        if old and (old.get('id'), old.get('appid')) != (new['id'], new['appid']):
+            steam_collections.remove_app(config_dir, old['id'], old['appid'])
+        return got['changed']
+    except Exception as e:
+        logging.warning(f"[Steam] adding to collection {name!r} failed: {e}")
+        return False
+
+
+def _uncollect(config_dir, rom_id):
+    """Take a removed shortcut out of the collection we put it in. Returns the
+    record, for a pending removal to repeat."""
+    try:
+        with _registry_lock:
+            reg = _load_registry()
+            rec = reg['collections'].pop(str(rom_id), None)
+            if rec:
+                _save_registry(reg)
+        if rec:
+            steam_collections.remove_app(config_dir, rec['id'], rec['appid'])
+        return rec
+    except Exception as e:
+        logging.warning(f"[Steam] removing from collection failed: {e}")
+        return None
+
+
 # ─── Desktop: shortcuts.vdf ─────────────────────────────────────────────────
 
 def game_shortcut_status(rom_id):
@@ -194,6 +254,7 @@ def game_shortcut_status(rom_id):
             'steam_running': is_steam_running(), 'reason': None}
 
 
+@_one_at_a_time
 def add_game_shortcut(rom_id, name, exe, start_dir='', launch_options='',
                       cover_path=None, platform_name=''):
     """Create or update a game's shortcut in shortcuts.vdf, with its artwork.
@@ -254,14 +315,18 @@ def add_game_shortcut(rom_id, name, exe, start_dir='', launch_options='',
     if old is not None and old != appid:
         _delete_art(config_dir, old)
 
+    _collect(config_dir, rom_id, platform_name, appid)
+
     running = is_steam_running()
-    _set_pending(rom_id, {'op': 'add', 'entry': entry} if running else None)
+    _set_pending(rom_id, {'op': 'add', 'entry': entry,
+                          'platform': platform_name} if running else None)
     return {'success': True, 'appid': appid, 'created': created,
             'steam_running': running,
             'message': ('Restart Steam to see it in your library' if running
                         else 'Added to your Steam library')}
 
 
+@_one_at_a_time
 def remove_game_shortcuts(rom_ids):
     """Remove the shortcuts (and art) for these games in one write.
 
@@ -283,13 +348,20 @@ def remove_game_shortcuts(rom_ids):
     # still a removal: drop the pending add, or reconcile would bring it back.
     pending = desktop_pending()
     cancelled = [r for r in wanted if (pending.get(r) or {}).get('op') == 'add']
-    for r in wanted:
-        if r in pending:
-            _set_pending(r, None)
+    for r in cancelled:
+        _set_pending(r, None)
+    # A shortcut the user deleted in Steam is still in its collection.
+    with _registry_lock:
+        recorded = {int(k) for k in _load_registry()['collections']} & wanted
+
+    def _settle(ids):
+        for r in ids:
+            rec = _uncollect(config_dir, r) or (pending.get(r) or {}).get('collection')
+            if running:
+                _set_pending(r, {'op': 'remove', 'collection': rec})
+
     if not gone:
-        if running:
-            for r in cancelled:
-                _set_pending(r, {'op': 'remove'})
+        _settle(recorded | set(cancelled))
         return {'success': True, 'removed': len(cancelled), 'steam_running': running,
                 'message': 'Removed from your Steam library' if cancelled else 'Nothing to remove'}
     try:
@@ -301,9 +373,7 @@ def remove_game_shortcuts(rom_ids):
     for sc in gone:
         if sc.get('appid') is not None:
             _delete_art(config_dir, sc['appid'])
-    if running:
-        for sc in gone:
-            _set_pending(shortcut_rom_id(sc), {'op': 'remove'})
+    _settle({shortcut_rom_id(sc) for sc in gone} | set(cancelled) | recorded)
     return {'success': True, 'removed': len(gone), 'steam_running': running,
             'message': ('Restart Steam to drop it from your library' if running
                         else 'Removed from your Steam library')}
@@ -354,6 +424,7 @@ def _set_pending(rom_id, op):
         _save_registry(reg)
 
 
+@_one_at_a_time
 def reconcile_desktop_shortcuts():
     """Re-apply pending desktop changes Steam overwrote, and settle the ones
     a Steam started after the write has loaded. Returns how many were re-applied.
@@ -362,6 +433,10 @@ def reconcile_desktop_shortcuts():
     user can't undo one from Steam before Steam loads it (Steam doesn't show it
     yet), so whatever the file says before then is Steam's stale copy, never
     the user's choice.
+
+    A collection missing once a new Steam has the shortcut can be either: the
+    old Steam wrote its copy back on the way out, or the user took the game out.
+    It is put back once, and after the next Steam start left as it is.
     """
     pending = desktop_pending()
     if not pending:
@@ -372,12 +447,31 @@ def reconcile_desktop_shortcuts():
     shortcuts_path = config_dir / 'shortcuts.vdf'
     shortcuts = SteamVDFHandler.read_shortcuts(shortcuts_path)
     started = steam_started_at()
-    fixed, settled, reapplied = [], [], []
+    fixed, settled, reapplied, recollected, retried = [], [], [], [], []
     for rom_id, op in pending.items():
         idx, sc = find_game_shortcut(shortcuts, rom_id)
         in_file = sc is not None if op['op'] == 'add' else sc is None
+        loaded = in_file and started is not None and started > op.get('at', 0)
+        if loaded and op.get('retried'):
+            settled.append(rom_id)
+            continue
+        # Steam overwrites its collections the same way, on its own schedule.
+        try:
+            if op['op'] == 'add':
+                moved = _collect(config_dir, rom_id, op.get('platform'), op['entry']['appid'])
+            else:
+                rec = op.get('collection')
+                moved = bool(rec) and steam_collections.remove_app(
+                    config_dir, rec['id'], rec['appid'])
+        except Exception as e:
+            logging.warning(f"[Steam] re-applying a collection failed: {e}")
+            moved = False
         if in_file:
-            if started is not None and started > op.get('at', 0):
+            if moved:
+                recollected.append(rom_id)
+                if loaded:
+                    retried.append(rom_id)
+            elif loaded:
                 settled.append(rom_id)
             continue
         if op['op'] == 'add':
@@ -400,11 +494,14 @@ def reconcile_desktop_shortcuts():
         reg = _load_registry()
         for r in settled:
             reg['desktop_pending'].pop(str(r), None)
-        for r in fixed:
+        for r in fixed + recollected:
             if str(r) in reg['desktop_pending']:
                 reg['desktop_pending'][str(r)]['at'] = now
-        if settled or fixed:
+                if r in retried:
+                    reg['desktop_pending'][str(r)]['retried'] = True
+        if settled or fixed or recollected:
             _save_registry(reg)
+    fixed += recollected
     if fixed:
         logging.info(f"[Steam] re-applied {len(fixed)} shortcut change(s) Steam overwrote")
     return len(fixed)
@@ -426,7 +523,9 @@ def _load_registry():
     shortcuts = data.get('shortcuts') if isinstance(data.get('shortcuts'), dict) else {}
     pending = data.get('pending_removal') if isinstance(data.get('pending_removal'), dict) else {}
     desktop = data.get('desktop_pending') if isinstance(data.get('desktop_pending'), dict) else {}
-    return {'shortcuts': shortcuts, 'pending_removal': pending, 'desktop_pending': desktop}
+    collections = data.get('collections') if isinstance(data.get('collections'), dict) else {}
+    return {'shortcuts': shortcuts, 'pending_removal': pending, 'desktop_pending': desktop,
+            'collections': collections}
 
 
 def _save_registry(reg):

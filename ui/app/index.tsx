@@ -14,7 +14,6 @@ import {
   getCheckOnStartup,
   getConfig,
   gameRunning,
-  getGameDetail,
   getSaveConflicts,
   getSyncEpoch,
   getServiceStatus,
@@ -43,7 +42,7 @@ import { setPreDownloadHook, watchBackgroundInstalls } from "./downloads";
 import { maybePromptSwitchFirmware } from "./firmware";
 import { watchSaveConflicts } from "./saveConflict";
 import { initProfiles } from "./profiles";
-import { runLaunch } from "./launch";
+import { startFromSteam } from "./steamPlay";
 
 /**
  * Re-exported so the app's public surface stays two names.
@@ -133,19 +132,11 @@ export function startApp(): { stop: () => void } {
     openLibrary: () => { Navigation.Navigate("/romm-sync-library"); Navigation.CloseSideMenus(); },
     isOwnRoute: (path) => path.startsWith("/romm-sync"),
     // A game's own Steam shortcut, started from Steam's library.
-    // The desktop's --launch=<rom_id> passes no name; the detail fills it in,
-    // and the game's page is what's left on screen when the game exits.
     launchGame: (romId, name, opts) => {
-      void (async () => {
-        if (!name) {
-          try { name = (await getGameDetail(romId))?.name || ''; } catch { /* toasts fall back */ }
-          Navigation.Navigate(`/romm-sync-game/${romId}`);
-        }
+      return startFromSteam(romId, name,
         // Baseline before launching, so the exit sync can't land unseen.
-        const base = opts?.closeAfter ? await exitSyncEpoch() : null;
-        await runLaunch(romId, name || 'game', null);
-        if (base !== null) closeAfterExitSync(base);
-      })();
+        async () => (opts?.closeAfter ? await exitSyncEpoch() : null),
+        (base) => { if (base !== null) closeAfterExitSync(base); });
     },
   });
 

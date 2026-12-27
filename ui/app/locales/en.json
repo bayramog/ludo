@@ -257,6 +257,8 @@
   "game.adding": "Adding…",
   "game.removing": "Removing…",
   "game.inSteam": "In Steam",
+  "game.startsWhenDownloaded": "Starts when it's downloaded",
+  "game.percentDownloaded": "{{percent}}% downloaded",
   "game.timeLeft": "{{eta}} left",
   "game.refreshFailed": "Refresh failed",
   "game.couldNotReachRomm": "Could not reach RomM",

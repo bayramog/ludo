@@ -211,6 +211,27 @@ export function claimDownloadStart(romId: number): boolean {
 /** Mark a download as started (or abandoned): _dlActive takes over from here. */
 export function releaseDownloadStart(romId: number) { _dlStarting.delete(romId); }
 
+/** Whether a download is starting or running already. */
+export const downloadBusy = (romId: number): boolean => _dlStarting.has(romId) || _dlActive.has(romId);
+
+/** Wait out a download another surface started. Its outcome only: whoever
+ *  started it shows the toasts. */
+export function joinDownload(romId: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    // Polled as well as notified: a start abandoned before it became active
+    // (the firmware question) tells nobody.
+    const check = () => {
+      if (downloadBusy(romId)) return;
+      _dlListeners.delete(check);
+      clearInterval(iv);
+      resolve(_dlSucceeded.has(romId));
+    };
+    const iv = setInterval(check, 500);
+    _dlListeners.add(check);
+    check();
+  });
+}
+
 /** Take a game out of the batch queue before it starts. */
 export function dequeueDownload(romId: number) {
   if (!_dlQueue.delete(romId)) return;
