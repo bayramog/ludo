@@ -20,7 +20,7 @@ describe("the buttons of a game with several versions", { skip: SKIP }, () => {
   before(async () => { browser = await launchBrowser(playwright); });
   after(async () => { await browser?.close(); });
 
-  async function gamePage(here, run) {
+  async function gamePage(here, run, others = ["Game (Japan)"]) {
     const be = { here, progress: null, asked: [] };
     const reply = {
       get_game_detail: () => ({ ...POPULATED_FIXTURES.get_game_detail, is_downloaded: be.here }),
@@ -31,8 +31,8 @@ describe("the buttons of a game with several versions", { skip: SKIP }, () => {
     };
     // Every copy of the game in the fixtures, now with a second version.
     const fixtures = JSON.parse(JSON.stringify(POPULATED_FIXTURES), (k, v) => (v?.rom_id === 42 && v.name === NAME
-      ? { ...v, is_downloaded: here, region_count: 2, file_name: "Game (Europe).zip",
-        sibling_roms: [{ rom_id: 43, name: NAME, fs_name_no_ext: "Game (Japan)", fs_extension: "zip" }] } : v));
+      ? { ...v, is_downloaded: here, region_count: 1 + others.length, file_name: "Game (Europe) (Rev 1).zip",
+        sibling_roms: others.map((f, i) => ({ rom_id: 43 + i, name: NAME, fs_name_no_ext: f, fs_extension: "zip" })) } : v));
     const srv = await startServer({ fixtures });
     let r;
     try {
@@ -80,4 +80,16 @@ describe("the buttons of a game with several versions", { skip: SKIP }, () => {
     await t.until("the download starts", () => t.be.asked.includes("download_game"));
     await t.until("Play, not Download", async () => await t.cta("Play") && !(await t.cta("Download")));
   }));
+
+  for (const [what, others, atRest] of [
+    ["only the region while no other version has it", ["Game (Japan)"], false],
+    ["the rest too when another version has the same region", ["Game (Europe)", "Game (Japan)"], true],
+  ]) test(`the version button shows ${what}`, () => gamePage(true, async (t) => {
+    const pill = t.r.page.locator('[role="combobox"]').last();
+    const says = async () => /Rev 1/.test(await pill.locator("> div").first().innerText());
+    await t.until("the button is there", async () => await pill.count());
+    assert.equal(await says(), atRest, "at rest");
+    await pill.focus();
+    await t.until("everything once focused", says);
+  }, others));
 });
