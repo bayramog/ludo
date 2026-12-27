@@ -64,6 +64,11 @@ class ChannelUnit:
         """(emulator, core) as a snapshot records who wrote it."""
         return 'retroarch', self.m._unit_core(self.game)[1]
 
+    def place(self):
+        """The emulator whose save this is, on a platform with two that keep
+        theirs apart; None elsewhere (see ChannelStore.at)."""
+        return None
+
     def hashes(self):
         """SaveHashes of the save here, or None when there is none."""
         value = (self.entry or {}).get('content_hash')
@@ -568,6 +573,9 @@ class VitaUnit(_FolderUnit):
         return 'retroarch', (self.m.retroarch.core_library_id(vita_games.CORE)
                              or vita_games.CORE)
 
+    def place(self):
+        return self.stamp()[0]
+
     def busy(self):
         return super().busy() or ('Vita3K' if retrodeck_vita3k.is_running() else None)
 
@@ -627,7 +635,7 @@ class Xbox360Unit(_FolderUnit):
 
 
 class Ps4Unit(_FolderUnit):
-    """A PS4 game's saves, from shadPS4's savedata folder."""
+    """A PS4 game's saves, from the savedata folder of shadPS4 or its core."""
 
     kind = 'ps4'
 
@@ -643,10 +651,15 @@ class Ps4Unit(_FolderUnit):
         return [lambda: shadps4.has_save(self._saves()[1])]
 
     def stamp(self):
+        if self.m._ps4_on_core():
+            return 'retroarch', self.m.retroarch.core_library_id(shadps4.CORE) or shadps4.CORE
         return shadps4.EMULATOR, None
 
+    def place(self):
+        return self.stamp()[0]
+
     def busy(self):
-        return super().busy() or ('shadPS4' if shadps4.is_running() else None)
+        return super().busy() or self.m._ps4_busy()
 
     def contents(self, data):
         title = self.m._ps4_title(self.rom_id)
@@ -680,6 +693,9 @@ class WiiUUnit(_PackedUnit):
         if self.m._wiiu_on_core():
             return 'retroarch', self.m.retroarch.core_library_id(cemu_saves.CORE) or cemu_saves.CORE
         return 'cemu', None
+
+    def place(self):
+        return self.stamp()[0]
 
     def busy(self):
         return self.m._wiiu_busy()

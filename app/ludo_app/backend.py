@@ -14854,8 +14854,8 @@ class LudoBackend:
             # pass NO env — overriding it would clobber Steam's overlay preload.
             spec = {'argv': [str(c) for c in cmd], 'rom_name': g.get('name', ''),
                     'ts': time.time()}
-            if shadps4.APP_ID in cmd:
-                spec['quiet'] = True   # it logs without end
+            if shadps4.endless_log(cmd):
+                spec['quiet'] = True
             spec_path = (CONFIG_DIR
                          / 'session' / 'launch-spec.json')
             spec_path.parent.mkdir(parents=True, exist_ok=True)
