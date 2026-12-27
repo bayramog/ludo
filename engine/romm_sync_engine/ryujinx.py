@@ -471,8 +471,8 @@ def register_add_ons(base, base_id, records, folder, prod_keys=None):
     fresh = [p for p in versions if p not in known]
     if versions and not played_without:
         newest = max(versions, key=versions.get)
-        if not data['selected']:
-            data['selected'] = newest
+        if not data['selected'] or not Path(data['selected']).is_file():
+            data['selected'] = newest       # one that is gone: the folder moved
         elif (fresh and newest in fresh
               and versions[newest] > versions.get(data['selected'], versions[newest])):
             data['selected'] = newest

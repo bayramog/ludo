@@ -17,7 +17,8 @@ firmware between that server and your machine. It has no cloud service, no
 telemetry, and no backend of its own. Beyond the server you pointed it at, it
 only asks for software where that software is published: its own releases, and
 the emulators and cores below, which it looks for once a day unless you turn
-that off.
+that off, and the data files a core can't do without, when it is installed or
+started and they are missing.
 
 The parts worth a careful look, if you're auditing:
 
@@ -26,7 +27,8 @@ The parts worth a careful look, if you're auditing:
   (`select_release`, and `apply_appimage_update` in `decky_plugin/main.py`).
 - **Emulator updates** — `core_updates.py`, `flatpak_updates.py` and
   `standalone_updates.py` replace RetroArch cores and emulators with what their
-  own projects publish: the libretro buildbot (CRC32 only), flatpak remotes,
+  own projects publish: the libretro buildbot (CRC32 only, which for a
+  core newer than its list is the archive's own), flatpak remotes,
   GitHub releases (SHA-256), the zsync address an AppImage names in its header
   (SHA-1), and Ryujinx's site, which gives only a size. A checksum comes from
   the same place as its file, so it proves the download is whole, not who made
@@ -35,6 +37,10 @@ The parts worth a careful look, if you're auditing:
   kept beside the new one, one per emulator or core (`previous.py`), to go back
   to; a flatpak is asked for its earlier commit instead. `crashes.py` reads
   systemd's crash records, on the device only, to suggest it.
+- **Core data files** — `core_system_files.py` adds the files Dolphin's and
+  PPSSPP's cores need from the buildbot's `assets/system` archives. No checksum
+  is published for those. Only missing files are added, never outside
+  RetroArch's system folder.
 - **BIOS files** — `bios_sync.py` renames, replaces and removes files in that
   same folder, on request, following what RomM has. It goes by the record of
   what came from RomM (`bios_files.json`), and copies a file that didn't to
