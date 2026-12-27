@@ -36,7 +36,8 @@ from urllib.parse import quote, urljoin
 from romm_sync_engine.settings_file import SETTINGS_ENCODING, read_settings
 from romm_sync_engine.process_lock import ProcessLock
 from romm_sync_engine.owned_tasks import OwnedTasks
-from romm_sync_engine.i18n_msg import Msg
+from romm_sync_engine import download_steps
+from romm_sync_engine.i18n_msg import Msg, msg_fields
 
 from .host import HostProfile
 from .install_socket import InstallSocket, ScanSocket
@@ -1025,6 +1026,21 @@ class _RPCWork:
         publish()
 
 
+CORE_DAMAGED = Msg('engine.core.damaged',
+                   "The core could not be downloaded correctly. Try again later.")
+
+_ADD_ON_DOWNLOADING = {
+    'update': Msg('engine.download.update', 'Downloading update…'),
+    'DLC': Msg('engine.download.dlc', 'Downloading DLC…'),
+    'add-on': Msg('engine.download.addOn', 'Downloading add-on…'),
+}
+_ADD_ON_DECOMPRESSING = {
+    'update': Msg('engine.download.decompressingUpdate', 'Decompressing update…'),
+    'DLC': Msg('engine.download.decompressingDlc', 'Decompressing DLC…'),
+    'add-on': Msg('engine.download.decompressingAddOn', 'Decompressing add-on…'),
+}
+
+
 class _ProgressTable(dict):
     """rom_id -> download progress entry, which nudges the UI on what matters.
 
@@ -1032,10 +1048,16 @@ class _ProgressTable(dict):
     nudge goes out only when a download starts, changes phase or message
     (downloading -> extracting, say), ends, or is dropped: the moments a user
     sees. Progress within a phase is read by the UI's one shared poller.
+
+    A message or detail given as a Msg also carries its locale key, so the UI
+    shows it in its own language.
     """
 
     def __setitem__(self, key, value):
         old = self.get(key)
+        if isinstance(value, dict):
+            value = {**value, **msg_fields('message', value.get('message')),
+                     **msg_fields('detail', value.get('detail'))}
         super().__setitem__(key, value)
         if (not isinstance(old, dict) or not isinstance(value, dict)
                 or old.get('state') != value.get('state')
@@ -5953,7 +5975,7 @@ class LudoBackend:
         if rom_id is not None:
             self._download_progress[rom_id] = {
                 'percent': percent, 'downloaded': 0, 'total': 0, 'speed': 0,
-                'eta': 0, 'state': 'extracting', 'message': 'Extracting…',
+                'eta': 0, 'state': 'extracting', 'message': download_steps.EXTRACTING,
             }
 
     def _maybe_unzip_download(self, dest: Path, rom_id: int = None,
@@ -6023,7 +6045,7 @@ class LudoBackend:
 
     # What the Downloads row says under a decompressing game: the step is new
     # and takes a while, so it names why it is happening.
-    _DECOMPRESS_DETAIL = 'so Eden can open it'
+    _DECOMPRESS_DETAIL = Msg('engine.download.soEdenCanOpen', 'so Eden can open it')
 
     def _maybe_decompress_switch(self, path: Path, rom_id: int = None) -> Path:
         """Turn a downloaded .nsz/.xcz into the .nsp/.xci Eden can open.
@@ -6053,7 +6075,8 @@ class LudoBackend:
                 if rom_id is not None:
                     self._download_progress[rom_id] = {
                         'percent': pct, 'downloaded': 0, 'total': 0, 'speed': 0,
-                        'eta': 0, 'state': 'extracting', 'message': 'Decompressing…',
+                        'eta': 0, 'state': 'extracting',
+                        'message': Msg('engine.download.decompressing', 'Decompressing…'),
                         'detail': self._DECOMPRESS_DETAIL,
                     }
             result = path
@@ -6507,6 +6530,10 @@ class LudoBackend:
             if result.get('success'):
                 logging.info(f"Installed emulator core: {core}")
                 self._settle_emulators()    # it can be a platform's from now on
+            elif result.get('why'):
+                said = (CORE_DAMAGED if result['why'] == 'damaged'
+                        else WHY.get(result['why'], WHY['']))
+                result = {**result, 'message': said, **msg_fields('message', said)}
             return result
         except Exception as e:
             logging.error(f"download_core error: {e}", exc_info=True)
@@ -10999,8 +11026,10 @@ class LudoBackend:
                 try:
                     copied = sync.carry_switch_saves()['copied']
                     sync.register_switch_extcontent_dir()
+                    if self._romm_client and self._romm_client.authenticated:
+                        sync.ensure_switch_keys()
                 except Exception as e:
-                    # Both are tried again: at the next sync and launch.
+                    # All are tried again: at the next sync and launch.
                     logging.warning(f"after changing the Switch emulator: {e}")
                 return {'success': True, 'status': 'ok', 'copied': copied}
             return await asyncio.to_thread(change)
@@ -11908,13 +11937,19 @@ class LudoBackend:
                         # The game's own bar carries the add-on's download, so
                         # it says whose bytes these are.
                         if progress_callback:
-                            progress_callback(prog)
-                        cur = self._download_progress.get(rom_id)
-                        if cur is not None:
-                            cur['message'] = f'Downloading {noun}…'
+                            message, detail = download_steps.step(
+                                prog, plain=_ADD_ON_DOWNLOADING[noun])
+                            progress_callback({**prog, 'message': message, 'detail': detail})
                     ok, msg = self._romm_client.download_rom(
                         add_on_id, add_on.get('name') or file_name, target,
-                        _labelled)
+                        _labelled,
+                        cancellation_checker=lambda: rom_id in self._download_cancels)
+                    if not ok and rom_id in self._download_cancels:
+                        # What is here stays; the rest can still be fetched
+                        # from the game's page.
+                        logging.info(f"add-ons of rom {rom_id} cancelled by user")
+                        report['cancelled'] = True
+                        break
                     if not ok:
                         logging.warning(f"add-on download failed: {file_name}: {msg}")
                         report['failures'].append((file_name, msg or 'download failed'))
@@ -11923,7 +11958,7 @@ class LudoBackend:
                     self._download_progress[rom_id] = {
                         'percent': pct, 'downloaded': 0, 'total': 0, 'speed': 0,
                         'eta': 0, 'state': 'extracting',
-                        'message': f'Decompressing {noun}…',
+                        'message': _ADD_ON_DECOMPRESSING[noun],
                         'detail': self._DECOMPRESS_DETAIL,
                     }
                 result = sync.install_switch_add_on(target, on_decompress=_decompressing)
@@ -12669,7 +12704,9 @@ class LudoBackend:
             self._download_cancels.discard(rom_id)
             self._download_progress[rom_id] = {
                 'percent': 0, 'downloaded': 0, 'total': 0,
-                'speed': 0, 'eta': 0, 'state': 'downloading', 'message': '',
+                'speed': 0, 'eta': 0, 'state': 'downloading',
+                # Until the first bytes: RomM is still building a folder's zip.
+                'message': Msg('engine.download.preparing', 'Preparing…'),
             }
 
             def _worker():
@@ -12680,10 +12717,12 @@ class LudoBackend:
                             self._download_progress[rom_id] = {
                                 'percent': int(info['extracting']), 'downloaded': 0,
                                 'total': 0, 'speed': 0, 'eta': 0,
-                                'state': 'extracting', 'message': 'Extracting…',
+                                'state': 'extracting',
+                                'message': info.get('message') or download_steps.EXTRACTING,
                             }
                             return
                         prog = info.get('progress')  # 0..1
+                        message, detail = download_steps.step(info)
                         self._download_progress[rom_id] = {
                             'percent': int(round((prog or 0) * 100)),
                             # Unrounded, for fills that should move every
@@ -12693,7 +12732,8 @@ class LudoBackend:
                             'total': info.get('total', 0),
                             'speed': info.get('speed', 0),
                             'eta': info.get('eta', 0),
-                            'state': 'downloading', 'message': '',
+                            'state': 'downloading',
+                            'message': message, 'detail': detail,
                         }
                     except Exception:
                         pass
@@ -12728,9 +12768,13 @@ class LudoBackend:
                     # sits undownloaded beside it is not the game they meant.
                     sweep = (self._handle_switch_add_ons(rom_id, final, _on_progress)
                              if ok else None)
+                    self._download_cancels.discard(rom_id)
                     # RPCS3 too only knows the updates and DLC it installed.
                     ps3_fail = (self._ps3_add_ons.install_downloaded(
-                                    rom_id, final, lambda pct: _on_progress({'extracting': pct}))
+                                    rom_id, final, lambda pct: _on_progress({
+                                        'extracting': pct,
+                                        'message': Msg('engine.download.installingAddOns',
+                                                       'Installing updates and DLC…')}))
                                 if ok and ps3_games.is_ps3(platform_slug) else '')
                     # `g` was resolved before the download started, which can be
                     # minutes ago — long enough for the 5-minute library refresh
@@ -12845,6 +12889,13 @@ class LudoBackend:
                     base_missing = bool(
                         sweep and sweep.get('entry_file_installed')
                         and sweep.get('base') is None)
+                    if base_missing and sweep.get('cancelled'):
+                        # It was the base game that was being fetched.
+                        self._download_progress[rom_id] = {
+                            'percent': 0, 'downloaded': 0, 'total': 0,
+                            'speed': 0, 'eta': 0, 'state': 'cancelled', 'message': '',
+                        }
+                        return
                     base_note = ''
                     if base_missing:
                         fails = '; '.join(f"{n}: {m}" for n, m in sweep['failures'])
@@ -13932,15 +13983,19 @@ class LudoBackend:
         server holds no firmware at all. Sets _server_firmware_failed so the
         caller can tell "asked, got nothing" from "couldn't ask".
         """
+        out, answered = self._fetch_server_firmware(force)
+        self._server_firmware_failed = not answered
+        return out
+
+    def _fetch_server_firmware(self, force: bool = False):
+        """(_server_firmware's answer, whether the server gave it)."""
         if not force and self._server_firmware_cache is not None:
-            self._server_firmware_failed = False
-            return self._server_firmware_cache
-        self._server_firmware_failed = True
-        out = {}
+            return self._server_firmware_cache, True
+        out, old = {}, (self._server_firmware_cache or {}, False)
         try:
             c = self._romm_client
             if not (c and c.authenticated):
-                return self._server_firmware_cache or {}
+                return old
             from urllib.parse import urljoin
             url = urljoin(c.base_url, '/api/platforms')
             r = None
@@ -13956,11 +14011,19 @@ class LudoBackend:
                     logging.debug(f"[BIOS] /api/platforms -> {r.status_code}")
                     # A real HTTP answer (401/404/500) won't change on a retry.
                     if r.status_code != 429 and r.status_code < 500:
-                        return self._server_firmware_cache or {}
+                        return old
                 time.sleep(1.0)
             if r is None or r.status_code != 200:
-                return self._server_firmware_cache or {}
-            for pl in (r.json() or []):
+                return old
+            platforms = r.json()
+            if not isinstance(platforms, list):
+                # A proxy's own page: not a RomM that lost all its firmware.
+                logging.warning("[BIOS] /api/platforms is not a list")
+                return old
+            bm = self._bios_manager()
+            if bm:
+                bm.remember_platforms(platforms)
+            for pl in platforms:
                 if not isinstance(pl, dict):
                     continue
                 fw = pl.get('firmware') or []
@@ -13980,10 +14043,9 @@ class LudoBackend:
                 }
         except Exception as e:
             logging.warning(f"[BIOS] could not read server firmware: {e}")
-            return self._server_firmware_cache or {}
+            return old
         self._server_firmware_cache = out
-        self._server_firmware_failed = False
-        return out
+        return out, True
 
     def _switch_gap(self, game: dict) -> dict:
         """{'firmware': bool, 'keys': bool} when this is a Switch game and Eden
@@ -14145,6 +14207,22 @@ class LudoBackend:
         """
         if not gap:
             return gap, []
+        fetched = await self._fetch_bios_gap(platform_name, gap)
+        # The core's own data files come from libretro, so RomM's list does not
+        # have them and its download does not wait for them. The launch itself
+        # looks for them too: here, it is for the warning to be true.
+        ra, added = self._retroarch, []
+        if gap['core'] in ra.get_available_cores():
+            added, _ = await asyncio.to_thread(ra.add_core_system_files, gap['core'])
+        if not fetched and not added:
+            return gap, []
+        # Re-derive rather than assume: a file can arrive under a name that still
+        # doesn't satisfy the check, and claiming a fixed gap we haven't
+        # re-measured is how a black screen gets launched with no warning at all.
+        return self._bios_gap(game, platform_name), fetched
+
+    async def _fetch_bios_gap(self, platform_name: str, gap: dict) -> list:
+        """The missing files RomM had, in the time a launch can wait for them."""
         timeout = self._bios_fetch_timeout(gap)
         try:
             fetched = await asyncio.wait_for(
@@ -14154,17 +14232,13 @@ class LudoBackend:
             logging.warning(f"[BIOS] pre-launch fetch for {platform_name} timed "
                             f"out after {timeout}s — launching "
                             f"with the warning instead")
-            return gap, []
+            return []
         except Exception as e:
             logging.warning(f"[BIOS] pre-launch fetch failed: {e}")
-            return gap, []
-        if not fetched:
-            return gap, []
-        logging.info(f"[BIOS] fetched before launch for {platform_name}: {fetched}")
-        # Re-derive rather than assume: a file can arrive under a name that still
-        # doesn't satisfy the check, and claiming a fixed gap we haven't
-        # re-measured is how a black screen gets launched with no warning at all.
-        return self._bios_gap(game, platform_name), fetched
+            return []
+        if fetched:
+            logging.info(f"[BIOS] fetched before launch for {platform_name}: {fetched}")
+        return fetched
 
     async def get_bios_inventory(self, refresh: bool = False):
         """Per-platform BIOS inventory for the BIOS page.
@@ -14225,6 +14299,8 @@ class LudoBackend:
                     return False, True
                 if emulator_saves.firmware_is_current(entry):
                     return True, False
+                if emulator_saves.firmware_is_newer(entry) is False:
+                    return False, True
                 # No marker (installed by hand, or before Ludo kept one): trust
                 # the version Eden itself reports when it is this very release.
                 want = emulator_saves.firmware_version_from_name(f.get('file_name'))
@@ -14242,6 +14318,12 @@ class LudoBackend:
             rel, base = self._installed_bios_index()
             names = self._platform_slug_to_name or {}
             out = []
+            sync = self._bios_sync()
+            if sync and not self._server_firmware_failed:
+                # RomM deleted the last file of a platform: its row stays while
+                # there are files of it here to remove.
+                server = {**{slug: {'name': names.get(slug) or slug, 'files': []}
+                             for slug in sync.known_slugs()}, **server}
             for slug, entry in sorted(server.items(),
                                       key=lambda kv: (kv[1].get('name') or kv[0]).lower()):
                 pname = names.get(slug) or entry.get('name') or slug
@@ -14313,8 +14395,17 @@ class LudoBackend:
                 # install happens, not in whatever order the server listed.
                 label = ' + '.join(k for k in ('firmware', 'keys')
                                    if k in missing_kinds)
+                moved = 0
+                if sync and slug != 'switch':
+                    try:
+                        moved = len(sync.changes(server, slug, quick=True))
+                    except (OSError, ValueError) as e:
+                        logging.debug(f"[BIOS-SYNC] {slug}: {e}")
+                if not entry.get('files') and not moved:
+                    continue
                 out.append({'slug': slug, 'name': entry.get('name') or pname,
                             'platform_name': pname, 'core': core,
+                            'changed_count': moved,
                             'severity': severity, 'missing_count': missing,
                             'missing_label': label,
                             'files': files})
@@ -14331,6 +14422,95 @@ class LudoBackend:
         except Exception as e:
             logging.error(f"get_bios_status error: {e}", exc_info=True)
             return {'success': False, 'message': str(e), 'platforms': []}
+
+    def _bios_sync(self):
+        """The engine's comparison of the BIOS folder with RomM, or None."""
+        bm = self._bios_manager()
+        return bm.sync() if bm else None
+
+    # {(what, platform slug): its task}
+    _bios_tasks: dict = None
+
+    async def _bios_task(self, key, start, work, *args):
+        """Decky answers one call at a time, so none can wait for RomM or for a
+        download: ``start`` sets the work going, and it is asked for again
+        while the answer is {running}."""
+        tasks = self._bios_tasks = self._bios_tasks or {}
+        task = tasks.get(key)
+        if not task or (start and task.done()):
+            if not start:
+                return {'success': False}
+            task = tasks[key] = asyncio.create_task(asyncio.to_thread(work, *args))
+        await asyncio.wait({task}, timeout=0.3)
+        return task.result() if task.done() else {'success': True, 'running': True}
+
+    async def check_bios_sync(self, platform_slug: str, start: bool = True):
+        """What changed on RomM for this platform's BIOS files, asked anew.
+
+        {success, checked, changes: [{kind, name, old, size}]}, or {running}
+        (_bios_task). kind is one of bios_sync's; checked is False when RomM
+        could not be asked.
+        """
+        slug = (platform_slug or '').lower()
+        return await self._bios_task(('check', slug), start,
+                                     self._check_bios_sync_blocking, slug)
+
+    def _check_bios_sync_blocking(self, slug):
+        try:
+            server, answered = self._fetch_server_firmware(force=True)
+            if slug == 'switch':
+                # In the emulator's folders, and by an installer of their own:
+                # install_switch_firmware.
+                manager = self._auto_sync
+                if not answered or not manager:
+                    return {'success': True, 'checked': False, 'changes': []}
+                changes = manager.switch_bios_changes()
+                if changes:
+                    logging.info(f"[BIOS-SYNC] switch: {changes}")
+                return {'success': True, 'checked': True, 'changes': changes}
+            sync = self._bios_sync()
+            if not answered or not sync:
+                return {'success': True, 'checked': False, 'changes': []}
+            changes = sync.changes(server, slug)
+            if changes:
+                logging.info(f"[BIOS-SYNC] {slug}: "
+                             f"{[(c.kind, c.old, c.name) for c in changes]}")
+            return {'success': True, 'checked': True,
+                    'changes': [{'kind': c.kind, 'name': c.name, 'old': c.old,
+                                 'size': c.size} for c in changes]}
+        except Exception as e:
+            logging.error(f"check_bios_sync error: {e}", exc_info=True)
+            return {'success': False, 'checked': False, 'changes': []}
+
+    async def sync_bios(self, platform_slug: str, changes: list, start: bool = True):
+        """Do the ``changes`` that check_bios_sync gave, and no other.
+        {success, done: how many, failed: [names]}, or {running} (_bios_task)."""
+        slug = (platform_slug or '').lower()
+        agreed = {(c.get('kind'), c.get('old') or '', c.get('name')) for c in changes or []}
+        return await self._bios_task(('sync', slug), start,
+                                     self._sync_bios_blocking, slug, agreed)
+
+    def _sync_bios_blocking(self, slug, agreed):
+        try:
+            server, answered = self._fetch_server_firmware(force=True)
+            sync = self._bios_sync()
+            if not answered or not sync or slug == 'switch':
+                return {'success': False, 'done': 0, 'failed': []}
+            bm = self._bios_manager()
+            name = (server.get(slug) or {}).get('name') or slug
+            done, failed = sync.apply(
+                server, slug,
+                lambda file_name, to: bm.download_bios_from_romm(name, file_name, to=to),
+                only=agreed)
+            bm.scan_installed_bios()
+            if done:
+                _record_activity('sync', Msg('engine.activity.biosSynced',
+                                             'BIOS files synced with RomM'),
+                                 (self._platform_slug_to_name or {}).get(slug) or name)
+            return {'success': not failed, 'done': len(done), 'failed': failed}
+        except Exception as e:
+            logging.error(f"sync_bios error: {e}", exc_info=True)
+            return {'success': False, 'done': 0, 'failed': []}
 
     async def download_bios(self, platform_slug: str, file_name: str = ''):
         """Fetch one BIOS file, or every missing file for the platform when
@@ -14486,6 +14666,9 @@ class LudoBackend:
             state['installed'] = result.get('installed', 0)
             state['skipped'] = result.get('skipped', 0)
             state['keys'] = result.get('keys', 0)
+            if state['installed'] or state['keys']:
+                _record_activity('sync', Msg('engine.activity.biosSynced',
+                                             'BIOS files synced with RomM'), 'Nintendo Switch')
         except Exception as e:
             logging.error(f"switch firmware install failed: {e}", exc_info=True)
             state['status'], state['message'] = 'failed', str(e)

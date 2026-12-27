@@ -263,6 +263,14 @@ def test_add_ons():
     two.write_bytes(b'2')
     refresh()
     check('a newer one takes over', switch_options.update_choice(GAME, installed()), 131072)
+
+    lists = base / 'games' / GAME.lower() / 'updates.json'
+    now = json.loads(lists.read_text())
+    lists.write_text(json.dumps({'selected': '/before/u2.nsp', 'paths': ['/before/u2.nsp']}))
+    refresh()
+    check('the ROM folder moved: the update is found again',
+          json.loads(lists.read_text())['selected'], str(two))
+    lists.write_text(json.dumps(now))
     check('choosing the older one', switch_options.set_update(GAME, installed(), 65536, refresh), 'ok')
     refresh()
     check('and it stays chosen', switch_options.update_choice(GAME, installed()), 65536)
@@ -429,18 +437,21 @@ def test_launch():
     rom = Path(os.environ['HOME']) / 'roms/switch/g.nsp'
     rom.parent.mkdir(parents=True)
     rom.write_bytes(b'x')
-    m = sync_core.AutoSyncManager.__new__(sync_core.AutoSyncManager)
     ra = next(c for c in vars(sync_core).values()
               if isinstance(c, type) and 'build_standalone_launch_command' in vars(c))
     m = ra.__new__(ra)
     m.settings = None
-    m.switch_extcontent_dir = lambda: None
     m._ryujinx_args = lambda: ['-p', 'RyuPlayer']
     spec = sync_core.STANDALONE_EMULATORS['ryujinx']
     check('native', m.build_standalone_launch_command(str(rom), 'ryujinx', spec, '/x/Ryujinx'),
           ['/x/Ryujinx', '-p', 'RyuPlayer', '-f', str(rom)])
-    m.switch_extcontent_dir = lambda: rom.parent / 'extcontent'
-    m.refresh_ryujinx_add_ons = lambda: True
+    # As a launch and a sync ask for it: both have to find the folder.
+    m.settings = sync_core.SettingsManager()
+    m.settings.set('Download', 'rom_directory', str(rom.parent.parent))
+    (rom.parent / 'extcontent').mkdir()
+    sync = sync_core.AutoSyncManager.__new__(sync_core.AutoSyncManager)
+    sync.settings = m.settings
+    check('a sync can list the add-ons too', sync.refresh_ryujinx_add_ons(), True)
     check('flatpak sees the game and its add-ons', m.build_standalone_launch_command(
         str(rom), 'ryujinx', spec, 'flatpak:app.ryujinx.Ryujinx'),
         ['flatpak', 'run', f'--filesystem={rom.parent}:ro',

@@ -107,8 +107,8 @@ def main():
               ('core:old', 'cores', '2026-12-25'))
 
         # Its bytes are read again only once the file changes.
-        read, real = [], core_updates._crc
-        core_updates._crc = lambda p: read.append(Path(p).name) or real(p)
+        read, real = [], core_updates.crc_of
+        core_updates.crc_of = lambda p: read.append(Path(p).name) or real(p)
         names()
         check('no core is read twice', read, [])
         (cores / 'old_libretro.so').write_bytes(b'updated from RetroArch')
@@ -204,6 +204,31 @@ def main():
         check('and nothing else', sorted(p.name for p in cores.glob('.*')), ['.old_libretro.so.ludo-previous'])
         updates.forget(item)
         check('deleted when asked', (updates.rollbacks(), core.read_bytes()), ([], b'v4'))
+
+        # The buildbot can serve a build before listing its CRC: installed, it is
+        # ahead of the list, not behind.
+        crc = lambda b: f'{zlib.crc32(b):08x}'
+        late = ra.index['old'] = {'crc': crc(b'yesterday'), 'date': '2026-12-26'}
+        updated(b'today')
+        core_updates.installed_from_list('old', crc(b'today'), '2026-12-27', late)
+        check('ahead of the list: no update', updates.check(), [])
+        between = {'crc': crc(b'last night'), 'date': '2026-12-26'}
+        ra.index['old'] = between
+        check('nor when the list moves on and is still behind', updates.check(), [])
+        ra.index['old'] = {'crc': crc(b'today'), 'date': '2026-12-27'}
+        check('nor once the list has it', updates.check(), [])
+        ra.index['old'] = {'crc': crc(b'tomorrow'), 'date': '2026-12-28'}
+        check('the next build is one', names(), ['old'])
+        ra.index['old'] = late
+        updates.rollback(item, None)
+        check('gone back from it: marked while it is what is served',
+              [i.get('held') for i in updates.check()], [True])
+        core.write_bytes(b'yesterday')
+        check('and when what was gone back to is the listed one',
+              [i.get('held') for i in updates.check()], [True])
+        core_updates.installed_from_list('old', late['crc'], '2026-12-26', late)
+        check('forgotten once a listed one is installed', previous.notes('ahead:core:old'), {})
+        updates.forget(item)
 
         # A GitHub one has only its day.
         core = cores / 'hakux-lr_libretro.so'

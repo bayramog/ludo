@@ -24,7 +24,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import switch_emulators, title_ids
+from . import switch_bios, switch_emulators, title_ids
 
 log = logging.getLogger(__name__)
 
@@ -161,45 +161,12 @@ def install_firmware(archive, registered, dry_run=False):
     version from whichever system archive it finds, so two sets mixed together
     can answer with the old one. Returns {'installed', 'skipped'}.
     """
-    registered = Path(registered)
-    members = {}
-    for member in archive.infolist():
-        name = Path(member.filename).name
-        if member.is_dir():
-            continue
-        if name == '00':
-            # Already in Ryujinx's own layout: "<id>.nca/00".
-            name = Path(member.filename).parent.name
-        if name.lower().endswith('.nca'):
-            members[name] = member
-    have = dict(firmware_entries(registered))
-    if have == {n: m.file_size for n, m in members.items()}:
+    members = switch_bios.firmware_members(archive)
+    if dict(firmware_entries(registered)) == {n: m.file_size for n, m in members.items()}:
         return {'installed': 0, 'skipped': len(members)}
-    if not members or dry_run:
-        return {'installed': len(members), 'skipped': 0}
-
-    staging = registered.with_name('registered.ludo-new')
-    retired = registered.with_name('registered.ludo-old')
-    shutil.rmtree(staging, ignore_errors=True)
-    shutil.rmtree(retired, ignore_errors=True)
-    try:
-        for name, member in members.items():
-            target = staging / name / '00'
-            target.parent.mkdir(parents=True)
-            with archive.open(member) as source, open(target, 'wb') as sink:
-                shutil.copyfileobj(source, sink, 1024 * 1024)
-        if registered.exists():
-            registered.rename(retired)
-        try:
-            staging.rename(registered)
-        except BaseException:
-            if retired.exists():
-                retired.rename(registered)
-            raise
-    except BaseException:
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
-    shutil.rmtree(retired, ignore_errors=True)
+    if members and not dry_run:
+        switch_bios.replace_firmware(archive, members, Path(registered),
+                                     lambda folder, name: folder / name / '00')
     return {'installed': len(members), 'skipped': 0}
 
 
@@ -504,8 +471,8 @@ def register_add_ons(base, base_id, records, folder, prod_keys=None):
     fresh = [p for p in versions if p not in known]
     if versions and not played_without:
         newest = max(versions, key=versions.get)
-        if not data['selected']:
-            data['selected'] = newest
+        if not data['selected'] or not Path(data['selected']).is_file():
+            data['selected'] = newest       # one that is gone: the folder moved
         elif (fresh and newest in fresh
               and versions[newest] > versions.get(data['selected'], versions[newest])):
             data['selected'] = newest

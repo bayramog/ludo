@@ -8,7 +8,7 @@
 // re-deriving what a focusable thing has to do.
 
 import { createContext, useContext, useState, useEffect, useLayoutEffect, useRef, forwardRef, type Ref, ChangeEvent} from "react";
-import { t } from "./i18n";
+import { t, tMsg } from "./i18n";
 import { Focusable, TextField, GamepadButton, ModalRoot, useKeyboardBumpers} from "@ludo/host";
 import { V2, fmtBytes, formatEta, formatSpeed } from "./theme";
 import { V2Focus, V2_FOCUS_STYLE} from "./focus";
@@ -276,12 +276,15 @@ export function PlatformIcon({ slug, fsSlug, size, onTone }: { slug?: string | n
 // `armed` inverts the danger combination — the tinted-background/red-text row
 // becomes a solid red fill with light text, so a half-pressed destructive row
 // reads as live at a glance rather than as another idle menu entry.
-export function UserMenuRow({ icon, label, danger, armed, disabled, onSelect, trailing, okHint }:
+export function UserMenuRow({ icon, label, danger, armed, disabled, readable, onSelect, trailing, okHint }:
   { icon: any; label: any; danger?: boolean; armed?: boolean; disabled?: boolean; onSelect: () => void; trailing?: any;
+    // With `disabled`: nothing to press, but something to read.
+    readable?: boolean;
     // The bottom bar's label for A on this row; "Select" when absent.
     okHint?: string }) {
   const [hot, setHot] = useState(false);
-  const fg = disabled ? V2.fgFaint : (armed ? '#fff' : (danger ? V2.danger : V2.fg));
+  const dim = disabled && !readable;
+  const fg = dim ? V2.fgFaint : (armed ? '#fff' : (danger ? V2.danger : V2.fg));
   const bg = armed
     ? (hot ? '#ff6a6a' : V2.danger)
     : ((hot && !disabled) ? (danger ? 'rgba(255,80,80,0.12)' : V2.surfaceHover) : 'transparent');
@@ -294,9 +297,9 @@ export function UserMenuRow({ icon, label, danger, armed, disabled, onSelect, tr
         display: 'flex', alignItems: 'center', gap: '11px', padding: '9px 12px',
         borderRadius: V2.radiusMd, cursor: disabled ? 'default' : 'pointer',
         background: bg,
-        color: fg, transition: 'background 0.12s ease, color 0.12s ease', opacity: disabled ? 0.55 : 1,
+        color: fg, transition: 'background 0.12s ease, color 0.12s ease', opacity: dim ? 0.55 : 1,
       }}>
-      <div style={{ flexShrink: 0, width: '16px', display: 'flex', justifyContent: 'center', color: disabled ? V2.fgFaint : (armed ? '#fff' : (danger ? V2.danger : V2.fgMuted)) }}>{icon}</div>
+      <div style={{ flexShrink: 0, width: '16px', display: 'flex', justifyContent: 'center', color: dim ? V2.fgFaint : (armed ? '#fff' : (danger ? V2.danger : V2.fgMuted)) }}>{icon}</div>
       <span style={{ fontSize: '13.5px', fontWeight: 500 }}>{label}</span>
       {trailing}
     </Focusable>
@@ -360,7 +363,7 @@ export function DownloadStatusRow({ romId, name, onCancel }: { romId: number; na
   // squeeze the game's name into an ellipsis.
   const sub = extracting
     ? (prog?.message ? [prog.message, prog.detail].filter(Boolean).join(' ') : t('kit.unpackingArchive'))
-    : [prog?.message, bytes, eta ? t('game.timeLeft', { eta }) : ''].filter(Boolean).join('  ·  ');
+    : [prog?.message || t('game.downloading'), prog?.detail, bytes, eta ? t('game.timeLeft', { eta }) : ''].filter(Boolean).join('  ·  ');
   const barColor = V2.brand;
   return (
     <div style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '10px 14px 12px' }}>
@@ -395,6 +398,9 @@ export function CollectionSyncStatusRow({ col, onStop }: { col: any; onStop?: ()
   const pct = typeof col.downloaded_pct === 'number'
     ? Math.max(0, Math.min(100, col.downloaded_pct))
     : (col.total ? Math.max(0, Math.min(100, (col.downloaded || 0) / col.total * 100)) : 0);
+  // What the game in flight is doing, when it isn't just downloading.
+  const step = [col.step && tMsg(col.step_key, col.step_vars, col.step),
+    col.step_detail && tMsg(col.step_detail_key, col.step_detail_vars, col.step_detail)].filter(Boolean).join('  ·  ');
   return (
     <div style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '10px 14px 12px' }}>
       <div style={{ flex: '1 1 auto', minWidth: 0 }}>
@@ -410,6 +416,7 @@ export function CollectionSyncStatusRow({ col, onStop }: { col: any; onStop?: ()
       <div style={{ height: '4px', borderRadius: '2px', background: V2.surface, marginTop: '7px', overflow: 'hidden' }}>
         <div style={{ height: '100%', width: `${pct}%`, background: V2.brand, borderRadius: '2px', transition: 'width 0.3s ease' }} />
       </div>
+      {step && <div style={{ fontSize: '10.5px', color: V2.fgMuted, marginTop: '5px' }}>{step}</div>}
       </div>
       {onStop && <CancelDownloadButton onCancel={onStop} />}
     </div>

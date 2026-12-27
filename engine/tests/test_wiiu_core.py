@@ -106,6 +106,18 @@ class WhichRuns(Base):
         self.downloads = False
         self.assertEqual(self.key(), 'missing')
 
+    def test_a_cores_files_come_before_the_overlay(self):
+        """They can wait for the network. A RetroArch closing meanwhile would
+        put back the settings of this launch, already written down."""
+        self.core()
+        order = []
+        self.ra.add_core_system_files = order.append
+        self.ra._launch_overlay_config = lambda *a, **k: order.append('overlay')
+        rpx = write(self.home / 'roms/wiiu/Game/code/game.rpx')
+        self.ra.build_launch_command(
+            str(rpx.parent.parent), 'Nintendo Wii U', 'cemu', platform_slug='wiiu')
+        self.assertEqual(order, ['cemu', 'overlay'])
+
     def test_an_unpacked_title_is_launched_by_its_file(self):
         self.core()
         rpx = write(self.home / 'roms/wiiu/Game/code/game.rpx')

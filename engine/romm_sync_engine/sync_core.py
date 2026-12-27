@@ -31,7 +31,7 @@ from .flatpak_updates import progress_in
 from .i18n_msg import Msg, msg_fields
 from .emulator_config.language import EmulatorLanguage
 from .updates import GITHUB_ANSWER_LASTS, ROOM, CheckFailed, UpdateFailed, failure, https_only
-from . import libretro_systems
+from . import bios_sync, core_system_files, core_updates, download_steps, libretro_systems
 from . import (cemu_saves, eden_config, emulator_saves, folder_saves, gamecube_saves,
                pcsx2_standalone, play_sessions, ps2_memcard, save_channels,
                save_convert, switch_content,
@@ -2360,9 +2360,17 @@ class DownloadProgress:
         self.total_size = total_size
         self.filename = filename
         self.downloaded = 0
+        self.attempt = 1
         self.start_time = time.time()
         self.last_update = self.start_time
         
+    def retrying(self, attempt, attempts, resuming):
+        """The connection dropped and ``attempt`` is about to start. The update
+        to show meanwhile; the ones that follow carry the attempt too."""
+        self.attempt, self.attempts = attempt, attempts
+        return {**self.update(0), 'speed': 0, 'eta': 0,
+                'reconnecting': 'resume' if resuming else 'restart'}
+
     def rewind(self, downloaded):
         """Reset the byte count after a transfer restarted from scratch.
 
@@ -2382,7 +2390,7 @@ class DownloadProgress:
             progress = self.downloaded / self.total_size
         else:
             # For unknown size, show as ongoing (never complete until manually set)
-            progress = min(0.9, self.downloaded / (1024 * 1024))  # Approach 90% for 1MB downloaded
+            progress = min(0.8, self.downloaded / (10 * 1024 * 1024))
         
         # Calculate speed and ETA
         elapsed = current_time - self.start_time
@@ -2403,8 +2411,14 @@ class DownloadProgress:
             'total': self.total_size if self.total_size > 0 else self.downloaded,
             'speed': speed,
             'eta': eta,
-            'filename': self.filename
+            'filename': self.filename,
+            **self.attempt_fields(),
         }
+
+    def attempt_fields(self):
+        """Which attempt this is, once there has been more than one."""
+        return ({'attempt': self.attempt, 'attempts': self.attempts}
+                if self.attempt > 1 else {})
 
 class CoverArtManager:
     """Manages cover art downloads and local caching for Steam grid images"""
@@ -6083,7 +6097,7 @@ class RomMClient:
     _DOWNLOAD_CHUNK = 256 * 1024
 
     def _stream_download(self, response, sink, url, params, total_size,
-                         on_chunk=None, on_rewind=None,
+                         on_chunk=None, on_rewind=None, on_retry=None,
                          cancellation_checker=None, rom_name='', log=None):
         """Write a streamed body into ``sink``, reconnecting when it drops.
 
@@ -6142,6 +6156,8 @@ class RomMClient:
                 logging.info(note)
                 if log:
                     log(note)
+                if on_retry:
+                    on_retry(attempt + 1, self._DOWNLOAD_ATTEMPTS, accepts_ranges)
                 time.sleep(delay)
                 if cancellation_checker and cancellation_checker():
                     raise DownloadCancelledException(f"Download cancelled: {rom_name}")
@@ -6157,8 +6173,16 @@ class RomMClient:
                     logging.debug("reconnect for %s failed: %s", rom_name, reconnect_error)
                     response = _FailedResponse(reconnect_error)
                     continue
-                if headers and response.status_code == 206:
+                page = 'text/html' in (response.headers.get('content-type') or '')
+                if headers and response.status_code == 206 and not page:
                     continue                    # appending where we stopped
+                if response.status_code >= 500 or (page and response.status_code < 300):
+                    # A proxy or server that is not back yet, or its waiting
+                    # page: as a refusal above.
+                    response.close()
+                    response = _FailedResponse(requests.exceptions.ConnectionError(
+                        f"reconnect returned HTTP {response.status_code}"))
+                    continue
                 if response.status_code not in (200, 206):
                     raise requests.exceptions.ConnectionError(
                         f"reconnect returned HTTP {response.status_code}")
@@ -6342,6 +6366,10 @@ class RomMClient:
             actual_downloaded = 0
             start_time = time.time()
 
+            def _retry(attempt, attempts, resuming):
+                if progress_callback:
+                    progress_callback(progress.retrying(attempt, attempts, resuming))
+
             # When using file_ids, we're downloading specific files (not a zip)
             # even if the parent ROM is a folder
             if is_folder and not file_ids:
@@ -6370,17 +6398,18 @@ class RomMClient:
                         # the resuming reader — a folder ROM is the largest
                         # thing here and so the likeliest to outlive a link.
                         def _folder_chunk(size):
-                            if progress_callback and total_size > 0:
+                            if progress_callback:
                                 progress_callback(progress.update(size))
 
                         def _folder_rewind():
-                            if progress_callback and total_size > 0:
+                            if progress_callback:
                                 progress.rewind(0)
                                 progress_callback(progress.update(0))
 
                         actual_downloaded = self._stream_download(
                             response, temp_file, full_url, params, total_size,
                             on_chunk=_folder_chunk, on_rewind=_folder_rewind,
+                            on_retry=_retry,
                             cancellation_checker=cancellation_checker,
                             rom_name=rom_name, log=getattr(self, 'log', None))
                 
@@ -6463,6 +6492,7 @@ class RomMClient:
                             return
                         # Unknown length: no fraction to report, so the bar
                         # creeps and the byte count carries the truth.
+                        progress.downloaded = _seen['n']
                         elapsed = time.time() - start_time
                         progress_callback({
                             'progress': min(0.8, _seen['n'] / (10 * 1024 * 1024)),
@@ -6471,6 +6501,7 @@ class RomMClient:
                             'speed': _seen['n'] / elapsed if elapsed > 0 else 0,
                             'eta': 0,
                             'filename': rom_name,
+                            **progress.attempt_fields(),
                         })
 
                     def _file_rewind():
@@ -6483,6 +6514,7 @@ class RomMClient:
                         actual_downloaded = self._stream_download(
                             response, f, full_url, params, total_size,
                             on_chunk=_file_chunk, on_rewind=_file_rewind,
+                            on_retry=_retry,
                             cancellation_checker=cancellation_checker,
                             rom_name=rom_name, log=getattr(self, 'log', None))
                     except BaseException:
@@ -6524,7 +6556,10 @@ class RomMClient:
 
                     if should_extract:
                         extract_dir = download_path.parent / download_path.stem
-                        if _extract_archive(download_path, extract_dir):
+                        if _extract_archive(
+                                download_path, extract_dir,
+                                lambda pct: progress_callback
+                                and progress_callback({'extracting': pct})):
                             download_path.unlink()
 
             # Verify the download
@@ -8197,7 +8232,43 @@ class RomMClient:
         
         return None
 
-class RetroArchInterface:
+class _SwitchAddOns:
+    """The Switch updates/DLC folder: a launch and a sync both need it."""
+
+    def switch_rom_dir(self):
+        """The Switch platform's ROM directory, or None when there isn't one."""
+        try:
+            base = Path(self.settings.get('Download', 'rom_directory', '') or '')
+            if not str(base) or str(base) == '.':
+                return None
+            for name in (platform_folder_name('switch'), 'switch'):
+                candidate = base / name
+                if candidate.is_dir():
+                    return candidate
+        except Exception:
+            pass
+        return None
+
+    def switch_extcontent_dir(self):
+        """The existing updates/DLC folder, or None."""
+        rom_dir = self.switch_rom_dir()
+        return switch_content.extcontent_dir(rom_dir) if rom_dir else None
+
+    def refresh_ryujinx_add_ons(self):
+        """List the updates/DLC folder's files in Ryujinx, which takes add-ons
+        by path. Cheap when nothing changed. Returns False when it can't, or
+        when Ryujinx is not the emulator in use."""
+        if switch_emulators.active(self.settings) != 'ryujinx':
+            return False
+        folder = self.switch_extcontent_dir()
+        base = ryujinx.data_dir(self.settings)
+        if base is None or folder is None:
+            return False
+        ryujinx.refresh_add_ons(base, folder, emulator_saves.find_prod_keys())
+        return True
+
+
+class RetroArchInterface(_SwitchAddOns):
     """Interface for RetroArch network commands and file monitoring"""
     
     def __init__(self, settings=None):
@@ -10523,19 +10594,6 @@ class RetroArchInterface:
             logging.warning(f"Ryujinx user for this profile unavailable: {e}")
         return args
 
-    def refresh_ryujinx_add_ons(self):
-        """List the updates/DLC folder's files in Ryujinx, which takes add-ons
-        by path. Cheap when nothing changed. Returns False when it can't, or
-        when Ryujinx is not the emulator in use."""
-        if switch_emulators.active(self.settings) != 'ryujinx':
-            return False
-        folder = self.switch_extcontent_dir()
-        base = ryujinx.data_dir(self.settings)
-        if base is None or folder is None:
-            return False
-        ryujinx.refresh_add_ons(base, folder, emulator_saves.find_prod_keys())
-        return True
-
     @staticmethod
     def _cemu_account_args(executable):
         """-a <id> so Cemu plays as the current profile's own account, whose
@@ -10584,12 +10642,14 @@ class RetroArchInterface:
             grants = [f'--filesystem={grant_root}:ro']
             if key == 'cemu' and executable == retrodeck_cemu.EXECUTABLE:
                 grants += retrodeck_cemu.run_options()
-            if key == 'ryujinx':
-                # It opens updates and DLC where they are, and a data folder
-                # set by the user can be anywhere.
+            if key in ('eden', 'ryujinx'):
+                # They open updates and DLC where they are: beside the folder
+                # of a game that has its own.
                 extra = self.switch_extcontent_dir()
                 if extra:
                     grants.append(f'--filesystem={extra}:ro')
+            if key == 'ryujinx':
+                # A data folder set by the user can be anywhere.
                 custom = ryujinx.configured_data_dir()
                 if custom and custom.is_dir():
                     grants.append(f'--filesystem={custom}')
@@ -10701,6 +10761,69 @@ class RetroArchInterface:
             return None
         grants = [(Path(disc).parent, 'ro'), *grants]
         return pcsx2_standalone.command(executable, disc, gamecfg, grants)
+
+    # How long a launch waits for a core's files (Dolphin's are 3 MB, PPSSPP's
+    # 10), and how long before one that failed is tried again.
+    _SYSTEM_FILES_WAIT = 25
+    _SYSTEM_FILES_RETRY = 600
+
+    def add_core_system_files(self, core_name, installing=False):
+        """Download the data files this core needs in RetroArch's system folder
+        and doesn't find there. Returns (archives added, archives that could not
+        be). Never raises: a core can start without them."""
+        added, failed = [], []
+        try:
+            if 'retrodeck' in (self.retroarch_executable or '').lower():
+                return added, failed        # it comes with them
+            system_dir = self.bios_manager and self.bios_manager.ensure_system_directory()
+            if not system_dir:
+                return added, failed
+            tried = self.__dict__.setdefault('_system_files_failed', {})
+            missing = core_system_files.needed(
+                self._core_info_text(core_name, fetch=installing), system_dir)
+            for archive, files in missing.items():
+                at = tried.get(archive)
+                if not installing and at and time.monotonic() - at < self._SYSTEM_FILES_RETRY:
+                    failed.append(archive)
+                    continue
+                logging.info("[SYSTEM-FILES] %s needs %s: getting %s", core_name, files, archive)
+                try:
+                    core_system_files.add(archive, files, system_dir,
+                                          120 if installing else self._SYSTEM_FILES_WAIT)
+                    tried.pop(archive, None)
+                    added.append(archive)
+                except Exception as e:
+                    if not installing:      # the first launch after it tries
+                        tried[archive] = time.monotonic()
+                    failed.append(archive)
+                    logging.warning("[SYSTEM-FILES] %s: %s: %s", archive, type(e).__name__, e)
+        except Exception as e:
+            logging.warning("[SYSTEM-FILES] %s: %s", core_name, e, exc_info=True)
+        return added, failed
+
+    def _core_info_text(self, core_name, fetch=False):
+        """A core's .info: the buildbot's, as RetroArch's own can be too old to
+        name the archive, else that one; '' without either. Without ``fetch``
+        nothing waits for the network: a bundle not there yet is for next time."""
+        import zipfile
+        name = f'{core_name}_libretro.info'
+        bundle = self._info_bundle(fetch=fetch)
+        if not bundle and not fetch:
+            threading.Thread(target=self._info_bundle, kwargs={'fetch': True},
+                             daemon=True, name='core-info').start()
+        if bundle:
+            try:
+                with zipfile.ZipFile(bundle) as z:
+                    member = next((m for m in z.namelist() if m.rsplit('/', 1)[-1] == name), None)
+                    if member:
+                        return z.read(member).decode('utf-8', 'replace')
+            except (OSError, zipfile.BadZipFile) as e:
+                logging.debug("core info bundle: %s", e)
+        cfg_dir = self.find_retroarch_config_dir()
+        own = self._configured_info_dir(cfg_dir) if cfg_dir else None
+        info = own / name if own else None
+        return (info.read_text(encoding='utf-8', errors='replace')
+                if info and info.is_file() else '')
 
     def build_launch_command(self, rom_path, platform_name=None, core_name=None,
                              entry_slot=None, platform_slug=None, regions=None):
@@ -10852,6 +10975,10 @@ class RetroArchInterface:
             gamescope = False
         if not gamescope:
             cmd.append('-f')
+
+        # Before the overlay: this can wait for the network, and a RetroArch
+        # closing meanwhile would take the overlay's record for its own.
+        self.add_core_system_files(re.sub(r'_libretro\.[^.]+$', '', Path(core_path).name))
 
         # Network commands drive the OSD messages and the running/idle probe,
         # and RetroArch ships with them OFF. enable_retroarch_setting() can only
@@ -11475,6 +11602,9 @@ class RetroArchInterface:
                 lines.append(f'savestate_auto_save = "{on}"')
             if load_auto_state:
                 lines.append('savestate_auto_load = "true"')
+            if core_path and Path(core_path).name.split('_libretro')[0] \
+                    in self._CATEGORY_OVERFLOW_CORES:
+                lines.append('core_option_category_enable = "false"')
             own = self._profile_save_dirs()
             if own:
                 for path in own.values():
@@ -11493,6 +11623,12 @@ class RetroArchInterface:
             print(f"⚠️  Could not write the launch config overlay: {e}")
             return ''
 
+    # Cores with more categories of options than options. RetroArch up to 1.22.2
+    # makes room for as many categories as options and writes past it, then
+    # crashes, at the start or as the game loads (fixed upstream in
+    # libretro/RetroArch#19668). Without categories, the options are one list.
+    _CATEGORY_OVERFLOW_CORES = ('vita3k',)
+
     # Overlay keys that must not outlive the session. RetroArch saves its whole
     # running config on exit (config_save_on_exit, on by default), appended
     # values included, so without this a second profile's save folders became
@@ -11502,7 +11638,8 @@ class RetroArchInterface:
                             'libretro_info_path',
                             'input_menu_toggle_gamepad_combo',
                             'savefile_directory', 'savestate_directory',
-                            'savestate_auto_save', 'savestate_auto_load')
+                            'savestate_auto_save', 'savestate_auto_load',
+                            'core_option_category_enable')
     OVERLAY_RESTORE_FILE = 'ludo-launch.restore.json'
 
     @staticmethod
@@ -12771,8 +12908,8 @@ class RetroArchInterface:
         ("<date> <crc32> <filename>"), cached on disk for a day — the nightly
         only rebuilds once a day, and this must not become a fetch per UI paint.
 
-        The CRC is that of the EXTRACTED core, not of the zip, so it doubles as
-        the post-extract integrity check in download_core(). Empty dict when
+        The CRC is that of the EXTRACTED core, not of the zip. It can be a build
+        late: see core_updates.newer_than_list(). Empty dict when
         offline or on an unsupported platform: callers treat "no downloadable
         cores" as a normal state, never an error.
 
@@ -13444,6 +13581,34 @@ class RetroArchInterface:
             return {'success': False, 'core': core_name,
                     'message': 'No writable RetroArch cores directory found'}
 
+        try:
+            path, unchanged = self._install_core(core_name, entry, github, base, ext, dest_dir,
+                                                 progress_callback, before_swap)
+        except Exception as e:
+            if github:
+                self._github_cores.pop(core_name, None)     # ask again
+            logging.warning("core download failed (%s): %s: %s",
+                            core_name, type(e).__name__, e)
+            return {**failure(e), 'core': core_name}
+
+        # A first-ever download can create the cores dir that didn't exist at
+        # init, so adopt it — otherwise get_available_cores() keeps returning {}.
+        if not self.cores_dir:
+            self.cores_dir = dest_dir
+        self._fetch_core_info(core_name)
+        self._info_core_index_cache = None
+        logging.info("installed core %s: %s", core_name, path)
+        _, lacking = self.add_core_system_files(core_name, installing=True)
+        return {'success': True, 'core': core_name, 'path': str(path),
+                **({'files_missing': lacking} if lacking else {}),
+                **({'unchanged': True} if unchanged else {})}
+
+    def _install_core(self, core_name, entry, github, base, ext, dest_dir,
+                      progress_callback, before_swap, again=True):
+        """download_core()'s transfer, checks and swap. Returns the core's path
+        and whether it was that very build already. An archive that arrives damaged is
+        fetched once more."""
+        import zipfile
         core_file = f'{core_name}_libretro{ext}'
         final = dest_dir / core_file
         tmp_zip = dest_dir / f'.{core_file}.part'
@@ -13471,23 +13636,36 @@ class RetroArchInterface:
 
             # Write beside the target and rename, so a half-written core is
             # never visible to a launch happening concurrently.
-            info = None
+            info = crc = built = None
             if github:
                 payload, info = self._read_github_core(tmp_zip, github['sha256'],
                                                        f'{core_name}_libretro')
                 tmp_core.write_bytes(payload)
             else:
-                import zipfile
                 with zipfile.ZipFile(tmp_zip) as z:
                     member = next((m for m in z.infolist()
                                    if m.filename.endswith(f'_libretro{ext}')), None)
                     if member is None:
-                        raise ValueError('archive contains no libretro core')
+                        raise UpdateFailed('damaged', 'archive contains no libretro core')
                     # Nightly builds can change while the cached index is still fresh.
-                    if f'{member.CRC:08x}' != entry['crc']:
+                    crc = f'{member.CRC:08x}'
+                    built = '%d-%02d-%02d' % member.date_time[:3]
+                    if crc != entry['crc']:
                         entry = self.list_downloadable_cores(force_refresh=True).get(core_name)
-                        if not entry or f'{member.CRC:08x}' != entry['crc']:
-                            raise UpdateFailed('damaged', 'checksum mismatch — download corrupted')
+                        if self.core_index_unavailable():
+                            raise UpdateFailed('offline', 'the core list could not be refreshed')
+                        if not entry:
+                            raise UpdateFailed('damaged', 'checksum mismatch — no longer listed')
+                        if crc != entry['crc']:
+                            seen = (f"{member.filename} built {built} with CRC {crc}, "
+                                    f"listed {entry.get('date')} with {entry['crc']}")
+                            if (Path(member.filename).name != core_file
+                                    or not core_updates.newer_than_list(built, entry)):
+                                raise UpdateFailed('damaged', f'checksum mismatch — {seen}')
+                            # The list is late. The archive's own CRC, checked
+                            # below, still tells a damaged download.
+                            logging.info("core %s is newer than the buildbot's list: %s",
+                                         core_name, seen)
                     if member.file_size > CORE_SIZE_LIMIT:
                         raise UpdateFailed('damaged', 'the archive holds more than a core')
                     # In blocks: MAME's core is over 400 MB. Checks the CRC too.
@@ -13498,32 +13676,30 @@ class RetroArchInterface:
             if not IS_WINDOWS:
                 # A core replaced keeps the rights the user gave it.
                 tmp_core.chmod(final.stat().st_mode & 0o7777 if final.exists() else 0o755)
-            if before_swap and final.exists():
-                before_swap(final)
-            os.replace(tmp_core, final)
+            # The same build again must not take the place of the one before it.
+            unchanged = bool(crc) and final.is_file() and core_updates.crc_of(final) == crc
+            if not unchanged:
+                if before_swap and final.exists():
+                    before_swap(final)
+                os.replace(tmp_core, final)
             if info:
                 # Kept beside the core: no libretro bundle has it.
                 final.with_suffix('.info').write_bytes(info)
-        except Exception as e:
-            if github:
-                self._github_cores.pop(core_name, None)     # ask again
-            print(f"❌ Core download failed ({core_name}): {e}")
-            return {**failure(e), 'core': core_name}
+            if crc:
+                core_updates.installed_from_list(core_name, crc, built, entry)
+            return final, unchanged
+        except (zipfile.BadZipFile, zlib.error, EOFError) as e:
+            if not again:
+                raise UpdateFailed('damaged', f'damaged archive: {e}') from e
+            logging.warning("core %s arrived damaged, fetching it again: %s", core_name, e)
         finally:
             for leftover in (tmp_zip, tmp_core):
                 try:
                     leftover.unlink()
                 except OSError:
                     pass
-
-        # A first-ever download can create the cores dir that didn't exist at
-        # init, so adopt it — otherwise get_available_cores() keeps returning {}.
-        if not self.cores_dir:
-            self.cores_dir = dest_dir
-        self._fetch_core_info(core_name)
-        self._info_core_index_cache = None
-        print(f"✅ Installed core {core_name} → {final}")
-        return {'success': True, 'core': core_name, 'path': str(final)}
+        return self._install_core(core_name, entry, github, base, ext, dest_dir,
+                                  progress_callback, before_swap, again=False)
 
     @staticmethod
     def _read_github_core(archive, sha256, stem):
@@ -14543,7 +14719,7 @@ class RetroArchInterface:
         except Exception as e:
             return False, f"Failed to toggle setting: {e}"
 
-class AutoSyncManager:
+class AutoSyncManager(_SwitchAddOns):
     """Manages automatic synchronization of saves/states between RetroArch and RomM"""
     
     def __init__(self, romm_client, retroarch, settings, log_callback, get_games_callback, parent_window=None, rom_removed_callback=None):
@@ -19055,17 +19231,21 @@ class AutoSyncManager:
                     or (emulator_saves.ryujinx_active()
                         and emulator_saves.switch_data_dirs()))
 
-    def _sync_switch_keys(self, bios, progress=None):
+    def _sync_switch_keys(self, bios, progress=None, replace_older=False):
         """Fetch independent prod/title keys uploads. Returns {'installed', ...}.
 
         Best-effort by design: a missing or failed key fetch must not abort a
         firmware install that would otherwise succeed. The caller reports the
         combined state, and 'no-keys' is what tells the user the set cannot
         boot -- not an exception from here.
+
+        ``replace_older`` also replaces keys the user put there, when RomM's
+        open more: only ever on request.
         """
         installed = 0
         errors = []
         changed_files = set()
+        unreachable = False
         try:
             entries = bios.find_keys_entries('switch')
         except Exception:
@@ -19081,18 +19261,21 @@ class AutoSyncManager:
                     emulator_saves.key_file_name(entry.get('file_name')) or 'prod.keys']
                 # Reapply a newer selected entry if an older one just changed its files.
                 if (not changed_files.intersection(names)
-                        and emulator_saves.keys_are_current(entry)):
+                        and emulator_saves.keys_are_current(entry)
+                        and not (replace_older and self._better_switch_keys(bios, entry))):
                     continue
                 path = bios.download_firmware_entry(
                     entry, machine_cache_dir() / 'firmware' / entry['file_name'],
                     progress=progress)
                 if not path:
+                    unreachable |= names != ['title.keys']      # those are optional
                     raise ValueError('download failed')
                 if emulator_saves.identify_upload(path) != 'keys':
                     raise ValueError('upload contains no valid key data')
                 files = []
                 written = emulator_saves.install_keys_file(
-                    path, installed_files=files, preserve_manual=True)
+                    path, installed_files=files, preserve_manual=True,
+                    replace_older=replace_older)
                 if written:
                     emulator_saves.write_keys_marker(
                         entry.get('file_name'), entry.get('md5_hash'), files)
@@ -19109,7 +19292,46 @@ class AutoSyncManager:
                               'check the RomM upload and connection, then retry')
         return {'installed': installed,
                 'status': 'failed' if errors else ('installed' if installed else 'up-to-date'),
+                'unreachable': unreachable,
                 'message': '; '.join(errors)}
+
+    @staticmethod
+    def _better_switch_keys(bios, entry):
+        """Would RomM's `entry` improve on keys the user put there? Its content
+        has to be compared: 14 KB, downloaded once."""
+        size = entry.get('file_size_bytes') or 0
+        if not emulator_saves.manual_key_files() or size > emulator_saves.KEYS_MAX_BYTES:
+            return False
+        path = bios.download_firmware_entry(
+            entry, machine_cache_dir() / 'firmware' / entry['file_name'])
+        return bool(path and emulator_saves.better_keys(path))
+
+    def switch_bios_changes(self):
+        """What RomM has newer than the emulator in use, as bios_sync's changes:
+        [{'kind', 'name', 'old', 'size', 'newer'}]. Older or equal is not a
+        change; ``newer`` is False when that can't be told."""
+        bios = getattr(self.retroarch, 'bios_manager', None)
+        if not bios or not self._switch_firmware_ready():
+            return []
+
+        def change(kind, entry, old='', newer=False):
+            return {'kind': kind, 'name': entry.get('file_name') or '', 'old': old or '',
+                    'size': entry.get('file_size_bytes') or 0, 'newer': bool(newer)}
+        found = []
+        entry = bios.find_firmware_entry('switch')
+        newer = entry and emulator_saves.firmware_is_newer(entry)
+        if entry and not emulator_saves.firmware_is_current(entry) and newer is not False:
+            here = (emulator_saves.firmware_status() or {}).get('count')
+            found.append(change(bios_sync.CHANGED if here else bios_sync.ADDED, entry,
+                                emulator_saves.installed_firmware_version() if here else '',
+                                newer))
+        for entry in bios.find_keys_entries('switch'):
+            if not emulator_saves.keys_are_current(entry):
+                missing = emulator_saves.keys_completeness([entry])['missing']
+                found.append(change(bios_sync.ADDED if missing else bios_sync.CHANGED, entry))
+            elif self._better_switch_keys(bios, entry):
+                found.append(change(bios_sync.CHANGED, entry, newer=True))
+        return found
 
     def ensure_switch_keys(self, progress=None):
         """Install prod.keys from RomM when it is missing or out of date.
@@ -19176,7 +19398,8 @@ class AutoSyncManager:
         # same count guard; this makes the label agree with it.
         if not status.get('count'):
             installed_version = None
-        if emulator_saves.firmware_is_current(entry):
+        if (emulator_saves.firmware_is_current(entry)
+                or emulator_saves.firmware_is_newer(entry) is False):
             return {'available': False, 'file_name': entry.get('file_name'),
                     'installed': status.get('count', 0), 'keys_ok': keys_ok,
                     'version': server_version,
@@ -19226,16 +19449,17 @@ class AutoSyncManager:
         if not self._switch_firmware_ready():
             return {'status': 'no-emulator',
                     'message': f'{name} is not installed on this device'}
-        if emulator_saves.ryujinx_active() and emulator_saves.ryujinx_is_running():
-            # Its firmware is swapped as a set, with the old files in use.
+        open_now = emulator_saves.firmware_user_running()
+        if open_now:
+            # The firmware is swapped as a set, with the old files in use.
             return {'status': 'failed',
-                    'message': f'Close {name} before installing firmware'}
+                    'message': f'Close {open_now} before installing firmware'}
 
         # Keys first, and independently. They are ~11 KB against the firmware's
         # ~324 MB, they are uploaded separately because that is how they
         # circulate, and firmware that is already correct on disk must not be
         # re-downloaded merely because the keys beside it are missing.
-        keys_result = self._sync_switch_keys(bios, progress=progress)
+        keys_result = self._sync_switch_keys(bios, progress=progress, replace_older=True)
         key_count = keys_result.get('installed', 0)
         keys_failed = keys_result.get('status') == 'failed'
 
@@ -19256,7 +19480,8 @@ class AutoSyncManager:
         # so re-running the same firmware was always harmless -- but it only
         # discovered that after pulling ~324 MB. Compare the server's md5 to
         # what the last successful install recorded instead.
-        if emulator_saves.firmware_is_current(entry):
+        if (emulator_saves.firmware_is_current(entry)
+                or emulator_saves.firmware_is_newer(entry) is False):
             skipped = (emulator_saves.firmware_status() or {}).get('count', 0)
             if not emulator_saves.switch_keys_present():
                 return {'status': 'no-keys', 'installed': 0, 'skipped': skipped,
@@ -19269,6 +19494,12 @@ class AutoSyncManager:
                     'keys': keys_result.get('installed', 0),
                     'message': (f'Installed {key_count} Switch key file(s); firmware already installed'
                                 if key_count else f"{entry.get('file_name')} is already installed")}
+
+        if keys_result.get('unreachable') and emulator_saves.switch_keys_present() and (
+                emulator_saves.firmware_status() or {}).get('count'):
+            # What is here works. Newer firmware with older keys would not.
+            return {'status': 'failed', 'installed': 0, 'skipped': 0,
+                    'keys': key_count, 'message': keys_result['message']}
 
         archive = bios.download_firmware_entry(
             entry, machine_cache_dir() / 'firmware' / entry['file_name'], progress=progress)
@@ -19284,7 +19515,8 @@ class AutoSyncManager:
             if kind == 'keys':
                 files = []
                 written = emulator_saves.install_keys_file(
-                    archive, installed_files=files, preserve_manual=True)
+                    archive, installed_files=files, preserve_manual=True,
+                    replace_older=True)
                 if written:
                     emulator_saves.write_keys_marker(
                         entry.get('file_name'), entry.get('md5_hash'), files)
@@ -19295,7 +19527,12 @@ class AutoSyncManager:
             return {'status': 'failed', 'keys': key_count,
                     'message': f"{entry.get('file_name')} contains no firmware"}
 
+        open_now = emulator_saves.firmware_user_running()
+        if open_now:        # opened since
+            return {'status': 'failed', 'keys': key_count,
+                    'message': f'Close {open_now} before installing firmware'}
         try:
+            self.log(f"📦 Switch firmware goes to {emulator_saves.switch_firmware_dir(create=True)}")
             result = emulator_saves.install_firmware_zip(archive)
         except Exception as e:
             self.log(f"❌ Firmware install failed: {e}")
@@ -19496,25 +19733,6 @@ class AutoSyncManager:
         if mode == switch_content.MODE_EXTCONTENT:
             self.register_switch_extcontent_dir()
         return mode
-
-    def switch_rom_dir(self):
-        """The Switch platform's ROM directory, or None when there isn't one."""
-        try:
-            base = Path(self.settings.get('Download', 'rom_directory', '') or '')
-            if not str(base) or str(base) == '.':
-                return None
-            for name in (platform_folder_name('switch'), 'switch'):
-                candidate = base / name
-                if candidate.is_dir():
-                    return candidate
-        except Exception:
-            pass
-        return None
-
-    def switch_extcontent_dir(self):
-        """The existing updates/DLC folder, or None."""
-        rom_dir = self.switch_rom_dir()
-        return switch_content.extcontent_dir(rom_dir) if rom_dir else None
 
     def register_switch_extcontent_dir(self):
         """Create the extcontent folder and tell the emulator about it.
@@ -23673,6 +23891,7 @@ def build_sync_status(romm_client, collection_sync, auto_sync, available_games,
                 total_roms      = None
                 _dl_speed       = 0
                 _dl_pct         = None
+                _dl_step        = ('', '')
 
                 if is_auto_sync:
                     # Read counts from CollectionSyncManager's cache (no extra API calls)
@@ -23694,6 +23913,7 @@ def build_sync_status(romm_client, collection_sync, auto_sync, available_games,
                             sync_state      = 'syncing'
                             _dl_speed       = progress.get('speed', 0)
                             _dl_pct         = progress.get('downloaded_pct', None)
+                            _dl_step        = progress.get('step', _dl_step)
                             logging.info(f"[STATUS] Active download for "
                                          f"{collection_name}: {downloaded_roms}/{total_roms}")
                 # Non-auto-sync collections: use the cached rom_ids set and compute
@@ -23723,6 +23943,9 @@ def build_sync_status(romm_client, collection_sync, auto_sync, available_games,
                     collection_data['speed'] = _dl_speed
                 if sync_state == 'syncing' and _dl_pct is not None:
                     collection_data['downloaded_pct'] = _dl_pct
+                for field, said in zip(('step', 'step_detail'), _dl_step):
+                    if said:
+                        collection_data.update({field: said}, **msg_fields(field, said))
 
                 # Steam sync status per collection
                 if steam_manager:
@@ -24133,13 +24356,16 @@ class CollectionSyncManager:
             # games being downloaded), not in coarse per-game steps.
             def _chunk_progress(info, _coll=collection_name, _done=sync_done,
                                  _total_dl=total_to_download):
-                frac  = info.get('progress', 0.0)   # 0.0–1.0 within this ROM
+                # 0.0–1.0 within this ROM; one being unpacked is all here.
+                frac  = (1.0 if info.get('extracting') is not None
+                         else info.get('progress', 0.0))
                 speed = info.get('speed',    0.0)   # bytes/sec
                 pct = round((_done + frac) / _total_dl * 100.0, 1) if _total_dl > 0 else 0.0
                 if _coll in self.download_progress:
                     self.download_progress[_coll]['downloaded']     = _done
                     self.download_progress[_coll]['downloaded_pct'] = pct
                     self.download_progress[_coll]['speed']          = speed
+                    self.download_progress[_coll]['step'] = download_steps.step(info)
 
             # Download the ROM
             self.log(f"  ⬇️ Downloading {rom.get('name')}...")
@@ -24150,6 +24376,7 @@ class CollectionSyncManager:
                 self.download_progress[collection_name]['downloaded'] = sync_done
                 self.download_progress[collection_name]['downloaded_pct'] = round(sync_done / total_to_download * 100.0, 1) if total_to_download > 0 else 0.0
                 self.download_progress[collection_name]['speed'] = 0.0
+                self.download_progress[collection_name]['step'] = ('', '')
 
             success, message = self.romm_client.download_rom(
                 rom.get('id'),

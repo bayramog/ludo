@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { t } from "../i18n";
+import { t, tMsg } from "../i18n";
 import { _forceGamepadFocus } from "../shell";
 import { downloadCore, getCoreMappings, getDownloadableCores, setCoreOverride } from "../rpc";
 import { GameActionButton, PlatformIcon, RowActionPill, UserMenuRow, V2CardRow, V2SearchField, V2SettingsRow, V2SettingsSection, MODAL_SCRIM_INSET} from "../kit";
@@ -313,11 +313,12 @@ export function CoresPage() {
     try {
       const r = await downloadCore(core);
       if (r?.success) {
-        toaster.toast({ title: t('cores.emulatorCore'), body: t('cores.coreInstalled', { core }) });
+        toaster.toast({ title: t('cores.emulatorCore'), body: r.files_missing?.length
+          ? t('cores.filesMissing', { core, files: r.files_missing.join(', ') }) : t('cores.coreInstalled', { core }) });
         await apply(row.slug, core);
         await load();   // the installed-core list grew
       } else {
-        toaster.toast({ title: t('cores.emulatorCore'), body: r?.message || t('cores.couldNotDownload', { core }) });
+        toaster.toast({ title: t('cores.emulatorCore'), body: r?.message ? tMsg(r.message_key, r.message_vars, r.message) : t('cores.couldNotDownload', { core }) });
       }
     } catch {
       toaster.toast({ title: t('cores.emulatorCore'), body: t('cores.couldNotDownload', { core }) });

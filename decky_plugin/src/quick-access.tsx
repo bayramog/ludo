@@ -177,6 +177,8 @@ const _rowStyle = { display: 'flex', alignItems: 'center', gap: '8px', fontSize:
 function DownloadRow({ romId, name }: { romId: number; name: string }) {
   const p = useDownloadProgress(romId, true);
   const pct = p?.state === 'installing' ? 'Installing' : `${p?.percent ?? 0}%`;
+  // On its own line: beside the name it would leave the name no room.
+  const step = p?.state === 'downloading' || p?.state === 'extracting' ? p.message : '';
   return (
     <PanelSectionRow>
       <div style={{ ..._rowStyle, flexDirection: 'column', alignItems: 'stretch', gap: '4px' }}>
@@ -187,6 +189,7 @@ function DownloadRow({ romId, name }: { romId: number; name: string }) {
         <div style={{ height: '3px', borderRadius: '2px', background: 'rgba(255,255,255,0.12)', overflow: 'hidden' }}>
           <div style={{ height: '100%', width: `${p?.exact ?? p?.percent ?? 0}%`, background: '#8b74e8', transition: 'width 0.25s linear' }} />
         </div>
+        {step && <div style={{ fontSize: '0.9em', color: '#9ca3af' }}>{step}</div>}
       </div>
     </PanelSectionRow>
   );

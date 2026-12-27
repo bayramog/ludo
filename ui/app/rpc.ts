@@ -261,6 +261,22 @@ export const getStateThumbnails = callable<[number[], (boolean)?], any>("get_sta
 // BIOS inventory: what RomM holds per platform vs. what's in RetroArch's system
 // dir. Distinct from get_bios_status, which reports background download progress.
 export const getBiosInventory = callable<[(boolean)?], any>("get_bios_inventory");
+// What RomM changed in a platform's BIOS files since they were downloaded.
+export type BiosChange = { kind: "added" | "changed" | "renamed" | "removed"; name: string; old: string; size: number;
+  /** The Switch only: known to be a later version. */ newer?: boolean };
+const biosCheck = callable<[string, boolean], { success: boolean; running?: boolean; checked: boolean; changes: BiosChange[] }>("check_bios_sync");
+const biosSync = callable<[string, BiosChange[], boolean], { success: boolean; running?: boolean; done: number; failed: string[] }>("sync_bios");
+// Each goes on in the background: asked for again until it is done.
+async function untilDone<R extends { running?: boolean }>(ask: (start: boolean) => Promise<R>): Promise<R> {
+  let r = await ask(true);
+  while (r?.running) {
+    await new Promise((done) => setTimeout(done, 700));
+    r = await ask(false);
+  }
+  return r;
+}
+export const checkBiosSync = (slug: string) => untilDone((start) => biosCheck(slug, start));
+export const syncBios = (slug: string, changes: BiosChange[]) => untilDone((start) => biosSync(slug, changes, start));
 export const downloadBios = callable<[string, (string)?], any>("download_bios");
 // Switch firmware is an Eden-tree install, not a BIOS-directory drop, so it has
 // its own call rather than riding download_bios. See install_switch_firmware.
