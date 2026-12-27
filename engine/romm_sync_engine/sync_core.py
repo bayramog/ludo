@@ -10652,7 +10652,7 @@ class RetroArchInterface:
 
     def build_pcsx2_launch_command(self, rom_path, executable,
                                    platform_name=None, platform_slug=None,
-                                   key=pcsx2_standalone.KEY):
+                                   key=pcsx2_standalone.KEY, regions=None):
         """argv for standalone PCSX2 (or ARMSX2, by `key`), with its game
         config written, or None.
 
@@ -10660,6 +10660,10 @@ class RetroArchInterface:
         to its own cards, which nothing syncs, so the caller runs the game on
         its core instead, as it does when PCSX2 is missing.
         """
+        if IS_WINDOWS:
+            from . import windows_pcsx2
+            return windows_pcsx2.launcher(
+                self, rom_path, executable, platform_name, platform_slug, key, regions)
         name = standalone_spec(key)['name']
         disc = pcsx2_standalone.disc_to_boot(rom_path)
         try:
@@ -10697,6 +10701,10 @@ class RetroArchInterface:
             if Path(rom_path).suffix.lower() == '.pkg':
                 return None, ps3_games.PKG_MESSAGE
         standalone = self.standalone_emulator_status(platform_name, platform_slug)
+        if IS_WINDOWS and pcsx2_standalone.covers(platform_name, platform_slug):
+            pin = self.get_core_override(platform_slug) if platform_slug else ''
+            if pin in ('standalone:pcsx2', 'standalone:armsx2') and not standalone:
+                return None, 'The selected PS2 emulator is missing or lacks -gamecfg support.'
         if standalone:
             if not standalone['installed']:
                 return None, (f"{standalone['name']} is not installed — "
@@ -10726,8 +10734,12 @@ class RetroArchInterface:
                     source, vita_games.title_id(source),
                     getattr(getattr(self, 'bios_manager', None), 'system_dir', None))
             if key in pcsx2_standalone.KEYS:
-                cmd = self.build_pcsx2_launch_command(
-                    rom_path, standalone['executable'], platform_name, platform_slug, key)
+                try:
+                    cmd = self.build_pcsx2_launch_command(
+                        rom_path, standalone['executable'], platform_name, platform_slug,
+                        key, regions=regions)
+                except (OSError, ValueError, ps2_memcard.CardError) as exc:
+                    return None, str(exc)
                 if cmd:
                     return cmd, None
                 if not self.retroarch_executable:
@@ -10777,6 +10789,14 @@ class RetroArchInterface:
             return None, f"Core not found: {core_name}"
 
         core_path = available_cores[core_name]
+        ps2_windows = IS_WINDOWS and core_name in PS2_CORE_FOLDERS
+        if ps2_windows:
+            from . import windows_pcsx2
+            try:
+                rom_path = str(windows_pcsx2.content(rom_path))
+                card = windows_pcsx2.core_ready(self, rom_path, core_name)
+            except (OSError, ValueError, ps2_memcard.CardError) as exc:
+                return None, str(exc)
         if IS_WINDOWS and core_name == cemu_saves.CORE:
             from . import windows_cemu
             try:
@@ -10830,7 +10850,8 @@ class RetroArchInterface:
         # config for this run, which needs no config to already exist.
         overlay = self._launch_overlay_config(
             None if is_retrodeck else core_path,
-            load_auto_state=entry_slot == self.AUTO_STATE_SLOT)
+            load_auto_state=entry_slot == self.AUTO_STATE_SLOT,
+            **({'ps2_card_dir': card.parent} if ps2_windows else {}))
         if overlay:
             cmd.extend(['--appendconfig', overlay])
         elif IS_WINDOWS:
@@ -10841,7 +10862,9 @@ class RetroArchInterface:
         # save be matched to its game when the core names the file something
         # the ROM name can never match; see ensure_content_save_sorting.
         try:
-            self.ensure_content_save_sorting()
+            # Both PS2 launch paths resolved the card using the current mode.
+            if not ps2_windows:
+                self.ensure_content_save_sorting()
         except Exception as e:
             print(f"⚠️  Could not set save sorting: {e}")
 
@@ -10860,7 +10883,11 @@ class RetroArchInterface:
             self._ensure_ps2_bios(rom_path, core_path, regions)
             self._ensure_ps2_memcards(rom_path, core_path)
             self._ensure_pcee2_card(rom_path, core_path)
+            if ps2_windows:
+                windows_pcsx2.verify_options(self, rom_path, core_name, card)
         except Exception as e:
+            if ps2_windows:
+                return None, f'Could not prepare the PS2 game card: {e}'
             print(f"⚠️  PS2 launch setup skipped: {e}")
 
         if core_name == xbox_saves.HAKUX_CORE:
@@ -11060,22 +11087,26 @@ class RetroArchInterface:
         memcards = Path(self.bios_manager.system_dir) / 'pcsx2' / 'memcards'
         memcards.mkdir(parents=True, exist_ok=True)
         link = memcards / card.name
-        if link.exists() and not link.is_symlink():
-            print(f"ℹ️  PCEE2: {link} is a card of its own; not linking {card.name}")
-            return
-        if not card.exists():
-            card.parent.mkdir(parents=True, exist_ok=True)
-            card.write_bytes(ps2_memcard.format_card())
-        if link.is_symlink():
-            try:
-                if link.resolve() == card.resolve():
-                    link = None
-                else:
+        if IS_WINDOWS:
+            from . import windows_pcsx2
+            windows_pcsx2.link_pcee2(card, link)
+        else:
+            if link.exists() and not link.is_symlink():
+                print(f"ℹ️  PCEE2: {link} is a card of its own; not linking {card.name}")
+                return
+            if not card.exists():
+                card.parent.mkdir(parents=True, exist_ok=True)
+                card.write_bytes(ps2_memcard.format_card())
+            if link.is_symlink():
+                try:
+                    if link.resolve() == card.resolve():
+                        link = None
+                    else:
+                        link.unlink()
+                except OSError:
                     link.unlink()
-            except OSError:
-                link.unlink()
-        if link is not None:
-            link.symlink_to(card)
+            if link is not None:
+                link.symlink_to(card)
         for opt_file in self._ps2_option_files(rom_path):
             if opt_file.parent.name == 'PCEE2':
                 self._write_core_option(opt_file, self.PCEE2_SLOT1_KEY, card.name)
@@ -11094,6 +11125,9 @@ class RetroArchInterface:
         """
         # No retroarch.cfg before the first run, but an options file is safe to
         # write then and the first session is the one that would use shared cards.
+        if IS_WINDOWS:
+            from . import windows_pcsx2
+            return windows_pcsx2.option_files(self, rom_path, PS2_CORE_NAMES)
         cfg_dir = self.find_retroarch_config_dir() or self._unconfigured_tree()
         if not cfg_dir:
             return []
@@ -11394,7 +11428,7 @@ class RetroArchInterface:
         """RetroArch's (or RetroDECK's) own savestate_auto_save, off if unset."""
         return self._retroarch_cfg_value('savestate_auto_save').lower() == 'true'
 
-    def _launch_overlay_config(self, core_path=None, load_auto_state=False):
+    def _launch_overlay_config(self, core_path=None, load_auto_state=False, *, ps2_card_dir=None):
         """Write the per-launch config overlay and return its path, or ''.
 
         `load_auto_state` boots into the state saved on quit, for a launch
@@ -11452,6 +11486,10 @@ class RetroArchInterface:
                 # Use the very same destinations as the save watcher, even on
                 # first run. The overlay is restored after this session.
                 own = self.save_dirs
+            if ps2_card_dir is not None:
+                # A card from another PS2 core may already live in its folder.
+                # Point directly at the chosen card's parent for this session.
+                own = {**own, 'saves': ps2_card_dir}
             if own:
                 for path in own.values():
                     path.mkdir(parents=True, exist_ok=True)
@@ -11459,11 +11497,14 @@ class RetroArchInterface:
                           f'savestate_directory = "{own["states"]}"']
             # ensure_content_save_sorting can't run without a retroarch.cfg, so
             # the first session gets the same two values here.
-            if self._unconfigured_tree():
+            if ps2_card_dir is not None:
+                lines += ['sort_savefiles_enable = "false"',
+                          'sort_savefiles_by_content_enable = "false"']
+            elif self._unconfigured_tree():
                 lines += ['sort_savefiles_enable = "false"',
                           'sort_savefiles_by_content_enable = "true"']
             overlay.write_text('\n'.join(lines) + '\n', encoding='utf-8')
-            self._remember_overlaid_settings(cfg_dir, lines)
+            self._remember_overlaid_settings(cfg_dir, lines, restore_sort=ps2_card_dir is not None)
             return str(overlay)
         except Exception as e:
             print(f"⚠️  Could not write the launch config overlay: {e}")
@@ -11473,7 +11514,7 @@ class RetroArchInterface:
     # running config on exit (config_save_on_exit, on by default), appended
     # values included, so without this a second profile's save folders became
     # retroarch.cfg's — every profile's — and a sandbox's system folder stuck.
-    # Network commands and save sorting are left: Ludo wants those permanent.
+    # Network commands remain enabled. PS2's per-session sorting is temporary.
     OVERLAY_RESTORE_KEYS = ('system_directory', 'libretro_directory',
                             'libretro_info_path',
                             'input_menu_toggle_gamepad_combo',
@@ -11497,13 +11538,14 @@ class RetroArchInterface:
     def _cfg_line_value(line):
         return line.split('=', 1)[1].strip().strip('"').strip() if line else None
 
-    def _remember_overlaid_settings(self, cfg_dir, lines):
+    def _remember_overlaid_settings(self, cfg_dir, lines, *, restore_sort=False):
         """Note what retroarch.cfg held for each overlaid key, to put it back."""
         try:
             overlaid = {}
             for line in lines:
                 key = line.split('=', 1)[0].strip()
-                if key in self.OVERLAY_RESTORE_KEYS:
+                if key in self.OVERLAY_RESTORE_KEYS or (restore_sort and key in (
+                        'sort_savefiles_enable', 'sort_savefiles_by_content_enable')):
                     overlaid[key] = self._cfg_line_value(line)
             record = Path(cfg_dir) / self.OVERLAY_RESTORE_FILE
             originals = self._cfg_raw_lines(Path(cfg_dir) / 'retroarch.cfg', overlaid)
@@ -15552,14 +15594,19 @@ class AutoSyncManager:
                 xenia.is_running(), bool(self._pcsx2_running()),
                 retrodeck_vita3k.is_running())
 
-    @staticmethod
-    def _pcsx2_running():
+    def _pcsx2_running(self):
         """The running standalone PCSX2 or ARMSX2, by name, or ''. It holds
         the game's PS2 card open.
 
         A direct look rather than the monitor's ProcWatch: restores ask from
         the sync thread, and must not move the monitor's own tracking.
         """
+        if IS_WINDOWS:
+            from . import windows_emulators
+            for key, spec in pcsx2_standalone.specs().items():
+                if windows_emulators.pids(key, getattr(self, 'settings', None)):
+                    return spec['name']
+            return ''
         for key, name in (('pcsx2', 'PCSX2'), ('armsx2', 'ARMSX2')):
             if emulator_saves._pids_named(key):
                 return name
@@ -17363,6 +17410,25 @@ class AutoSyncManager:
             pass
         return own
 
+    def _restore_windows_ps2(self, op, target, device_id, session_id, *, whole):
+        from . import windows_pcsx2
+        try:
+            digest = windows_pcsx2.restore(self, op, target, device_id, session_id, whole=whole)
+        except (ValueError, OSError, _zipfile.BadZipFile, ps2_memcard.CardError) as exc:
+            self.log(f"⚠️ Save-sync: could not restore PS2 card: {exc}")
+            return False
+        if not digest:
+            return False
+        self._record_synced(str(target))
+        rom_id = op.get('rom_id')
+        packed = self._pack_ps2_card(target, rom_id)
+        if packed:
+            if whole:
+                self._ps2_baseline_file(rom_id).write_text(json.dumps({
+                    'zip': RomMClient.compute_content_hash(packed), 'server': digest}))
+            self._record_synced(str(packed))
+        return True
+
     def _restore_ps2_card(self, op, device_id, session_id):
         """Put a whole PS2 card from the server in place of the game's card.
 
@@ -17379,6 +17445,8 @@ class AutoSyncManager:
         if not card_path:
             self.log(f"⚠️ Save-sync: no memory card location for {file_name}")
             return False
+        if IS_WINDOWS:
+            return self._restore_windows_ps2(op, card_path, device_id, session_id, whole=True)
         staged = cache_dir() / 'incoming_saves' / file_name
         staged.parent.mkdir(parents=True, exist_ok=True)
         if not self.romm_client.download_save_by_id(
@@ -17412,6 +17480,18 @@ class AutoSyncManager:
                 and self._platform_slug_of(op.get('rom_id')) == 'ps2')
 
     def _ps2_card_path(self, op, saves_dir, saves=None):
+        if not IS_WINDOWS:
+            return self._ps2_card_candidate(op, saves_dir, saves)
+        from . import windows_pcsx2
+        try:
+            card = self._ps2_card_candidate(op, saves_dir, saves)
+            if card and saves_dir and card.resolve().is_relative_to(Path(saves_dir).resolve()):
+                return windows_pcsx2.managed_card(self.retroarch, card)
+        except (OSError, ValueError) as exc:
+            self.log(f'⚠️ Save-sync: cannot select a private PS2 card: {exc}')
+        return None
+
+    def _ps2_card_candidate(self, op, saves_dir, saves):
         """Where this game's LRPS2 card is, or would be created.
 
         An existing card already matched to the game wins. Otherwise the core
@@ -17430,7 +17510,10 @@ class AutoSyncManager:
         game = next((g for g in (self.get_games() or [])
                      if g.get('rom_id') == rom_id), None)
         local = Path((game or {}).get('local_path') or '')
-        if local.is_dir():
+        if IS_WINDOWS and local.name and local.is_dir():
+            from . import windows_pcsx2
+            local = windows_pcsx2.content(local)
+        elif local.name and local.is_dir():
             discs = sorted((f for f in local.iterdir() if f.is_file()),
                            key=lambda f: f.stat().st_size, reverse=True)
             local = discs[0] if discs else local
@@ -17469,6 +17552,8 @@ class AutoSyncManager:
         if not card_path:
             self.log(f"⚠️ Save-sync: no memory card location for {file_name}")
             return False
+        if IS_WINDOWS:
+            return self._restore_windows_ps2(op, card_path, device_id, session_id, whole=False)
 
         staged = cache_dir() / 'incoming_saves' / file_name
         staged.parent.mkdir(parents=True, exist_ok=True)

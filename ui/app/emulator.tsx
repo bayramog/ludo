@@ -32,6 +32,7 @@ export type WindowsEmulator = {
   executable: string; data_directory: string; save_directory?: string;
   // Standalone Cemu resolves settings.xml independently of its MLC.
   settings_file?: string; mlc_directory?: string; path_error?: boolean;
+  gamecfg?: boolean; memory_card_directory?: string; bios_directory?: string; state_directory?: string;
   legacy_data_directory?: string;
   // Keep the raw overrides separate from current detection. Choosing a folder
   // must not pin the current build (or vice versa).

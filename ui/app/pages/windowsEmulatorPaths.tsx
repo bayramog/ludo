@@ -61,6 +61,7 @@ export function WindowsEmulatorPaths({ emu, builds, onSaved, closeModal }: Windo
   // Save readers with no launch entry don't have a preloaded build list.
   const [extra, setExtra] = useState<EmulatorBuild[]>([]);
   const cemu = emu.key === 'cemu';
+  const ps2 = emu.key === 'pcsx2' || emu.key === 'armsx2';
   const folderLabel = cemu ? t('emulators.cemuMlc') : t('emulators.dataFolder');
   const data = emu.key === 'eden' ? '' : emu.custom_data_directory;
   const folder = cemu ? emu.mlc_directory || data : emu.data_directory;
@@ -78,9 +79,13 @@ export function WindowsEmulatorPaths({ emu, builds, onSaved, closeModal }: Windo
       const result = await setWindowsEmulatorPaths(emu.key, exe, data);
       if (!result?.success) {
         if (result?.status === 'running') {
-          toaster.toast(cemu
+          toaster.toast(ps2
+            ? { title: emu.name, body: t('emulators.ps2Running') }
+            : cemu
             ? { title: emu.name, body: t('emulators.cemuRunning') }
             : { title: t('emulators.switchRunning'), body: t('emulators.switchRunningBody') });
+        } else if (ps2 && result?.status === 'gamecfg') {
+          toaster.toast({ title: emu.name, body: t('emulators.ps2Gamecfg') });
         } else if (cemu && result?.status === 'cemu-mlc') {
           toaster.toast({ title: emu.name, body: t('emulators.cemuMlcError') });
         } else {
@@ -107,6 +112,9 @@ export function WindowsEmulatorPaths({ emu, builds, onSaved, closeModal }: Windo
   const save = (exe: string, data: string) => { closeModal?.(); onSave(exe, data); };
   return (
     <>
+      {ps2 && (emu.path_error || emu.gamecfg === false) && (
+        <div role="alert">{emu.path_error ? t('emulators.ps2Paths') : t('emulators.ps2Gamecfg')}</div>
+      )}
       <UserMenuRow icon={<FaGamepad size={14} />} label={t('emulators.chooseExe')}
         onSelect={() => void choose(true)} />
       <WindowsBuildChoices emuKey={emu.key} current={emu.executable} builds={builds || extra}

@@ -106,6 +106,35 @@ def test_windows_build_picker_and_custom_paths(desktop, tmp_path):
     assert sync_core.find_standalone_executable('eden', spec, desktop._settings) == str(stable)
 
 
+def test_pcsx2_settings_preserve_the_previous_install_on_error(desktop, tmp_path, monkeypatch):
+    import psutil
+
+    change = desktop.set_windows_emulator_paths
+    settings = desktop._settings
+    exe = tmp_path / 'my emulator.exe'
+    exe.write_bytes(b'MZ')
+    data = tmp_path / 'PCSX2'
+    data.mkdir()
+    processes = []
+    monkeypatch.setattr(psutil, 'process_iter', lambda fields: processes)
+    assert asyncio.run(change('pcsx2', str(exe), ''))['status'] == 'gamecfg'
+    exe.write_bytes(b'MZ -gamecfg -datapath')
+    assert asyncio.run(change('pcsx2', str(exe), str(data)))['success']
+    assert settings.get('Emulators', 'pcsx2_data_dir') == str(data)
+    assert settings.get('Emulators', 'pcsx2_path') == str(exe)
+    before = settings.values.copy()
+    for path in (exe, tmp_path / 'RetroArch.exe', tmp_path / 'pcsx2-qt.exe'):
+        processes[:] = [SimpleNamespace(info={'name': path.name, 'exe': str(path), 'pid': 123})]
+        assert asyncio.run(change('pcsx2', '', ''))['status'] == 'running'
+    processes.clear()
+    (tmp_path / 'portable.ini').touch()
+    assert not asyncio.run(change('pcsx2', str(exe), str(tmp_path.parent)))['success']
+    assert before == settings.values
+    assert asyncio.run(change('pcsx2', str(exe), str(tmp_path)))['success']
+    assert not (tmp_path / 'inis').exists()
+    assert asyncio.run(change('pcsx2', '', ''))['success']
+
+
 def test_cemu_settings_and_mlc_are_independent(desktop, tmp_path, monkeypatch):
     exe = tmp_path / 'Taşınabilir' / 'Cemu.exe'
     root = exe.parent / 'portable'

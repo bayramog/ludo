@@ -72,7 +72,7 @@ _GAMECFG = b'-gamecfg'
 # PCSX2's default folder names, under its data directory, when PCSX2.ini does
 # not name them (Pcsx2Config.cpp, EmuFolders::LoadConfig).
 _DEFAULT_FOLDERS = {'MemoryCards': 'memcards', 'Bios': 'bios',
-                    'GameSettings': 'gamesettings'}
+                    'GameSettings': 'gamesettings', 'Savestates': 'sstates'}
 
 
 def covers(platform_name, platform_slug=None):
@@ -103,6 +103,9 @@ def supports_gamecfg(executable, program='pcsx2-qt', min_version=MIN_VERSION):
     which nothing syncs. ``program`` is the emulator's binary inside an
     AppImage.
     """
+    if str(executable).lower().endswith('.exe'):
+        from . import windows_pcsx2
+        return windows_pcsx2.has_option(executable, '-gamecfg')
     return emulator_build.holds(_binary_path(executable), program, _GAMECFG, min_version)
 
 
@@ -234,8 +237,8 @@ def _read_text(path):
         return ''
 
 
-def folders(data):
-    """{'MemoryCards', 'Bios', 'GameSettings'} -> Path, as PCSX2 resolves them.
+def folders(data, *, text=None):
+    """Configured PCSX2 folders, resolved against the data directory.
 
     A folder in PCSX2.ini may be absolute or relative to the data directory;
     one it does not name is the default under it. PCSX2 takes the first value
@@ -243,7 +246,9 @@ def folders(data):
     """
     data = Path(data)
     named = {}
-    for section, key, value, _ in _ini_lines(_read_text(data / 'inis' / 'PCSX2.ini')):
+    if text is None:
+        text = _read_text(data / 'inis' / 'PCSX2.ini')
+    for section, key, value, _ in _ini_lines(text):
         if section == 'folders' and key:
             named.setdefault(key, value)
     out = {}
@@ -308,18 +313,24 @@ def with_memory_cards(text, values):
     return ('\r\n' if '\r\n' in text else '\n').join([*out, ''])
 
 
-def write_game_config(out_path, card, memcards_dir, base_settings=None):
+def write_game_config(out_path, card, memcards_dir, base_settings=None, *, slot_path=None):
     """Write the -gamecfg file for one launch. Returns its path.
 
     ``base_settings``: the user's own per-game settings file, kept whole -- the
     override replaces it for this run, and a game tuned in PCSX2 must not lose
     its tuning (or one of its patches) because Ludo launched it.
     """
-    text = with_memory_cards(_read_text(base_settings) if base_settings else '', {
+    values = {
         'Slot1_Enable': 'true',
-        'Slot1_Filename': relative_to_folder(card, memcards_dir),
+        'Slot1_Filename': slot_path or relative_to_folder(card, memcards_dir),
         'Slot2_Enable': 'false',
-    })
+    }
+    if slot_path is not None:
+        # A Windows launch must not mount a second, shared multitap card.
+        for port in (1, 2):
+            for slot in (2, 3, 4):
+                values[f'Multitap{port}_Slot{slot}_Enable'] = 'false'
+    text = with_memory_cards(_read_text(base_settings) if base_settings else '', values)
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(out.name + '.tmp')
@@ -385,7 +396,7 @@ def _cue_image(cue):
     always the first track.
     """
     try:
-        text = cue.read_text(encoding='utf-8', errors='replace')
+        text = cue.read_text(encoding='utf-8-sig', errors='replace')
     except OSError:
         return cue
     m = re.search(r'^\s*FILE\s+(?:"([^"]+)"|(\S+))', text, re.I | re.M)
@@ -416,7 +427,7 @@ def disc_to_boot(rom_path):
         return files[0] if files else path
     if path.suffix.lower() == '.m3u':
         try:
-            for line in path.read_text(encoding='utf-8', errors='replace').splitlines():
+            for line in path.read_text(encoding='utf-8-sig', errors='replace').splitlines():
                 line = line.strip()
                 if line and not line.startswith('#'):
                     disc = Path(line)

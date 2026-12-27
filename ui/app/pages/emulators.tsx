@@ -316,6 +316,9 @@ function WindowsBuildModal(props: WindowsPathProps) {
           <div>{t('emulators.dataFolder')} · {emu.custom_data_directory || emu.data_directory || t('folders.autoDetect')}</div>
         )}
         {emu.save_directory && <div>{t('folders.saveFolder')} · {emu.save_directory}</div>}
+        {emu.memory_card_directory && <div>MemoryCards · {emu.memory_card_directory}</div>}
+        {emu.bios_directory && <div>BIOS · {emu.bios_directory}</div>}
+        {emu.state_directory && <div>Savestates · {emu.state_directory}</div>}
       </div>}>
       {cemu && (emu.legacy_data_directory || emu.path_error) && (
         <div role="alert" style={{ padding: '8px 10px', fontSize: '12px', lineHeight: 1.4 }}>

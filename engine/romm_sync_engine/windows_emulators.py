@@ -147,16 +147,16 @@ def scan_portable(key, root):
             'truncated': truncated, 'skipped': skipped}
 
 
-def executable(key, spec, settings=None):
+def executable(key, spec, settings=None, *, automatic=False):
     from .sync_core import standalone_usable
-    custom = switch_emulators.setting(f'{key}_path', settings)
+    custom = '' if automatic else switch_emulators.setting(f'{key}_path', settings)
     if custom:
         try:
             return str(validate_executable(custom))
         except (OSError, ValueError):
             # A detached portable console may have its own user and saves.
             # Keep the pin until the drive returns or the user chooses again.
-            if key == 'cemu' or key in switch_emulators.KEYS:
+            if key in ('cemu', 'pcsx2', 'armsx2') or key in switch_emulators.KEYS:
                 return ''
     first = ''
     for exe in candidates(key, spec):
@@ -168,6 +168,9 @@ def executable(key, spec, settings=None):
 
 def data_dir(key, exe, settings=None):
     """Where Ludo should look. Never create a save directory during discovery."""
+    if exe and key in ('pcsx2', 'armsx2'):
+        from . import windows_pcsx2
+        return windows_pcsx2.data_root(exe, key, settings)[0]
     custom = switch_emulators.setting(f'{key}_data_dir', settings)
     if custom and key != 'cemu':
         return Path(custom).expanduser()
@@ -175,7 +178,7 @@ def data_dir(key, exe, settings=None):
     roaming = _folder('APPDATA', home / 'AppData' / 'Roaming')
     if exe:
         beside = Path(exe).parent
-        if key in ('pcsx2', 'armsx2', 'xenia') and (beside / 'portable.txt').is_file():
+        if key == 'xenia' and (beside / 'portable.txt').is_file():
             return beside
         if key in ('ryujinx', 'cemu', 'rpcs3') and (beside / 'portable').is_dir():
             return beside / 'portable'
@@ -221,9 +224,14 @@ def status(settings):
     for key, spec in specs().items():
         exe = executable(key, spec, settings)
         rows.append({'key': key, 'name': spec['name'], 'executable': exe,
-                     'data_directory': str(data_dir(key, exe, settings)),
+                     'data_directory': '',
                      'custom_path': switch_emulators.setting(f'{key}_path', settings),
                      'custom_data_directory': switch_emulators.setting(f'{key}_data_dir', settings)})
+        if key in ('pcsx2', 'armsx2'):
+            from . import windows_pcsx2
+            windows_pcsx2.status(rows[-1], settings)
+            continue
+        rows[-1]['data_directory'] = str(data_dir(key, exe, settings))
         if key == 'cemu':
             from . import windows_cemu
             windows_cemu.status(rows[-1], settings)

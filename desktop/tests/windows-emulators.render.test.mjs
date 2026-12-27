@@ -72,6 +72,18 @@ describe("Windows emulator paths", { skip }, () => {
       assert.deepEqual(calls, [["pcsx2", exe, data]]);
     }));
 
+  test("PCSX2 shows Windows card, state and BIOS folders and explains older builds", () =>
+    onPage("/romm-sync-emulators", "set_windows_emulator_paths", async (r, calls) => {
+      await r.activateText("PCSX2");
+      const text = (await r.probe()).text;
+      for (const expected of ["-gamecfg", "v2.9.80", "E:\\Cards", "F:\\BIOS", "G:\\States"]) {
+        assert.ok(text.includes(expected), expected);
+      }
+      assert.deepEqual(calls, []);
+    }, { ...status, windows_emulators: [{ ...status.windows_emulators[0], executable: exe,
+      bios_directory: "F:\\BIOS", memory_card_directory: "E:\\Cards",
+      state_directory: "G:\\States", gamecfg: false }] }));
+
   test("scanning a portable tree waits for the user to select a result", () =>
     onPage("/romm-sync-emulators", "set_windows_emulator_paths", async (r, calls) => {
       const path = data + "\\A\\B\\Ryujinx.exe";

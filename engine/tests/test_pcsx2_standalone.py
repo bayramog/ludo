@@ -20,6 +20,7 @@ checks:
 
 import configparser
 import os
+import platform
 import sys
 import tempfile
 from pathlib import Path
@@ -34,6 +35,12 @@ from romm_sync_engine.sync_core import (  # noqa: E402
     standalone_emulator_for_platform, standalone_spec)
 
 FAILED = []
+
+# An ARM host also offers ARMSX2, absent in the PCSX2-only fixtures below.
+ARM_OPTIONS = ([{'value': 'standalone:armsx2', 'key': 'armsx2', 'name': 'ARMSX2',
+                 'installed': False, 'supported': False, 'min_version': 'v2.9.2'}]
+               if platform.machine().lower() in ('aarch64', 'arm64') else [])
+ARM_STATUS = [(False, False)] if ARM_OPTIONS else []
 
 
 def check(name, got, want):
@@ -270,7 +277,7 @@ def test_pinning_and_launch(tmp):
     check('picker offers PCSX2 for PS2',
           ra.standalone_options_for_platform('PlayStation 2', 'ps2'),
           [{'value': 'standalone:pcsx2', 'key': 'pcsx2', 'name': 'PCSX2',
-            'installed': True, 'supported': True, 'min_version': 'v2.9.80'}])
+            'installed': True, 'supported': True, 'min_version': 'v2.9.80'}, *ARM_OPTIONS])
     check('...and not for PS1', ra.standalone_options_for_platform('PlayStation', 'psx'), [])
     listed = {e['key']: e for e in ra.standalone_emulators_status()}
     check('listed for the Emulators page, optional, inactive',
@@ -480,7 +487,7 @@ def test_retrodeck(tmp):
                 ra.standalone_emulator_status('PlayStation 2', 'ps2').get('key'))
 
     try:
-        nothing = ('', [], [(False, False)], None)
+        nothing = ('', [], [(False, False), *ARM_STATUS], None)
         check('RetroDECK without a PCSX2', seen(), nothing)
         data = home / '.var/app/net.retrodeck.retrodeck/config/PCSX2'
         cards = home / 'retrodeck' / 'saves' / 'ps2' / 'pcsx2' / 'memcards'
@@ -492,7 +499,7 @@ def test_retrodeck(tmp):
         check("RetroDECK's 2.8.2: not shown anywhere, PS2 on its core", seen(), nothing)
         binary.write_bytes(NEW_PCSX2)
         check('RetroDECK updated it: offered, and the pin works', seen(),
-              (rd, ['PCSX2 (RetroDECK)'], [(True, True)], 'pcsx2'))
+              (rd, ['PCSX2 (RetroDECK)'], [(True, True), *ARM_STATUS], 'pcsx2'))
         (data / 'inis' / 'PCSX2.ini').unlink()
         check('RetroDECK never opened: not yet', seen(), nothing)
         touch(data / 'inis' / 'PCSX2.ini', settings)
@@ -549,7 +556,7 @@ def test_too_old_falls_back_to_core(tmp):
     opts = ra.standalone_options_for_platform('PlayStation 2', 'ps2')
     check('picker marks the old build unsupported',
           [(o['installed'], o['supported'], o['min_version']) for o in opts],
-          [(True, False, 'v2.9.80')])
+          [(True, False, 'v2.9.80')] + [(False, False, o['min_version']) for o in ARM_OPTIONS])
     ra.settings = Settings({('CoreOverrides', 'ps2'): 'standalone:pcsx2'})
     check('pinned, too old: PS2 stays on its core',
           ra.standalone_emulator_status('PlayStation 2', 'ps2'), {})
@@ -900,7 +907,7 @@ def main():
         with tempfile.TemporaryDirectory() as t:
             test_discs(Path(t))
         with tempfile.TemporaryDirectory() as t:
-            test_data_dir(Path(t))
+            test_data_dir(Path(t).resolve())
         with tempfile.TemporaryDirectory() as t:
             test_pinning_and_launch(Path(t))
         for test in (test_gamecfg_support, test_usable_build_preferred,
@@ -911,7 +918,7 @@ def main():
                      test_repeated_keys_kept, test_armsx2,
                      test_without_retroarch):
             with tempfile.TemporaryDirectory() as t:
-                test(Path(t))
+                test(Path(t).resolve())
     finally:
         os.environ['HOME'] = old_home
         if old_xdg is None:

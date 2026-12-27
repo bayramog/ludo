@@ -10781,6 +10781,19 @@ class LudoBackend:
                 changes.update(cemu_data_dir='', cemu_mlc_dir=data)
             if all(self._settings.get('Emulators', k, '') == v for k, v in changes.items()):
                 return {'success': True}
+            if key in ('pcsx2', 'armsx2'):
+                from romm_sync_engine import windows_pcsx2
+                if await asyncio.to_thread(lambda: windows_emulators.pids(key, self._settings)
+                                           or windows_emulators.pids('retroarch', self._settings)):
+                    return {'success': False, 'status': 'running'}
+                if exe and not await asyncio.to_thread(windows_pcsx2.has_option, exe, '-gamecfg'):
+                    return {'success': False, 'status': 'gamecfg'}
+                if data:
+                    chosen = exe or await asyncio.to_thread(
+                        windows_emulators.executable, key, windows_emulators.specs()[key], automatic=True)
+                    if chosen:
+                        await asyncio.to_thread(windows_pcsx2.data_root, chosen, key,
+                                                override=data)
             if key == 'cemu' and await asyncio.to_thread(self._windows_wiiu_busy):
                 return {'success': False, 'status': 'running'}
             if key in switch_emulators.KEYS:

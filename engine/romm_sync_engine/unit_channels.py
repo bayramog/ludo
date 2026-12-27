@@ -147,19 +147,29 @@ class Ps2Unit(ChannelUnit):
         # Through Sigil, which takes Argosy's cards and the zips older clients
         # pushed alike, and leaves anything else on the card alone.
         game_info, ids = self.m._ps2_sigil(self.rom_id, data)
-        # The card itself, not a link to it: Sigil replaces the file.
-        target = self.path.resolve() if self.path.is_symlink() else self.path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if target.is_file():
-            stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
-            shutil.copy2(target, str(target) + (f'.local-{stamp}' if backup else '.backup'))
-        try:
+        from .sync_core import IS_WINDOWS
+
+        def apply(target):
             sigil_saves.restore(
                 data, game_info, self.m._PS2_LAYOUT, target.name, str(target.parent),
                 listing=[target.name] if target.is_file() else [],
                 options=self.m._PS2_LAYOUT_OPTIONS, game_ids=ids, mode='unmanaged',
                 overwrite_local=True)
-        except sigil_saves.SigilError as e:
+
+        stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
+        suffix = f'.local-{stamp}' if backup else '.backup'
+        try:
+            if IS_WINDOWS:
+                from . import windows_pcsx2
+                windows_pcsx2.replace_card(self.m, self.path, apply, suffix)
+            else:
+                # Sigil replaces the file, so follow the link explicitly.
+                target = self.path.resolve() if self.path.is_symlink() else self.path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if target.is_file():
+                    shutil.copy2(target, str(target) + suffix)
+                apply(target)
+        except (sigil_saves.SigilError, OSError, ValueError, ps2_memcard.CardError) as e:
             return str(e)
         self.m._record_synced(str(self.path))
         packed = self.m._pack_ps2_card(self.path, self.rom_id)
