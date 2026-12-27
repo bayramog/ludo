@@ -1,15 +1,16 @@
+import { WindowsEmulatorPaths, WindowsPathProps } from "./windowsEmulatorPaths";
 import { cloneElement, useEffect, useRef, useState } from "react";
 import { t } from "../i18n";
-import { EmulatorBuild, listEmulatorBuilds, setEmulatorBuild, setSwitchEmulator, setWindowsEmulatorPaths } from "../rpc";
-import { FileSelectionType, Focusable, GamepadButton, ModalRoot, openFilePicker, showModal } from "@ludo/host";
-import { FaCheck, FaChevronLeft, FaChevronRight, FaFolderOpen, FaGamepad, FaSync } from "react-icons/fa";
+import { EmulatorBuild, listEmulatorBuilds, setEmulatorBuild, setSwitchEmulator } from "../rpc";
+import { Focusable, GamepadButton, ModalRoot, showModal } from "@ludo/host";
+import { FaCheck, FaChevronLeft, FaChevronRight, FaGamepad, FaSync } from "react-icons/fa";
 import { toaster } from "../toast";
 import { V2 } from "../theme";
 import { V2_FOCUS_STYLE, v2Page } from "../focus";
 import { libBack, libNavigate } from "../nav";
 import { GameActionButton, MODAL_SCRIM_INSET, UserMenuRow, V2CardRow, V2SettingsSection } from "../kit";
 import { _forceGamepadFocus } from "../shell";
-import { EmuStandalone, WindowsEmulator, activeSwitchEmulator, emulatorAdvice, loadEmulatorStatus, switchEmulators, useEmulatorStatus } from "../emulator";
+import { EmuStandalone, activeSwitchEmulator, emulatorAdvice, loadEmulatorStatus, switchEmulators, useEmulatorStatus } from "../emulator";
 // Settings ▸ Emulators — every emulator Ludo drives, one row each in the same
 // shape: the name, where it lives, and a line about how it was found. A opens
 // that emulator's own page (RetroArch/RetroDECK: its cores) or its build choice
@@ -26,16 +27,7 @@ const showPath = (p: string) => (p.startsWith('flatpak:') ? `flatpak run ${p.sli
 export function EmulatorsPage() {
   const status = useEmulatorStatus();
   const [builds, setBuilds] = useState<Record<string, BuildSet>>({});
-  // The Windows inventory also includes emulators without a platform of their
-  // own, and known locations where nothing has been installed yet.
-  const windows = status?.windows ? status.windows_emulators || [] : [];
-  const emulators = [...(status?.standalone || [])];
-  for (const w of windows) {
-    if (!emulators.some((e) => e.key === w.key)) {
-      emulators.push({ ...w, installed: !!w.executable, platforms: [] });
-    }
-  }
-  const keys = emulators.map((e) => e.key).join(',');
+  const keys = (status?.standalone || []).map((e) => e.key).join(',');
   const loadBuilds = () => {
     keys.split(',').filter(Boolean).forEach((key) => {
       listEmulatorBuilds(key)
@@ -49,23 +41,6 @@ export function EmulatorsPage() {
     });
   };
   useEffect(loadBuilds, [keys]);
-
-  const pickWindowsBuild = (emu: WindowsEmulator) => {
-    const save = async (exe: string, data: string) => {
-      try {
-        const result = await setWindowsEmulatorPaths(emu.key, exe, data);
-        if (!result?.success) {
-          toaster.toast({ title: emu.name, body: result?.message || t('folders.couldNotUpdate') });
-          return;
-        }
-        await loadEmulatorStatus(true);
-        loadBuilds();
-      } catch { toaster.toast({ title: emu.name, body: t('folders.couldNotUpdate') }); }
-    };
-    showModal(
-      <WindowsBuildModal emu={emu} builds={builds[emu.key]?.list || []} onSave={save} />
-    );
-  };
 
   const pickBuild = (key: string) => {
     const set = builds[key];
@@ -109,6 +84,7 @@ export function EmulatorsPage() {
   const switchInstalled = switchEmulators(status).filter((e) => e.installed);
   const switchActive = activeSwitchEmulator(status);
 
+  const windows = status?.windows ? status.windows_emulators || [] : [];
   const rows: any[] = [];
   if (status) {
     // RetroArch family first: it runs most of the library.
@@ -132,24 +108,40 @@ export function EmulatorsPage() {
         onClick={() => libNavigate('/romm-sync-cores')}
         right={<FaChevronRight size={12} style={{ color: V2.fgFaint }} />} />
     );
-    for (const e of emulators) {
-      const win = windows.find((w) => w.key === e.key);
+    for (const e of status.standalone || []) {
       const set = builds[e.key];
+      // The Windows inventory below includes save readers and undetected builds.
+      if (windows.some((w) => w.key === e.key)) continue;
       const chosen = set?.list.find((b) => b.path === set.selected);
-      const inUse = win?.executable || chosen?.path || set?.list.find((b) => b.current)?.path || e.executable;
-      const pick = win ? () => pickWindowsBuild(win) : e.installed && set ? () => pickBuild(e.key) : undefined;
+      const inUse = chosen?.path || set?.list.find((b) => b.current)?.path || e.executable;
       rows.push(
         <V2CardRow key={e.key} icon={<FaGamepad size={15} />} title={e.name}
-          subtitle={e.installed || win?.executable ? (
+          subtitle={e.installed ? (
             <span style={{ wordBreak: 'break-all' }}>
               {showPath(inUse || t('emulators.detected'))}
               <span style={{ color: V2.fgFaint }}>
-                {'  ·  '}{(win ? win.custom_path : chosen) ? t('emulators.chosenByYou') : t('folders.detected')}
+                {'  ·  '}{chosen ? t('emulators.chosenByYou') : t('folders.detected')}
               </span>
             </span>
           ) : t('emulators.notInstalled')}
-          onClick={pick}
-          right={pick ? <FaChevronRight size={12} style={{ color: V2.fgFaint }} /> : undefined} />
+          onClick={e.installed && set ? () => pickBuild(e.key) : undefined}
+          right={e.installed ? <FaChevronRight size={12} style={{ color: V2.fgFaint }} /> : undefined} />
+      );
+    }
+    for (const emu of windows) {
+      rows.push(
+        <V2CardRow key={emu.key} icon={<FaGamepad size={15} />} title={emu.name}
+          subtitle={emu.executable ? (
+            <span style={{ wordBreak: 'break-all' }}>
+              {emu.executable}
+              <span style={{ color: V2.fgFaint }}>
+                {'  ·  '}{emu.custom_path === emu.executable ? t('emulators.chosenByYou') : t('folders.detected')}
+              </span>
+            </span>
+          ) : t('emulators.notInstalled')}
+          onClick={() => showModal(
+            <WindowsBuildModal emu={emu} builds={builds[emu.key]?.list} onSaved={loadBuilds} />)}
+          right={<FaChevronRight size={12} style={{ color: V2.fgFaint }} />} />
       );
     }
   }
@@ -256,51 +248,6 @@ function ChoiceModal({ title, explains, footer, closeModal, children }: {
   );
 }
 
-// A portable build may have its own saves. Show the resolved paths and let
-// either override return to automatic detection without changing the other.
-function WindowsBuildModal({ emu, builds, onSave, closeModal }: {
-  emu: WindowsEmulator; builds: EmulatorBuild[];
-  onSave: (exe: string, data: string) => void; closeModal?: () => void;
-}) {
-  const choose = async (file: boolean) => {
-    closeModal?.();
-    try {
-      const picked = await openFilePicker(
-        file ? FileSelectionType.FILE : FileSelectionType.FOLDER,
-        (file ? emu.executable : emu.data_directory) || '', file, !file);
-      if (picked?.realpath) onSave(
-        file ? picked.realpath : emu.custom_path,
-        file ? emu.custom_data_directory : picked.realpath);
-    } catch { /* dismissed */ }
-  };
-  const save = (exe: string, data: string) => { closeModal?.(); onSave(exe, data); };
-  return (
-    <ChoiceModal title={emu.name} explains={t('emulators.windowsPaths')} closeModal={closeModal}
-      footer={<div style={{ wordBreak: 'break-all' }}>
-        <div>{t('folders.emulatorPath')} · {emu.custom_path || emu.executable || t('folders.notSet')}</div>
-        <div>{t('emulators.dataFolder')} · {emu.custom_data_directory || emu.data_directory || t('folders.autoDetect')}</div>
-      </div>}>
-      <UserMenuRow icon={<FaGamepad size={14} />} label={t('emulators.chooseExe')}
-        onSelect={() => void choose(true)} />
-      {emu.custom_path && (
-        <UserMenuRow icon={<FaSync size={14} />} label={`${t('folders.emulatorPath')} · ${t('emulators.automatic')}`}
-          onSelect={() => save('', emu.custom_data_directory)} />
-      )}
-      {builds.map((b) => (
-        <UserMenuRow key={b.path}
-          icon={emu.executable === b.path ? <FaCheck size={14} /> : <FaGamepad size={14} />}
-          label={b.label} onSelect={() => save(b.path, emu.custom_data_directory)} />
-      ))}
-      <UserMenuRow icon={<FaFolderOpen size={14} />} label={t('emulators.dataFolder')}
-        onSelect={() => void choose(false)} />
-      {emu.custom_data_directory && (
-        <UserMenuRow icon={<FaSync size={14} />} label={`${t('emulators.dataFolder')} · ${t('emulators.automatic')}`}
-          onSelect={() => save(emu.custom_path, '')} />
-      )}
-    </ChoiceModal>
-  );
-}
-
 // Which build of a standalone emulator to launch.
 export function EmulatorBuildModal({ builds, selected, name, onPick, closeModal }: {
   builds: EmulatorBuild[]; selected: string; name: string;
@@ -345,6 +292,19 @@ function SwitchEmulatorModal({ emulators, active, onPick, closeModal }: {
           icon={e.key === active ? <FaCheck size={14} /> : <FaGamepad size={14} />}
           label={e.name} onSelect={() => { closeModal?.(); if (e.key !== active) onPick(e); }} />
       ))}
+    </ChoiceModal>
+  );
+}
+
+function WindowsBuildModal(props: WindowsPathProps) {
+  const { emu, closeModal } = props;
+  return (
+    <ChoiceModal title={emu.name} explains={t('emulators.windowsPaths')} closeModal={closeModal}
+      footer={<div style={{ wordBreak: 'break-all' }}>
+        <div>{t('folders.emulatorPath')} · {emu.custom_path || emu.executable || t('folders.notSet')}</div>
+        <div>{t('emulators.dataFolder')} · {emu.custom_data_directory || emu.data_directory || t('folders.autoDetect')}</div>
+      </div>}>
+      <WindowsEmulatorPaths {...props} />
     </ChoiceModal>
   );
 }

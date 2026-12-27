@@ -28,14 +28,14 @@ from .save_channels import snapshots_supported
 from . import events as _events
 from . import proc_watch
 from .i18n_msg import Msg, msg_fields
-from . import libretro_systems, windows_retroarch
+from . import libretro_systems
 from . import (cemu_saves, eden_config, emulator_saves, folder_saves, gamecube_saves,
                pcsx2_standalone, play_sessions, ps2_memcard, save_channels,
                save_convert, switch_content,
                ps3_games, ps3_install, ps3_link, unit_channels, retrodeck_cemu, retrodeck_rpcs3,
                retrodeck_vita3k, retrodeck_xemu, rpcs3_standalone, ryujinx, sigil_saves,
                switch_carry, switch_emulators, switch_nsz,
-               title_ids, vita_games, xbox_saves, xbox_sign, xenia)
+               title_ids, vita_games, windows_retroarch, xbox_saves, xbox_sign, xenia)
 from urllib.parse import urljoin, quote, urlparse
 import socket
 import configparser
@@ -1419,6 +1419,8 @@ def repair_cemu_audio_device(executable):
     back. A device chosen since is left alone. Either way the backup goes, so
     this runs at most once. Returns True when the file was changed.
     """
+    if IS_WINDOWS:
+        return False  # Only the Linux builds wrote this backup.
     home = Path(os.path.expanduser('~'))
     if executable.startswith('flatpak:'):
         cfg = home / '.var/app' / executable.split(':', 1)[1] / 'config/Cemu'
@@ -10556,7 +10558,7 @@ class RetroArchInterface:
             args = self._cemu_account_args(executable) + args
         elif key == 'xenia':
             args = xenia.launch_args(xenia.data_dir(executable)) + args
-        if not IS_WINDOWS and spec.get('prelaunch') == 'cemu_audio_repair':
+        if spec.get('prelaunch') == 'cemu_audio_repair':
             repair_cemu_audio_device(executable)
         if executable.startswith('flatpak:'):
             # The sandbox can't see a ROM outside the paths its manifest grants

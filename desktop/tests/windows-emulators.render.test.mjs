@@ -11,7 +11,8 @@ const skip = !playwright ? "playwright is not installed" : !distIsBuilt() ? "run
 const data = "D:\\Oyun Arşivi\\Veriler";
 const exe = "D:\\Oyun Arşivi\\Taşınabilir\\pcsx2-qt.exe";
 const status = {
-  success: true, windows: true, installed: false, kind: "none", standalone: [],
+  success: true, windows: true, installed: false, kind: "none",
+  standalone: [{ key: "pcsx2", name: "PCSX2", installed: false, platforms: [] }],
   // Even a stale Linux hint should not appear on this device.
   emulator_install: { available: false, flatpak: false, name: "RetroDECK" },
   windows_emulators: [{
@@ -53,6 +54,7 @@ async function onPage(path, method, run) {
 describe("Windows emulator paths", { skip }, () => {
   test("choose an undetected standalone without RetroArch, preserving its data folder", () =>
     onPage("/romm-sync-emulators", "set_windows_emulator_paths", async (r, calls) => {
+      assert.equal((await r.probe()).text.match(/PCSX2/g)?.length, 1);
       await r.activateText("PCSX2");
       await r.activateText("Choose an .exe file");
       assert.deepEqual(calls, [["pcsx2", exe, data]]);
