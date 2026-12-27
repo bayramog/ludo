@@ -148,6 +148,7 @@ class Device:
     emulator_directory_map = {}
     get_available_cores = lambda self: {}
     wiiu_on_core = lambda self, executable=None: False
+    ps4_on_core = lambda self, executable=None: False
     core_option = lambda self, library, key: ''
     ensure_content_save_sorting = lambda self: setattr(self, 'mode', 'content')
     bios_manager = property(lambda self: type('B', (), {'system_dir': self.root / 'system'})())

@@ -772,6 +772,46 @@ def test_launch_and_background():
 REAL_EMIT = sync_core._emit_game_sync_toast
 
 
+def test_two_emulators():
+    """Each emulator with a save folder of its own holds its own snapshot."""
+    print('\ntwo emulators, two save folders')
+    day = lambda n: SaveHashes(f'day{n}', f'day{n}')  # noqa: E731
+    unit = lambda: SaveUnit(b'x', 'g.zip', 'x', 'x')  # noqa: E731
+
+    def on(store, place, current, local):
+        store.at(7, place)
+        api = FakeApi([{'id': 'c1', 'label': 'default', 'current': current}])
+        return ChannelSync(api, store).sync(7, local, unit, choose=None).kind
+
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / 's.json'
+        store = ChannelStore(path)
+        store.at(7, 'retroarch')
+        store.hold(7, 'c1', 'default', _snap(5, 'day5'))
+        store.at(7, 'shadps4')
+        check('the other one holds nothing yet', store.get(7).held_point(), None)
+        check('...but follows the same channel', store.get(7).channel_id, 'c1')
+        check('its own first save asks', on(store, 'shadps4', _snap(5, 'day5'), day(1)), 'conflict')
+        store.hold(7, 'c1', 'default', _snap(10, 'day10'))
+        store = ChannelStore(path)
+        check('switched back: the old save is replaced, not pushed',
+              on(store, 'retroarch', _snap(10, 'day10'), day(5)), 'download')
+        check('...and played on since, it asks',
+              on(store, 'retroarch', _snap(10, 'day10'), day(6)), 'conflict')
+        check('the other is still in step',
+              on(store, 'shadps4', _snap(10, 'day10'), day(10)), 'up_to_date')
+        store.hold(7, 'c2', 'speedrun', _snap(11, 'run'))
+        store.at(7, 'retroarch')
+        check('a channel changed meanwhile is followed, held nothing from it',
+              (store.get(7).channel_id, store.get(7).held_point()), ('c2', None))
+
+        store = ChannelStore(Path(d) / 'old.json')
+        store.hold(7, 'c1', 'default', _snap(5, 'day5'))
+        store.at(7, 'cemu')
+        check('one held before this was kept is the emulator in use\'s',
+              (store.get(7).place, store.get(7).held_snapshot_id), ('cemu', 5))
+
+
 def main():
     # The manager's paths record to the activity log under the default app
     # id, which is a real app's file; keep test runs out of it.
@@ -796,6 +836,7 @@ def main():
     test_indicator_and_rejects()
     test_ask_on_conflict()
     test_launch_and_background()
+    test_two_emulators()
     print()
     if FAILURES:
         print(f"{len(FAILURES)} FAILED: {FAILURES}")

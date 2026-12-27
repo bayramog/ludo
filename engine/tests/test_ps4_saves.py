@@ -247,6 +247,7 @@ class Here:
         m.get_games = lambda: [{'rom_id': 7, 'platform_slug': 'ps4', 'is_downloaded': True,
                                 'local_path': str(self.game)}]
         m._shadps4_data_dir = lambda: self.base
+        m.retroarch.ps4_on_core = lambda: False
         m.log = self.logs.append
         return m
 
@@ -368,24 +369,20 @@ def markers(tmp):
     save(d.saves, WORLD, b'day 6', marked=True)
     save(d.saves, f'sce_bu_{WORLD}', b'day 1')
     aged(d.saves / f'sce_bu_{WORLD}', -1000)
-    data, shadps4.data_dir = shadps4.data_dir, lambda _exe: d.base
-    try:
-        sync_core.RetroArchInterface._prepare_shadps4('x', d.game / 'eboot.bin')
-        now = tree(d.saves)
-        check('it gets the save synced last instead', now[f'sce_bu_{WORLD}/db/1.ldb'], b'day 5')
-        check('the half-written one is left to shadPS4', now[f'{WORLD}/db/1.ldb'], b'day 6')
-        kept = d.cache / 'save_backups/ps4'
-        check('and both are backed up', sorted(p.read_bytes() for p in kept.glob('*/*/db/1.ldb')),
-              [b'day 1', b'day 6'])
-        aged(d.saves / f'sce_bu_{WORLD}', -1000)
-        sync_core.RetroArchInterface._prepare_shadps4('x', d.game / 'eboot.bin')
-        check('only when it differs', len(list(kept.iterdir())), 1)
-        save(d.saves, f'sce_bu_{WORLD}', b'day 6 too')
-        aged(d.saves / f'sce_bu_{WORLD}', 1000)
-        sync_core.RetroArchInterface._prepare_shadps4('x', d.game / 'eboot.bin')
-        check('a newer one stays', tree(d.saves)[f'sce_bu_{WORLD}/db/1.ldb'], b'day 6 too')
-    finally:
-        shadps4.data_dir = data
+    sync_core.RetroArchInterface._prepare_shadps4(d.base, d.game / 'eboot.bin')
+    now = tree(d.saves)
+    check('it gets the save synced last instead', now[f'sce_bu_{WORLD}/db/1.ldb'], b'day 5')
+    check('the half-written one is left to shadPS4', now[f'{WORLD}/db/1.ldb'], b'day 6')
+    kept = d.cache / 'save_backups/ps4'
+    check('and both are backed up', sorted(p.read_bytes() for p in kept.glob('*/*/db/1.ldb')),
+          [b'day 1', b'day 6'])
+    aged(d.saves / f'sce_bu_{WORLD}', -1000)
+    sync_core.RetroArchInterface._prepare_shadps4(d.base, d.game / 'eboot.bin')
+    check('only when it differs', len(list(kept.iterdir())), 1)
+    save(d.saves, f'sce_bu_{WORLD}', b'day 6 too')
+    aged(d.saves / f'sce_bu_{WORLD}', 1000)
+    sync_core.RetroArchInterface._prepare_shadps4(d.base, d.game / 'eboot.bin')
+    check('a newer one stays', tree(d.saves)[f'sce_bu_{WORLD}/db/1.ldb'], b'day 6 too')
 
     c = Here(tmp / 'marks-only')
     save(c.saves, WORLD, b'half', marked=True)

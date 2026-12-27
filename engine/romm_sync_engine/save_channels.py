@@ -184,6 +184,11 @@ class ChannelState:
     # tells a state played on here from one that is already on the server.
     # None for an entry held before states were banked: unknown, not empty.
     held_states: Optional[dict] = None
+    # Which emulator plays from the held snapshot, where a platform has two that
+    # keep their saves apart, and {emulator: what the other one held}. None for
+    # an entry held before this was kept.
+    place: Optional[str] = None
+    elsewhere: Optional[dict] = None
 
     def held_point(self):
         if self.held_snapshot_id is None:
@@ -206,6 +211,7 @@ class ChannelStore:
     def __init__(self, path):
         self.path = Path(path)
         self._states = {}
+        self._places = {}
         self._load()
 
     def _load(self):
@@ -234,10 +240,36 @@ class ChannelStore:
     def get(self, rom_file_id):
         return self._states.get(int(rom_file_id))
 
+    def at(self, rom_file_id, place):
+        """Say which emulator's save the next calls are about.
+
+        Each has a save folder of its own, so each holds a snapshot of its own.
+        With one between them, the old save in the folder of the emulator just
+        switched to would read as progress on what the other one last synced,
+        and be pushed over it.
+        """
+        key = int(rom_file_id)
+        self._places[key] = place
+        state = self._states.get(key)
+        if state is None or state.place == place:
+            return
+        if state.place is None:
+            state.place = place
+        else:
+            others = dict(state.elsewhere or {})
+            others[state.place] = {f: v for f, v in state.__dict__.items()
+                                   if f not in ('place', 'elsewhere')}
+            back = others.pop(place, None) or {}
+            if back.get('channel_id') != state.channel_id:
+                back = {'channel_id': state.channel_id, 'label': state.label}
+            self._states[key] = ChannelState(**back, place=place, elsewhere=others)
+        self._save()
+
     def hold(self, rom_file_id, channel_id, label, snapshot, by_choice=False):
         """Record that this device now plays from ``snapshot`` (a snapshot
         dict as the server returns it)."""
         save = (snapshot or {}).get('save') or {}
+        before = self._states.get(int(rom_file_id))
         self._states[int(rom_file_id)] = ChannelState(
             channel_id=channel_id,
             label=label,
@@ -246,6 +278,8 @@ class ChannelStore:
             held_identity_hash=save.get('identity_hash') or save.get('content_hash'),
             by_choice=by_choice,
             held_states=bank_of(snapshot),
+            place=self._places.get(int(rom_file_id), before.place if before else None),
+            elsewhere=before.elsewhere if before else None,
         )
         self._save()
 

@@ -2970,6 +2970,10 @@ def archive_launches_as_is(platform_slug, member_names, archive=''):
 # ALWAYS_EXTRACT_ZIP_PLATFORMS): Cemu cannot open a .zip or a .7z, only the
 # .wua/.wux/.wud inside or an unpacked title folder.
 WIIU_SLUGS = ('wiiu', 'wii-u', 'wii_u')
+# Standalone emulators with a RetroArch core that can take their place:
+# {key: (core, the platform's slugs)}.
+_CORE_BESIDE_STANDALONE = {'cemu': (cemu_saves.CORE, WIIU_SLUGS),
+                           shadps4.KEY: (shadps4.CORE, shadps4.SLUGS)}
 # Scene leftovers Argosy prunes after extracting (ZipExtractor.COMPANION_EXTENSIONS).
 _ARCHIVE_COMPANION_SUFFIXES = ('.m3u', '.nfo', '.sfv', '.md5', '.sha1',
                                '.diz', '.url', '.jpg', '.jpeg')
@@ -8291,6 +8295,10 @@ class RetroArchInterface:
             'Nintendo Wii U': ['cemu'],
             'Wii U': ['cemu'],
             'wiiu': ['cemu'],
+            'PlayStation 4': ['shadps4'],
+            'Sony PlayStation 4': ['shadps4'],
+            'Sony - PlayStation 4': ['shadps4'],
+            'ps4': ['shadps4'],
             # Original Xbox only; no core runs the later ones. xemu first: hakuX-lr
             # needs KVM on a PC, and the buildbot doesn't carry it.
             'Xbox': ['xemu', 'hakux-lr'],
@@ -8365,6 +8373,9 @@ class RetroArchInterface:
 
             # Wii U core
             'cemu': 'Cemu',
+
+            # PS4 core
+            'shadps4': 'shadPS4',
 
             # GameCube cores. The libretro core names itself "dolphin-emu", and
             # that is the folder RetroArch sorts its states (and saves) into;
@@ -9985,16 +9996,16 @@ class RetroArchInterface:
             'standalone_options': self.standalone_options_for_platform(
                 platform_name, system_slug),
             # The standalone emulator Auto means where a core can be picked
-            # instead of it (Cemu for Wii U), or ''.
+            # instead of it (Cemu for Wii U, shadPS4 for PS4), or ''.
             'standalone_default': self._standalone_default(
                 platform_name, system_slug, available_cores),
         }
 
     def _standalone_default(self, platform_name, platform_slug, available_cores):
         match = standalone_emulator_for_platform(platform_name, platform_slug)
-        if (not match or match[0] != 'cemu'
+        if (not match or match[0] not in _CORE_BESIDE_STANDALONE
                 or not find_standalone_executable(*match, self.settings)
-                or not (cemu_saves.CORE in available_cores
+                or not (_CORE_BESIDE_STANDALONE[match[0]][0] in available_cores
                         or self.core_download_support()['available'])):
             return ''
         return match[1]['name']
@@ -10320,6 +10331,8 @@ class RetroArchInterface:
             # through to the PS1 cores.
             'playstation 3': ['rpcs3'],
             'ps3': ['rpcs3'],
+            'playstation 4': ['shadps4'],
+            'ps4': ['shadps4'],
             'playstation vita': ['vita3k'],
             'ps vita': ['vita3k'],
             'psvita': ['vita3k'],
@@ -10355,10 +10368,10 @@ class RetroArchInterface:
             key = switch_emulators.active(self.settings)
             spec = STANDALONE_EMULATORS[key]
         exe = find_standalone_executable(key, spec, self.settings)
-        if key == 'cemu':
-            missing_pin = IS_WINDOWS and switch_emulators.setting('cemu_path', self.settings)
-            if self.wiiu_on_core(exe) or (not exe and not missing_pin
-                                          and self.core_download_support()['available']):
+        if key in _CORE_BESIDE_STANDALONE:
+            missing_pin = IS_WINDOWS and switch_emulators.setting(f'{key}_path', self.settings)
+            if self.on_core(key, exe) or (not exe and not missing_pin
+                                         and self.core_download_support()['available']):
                 return {}
         return {'key': key, 'name': spec['name'], 'executable': exe,
                 'installed': bool(exe)}
@@ -10368,25 +10381,33 @@ class RetroArchInterface:
             return self.standalone_emulator_status(name, slug, rom=rom)
         return self.standalone_emulator_status(name, slug)
 
-    def wiiu_on_core(self, executable=None):
-        """Do Wii U games run on RetroArch's Cemu core here?
+    def on_core(self, key, executable=None):
+        """Do the games of standalone emulator ``key`` (Cemu, shadPS4) run on
+        its RetroArch core here?
 
-        Standalone Cemu is the first choice; the core plays them when the user
-        picked it, or when there is no standalone Cemu. ``executable`` is that
-        Cemu when the caller has looked already ('' for none).
+        The standalone is the first choice; the core plays them when the user
+        picked it, or when there is no standalone. ``executable`` is that
+        standalone when the caller has looked already ('' for none).
         """
+        core, slugs = _CORE_BESIDE_STANDALONE[key]
         if (not getattr(self, 'retroarch_executable', None)
-                or cemu_saves.CORE not in self.get_available_cores()):
+                or core not in self.get_available_cores()):
             return False
-        if any(self.get_core_override(slug) == cemu_saves.CORE for slug in WIIU_SLUGS):
+        if any(self.get_core_override(slug) == core for slug in slugs):
             return True
-        if IS_WINDOWS and switch_emulators.setting('cemu_path', self.settings):
-            # A disconnected drive must not switch the player's MLC to the core.
+        if IS_WINDOWS and switch_emulators.setting(f'{key}_path', self.settings):
+            # A disconnected drive must not switch to another save location.
             return False
         if executable is None:
             executable = find_standalone_executable(
-                'cemu', STANDALONE_EMULATORS['cemu'], self.settings)
+                key, STANDALONE_EMULATORS[key], self.settings)
         return not executable
+
+    def wiiu_on_core(self, executable=None):
+        return self.on_core('cemu', executable)
+
+    def ps4_on_core(self, executable=None):
+        return self.on_core(shadps4.KEY, executable)
 
     def _core_option_files(self, library_name):
         """(the file RetroArch writes this core's options to, the one it reads
@@ -10557,8 +10578,9 @@ class RetroArchInterface:
                             exe = own['executable']
                 else:
                     active = key not in switch_emulators.KEYS or key == switch_key
-                    if key == 'cemu' and not self.standalone_emulator_status('', 'wiiu'):
-                        active = False      # Wii U runs on the core
+                    if (key in _CORE_BESIDE_STANDALONE and not self.standalone_emulator_status(
+                            '', _CORE_BESIDE_STANDALONE[key][1][0])):
+                        active = False      # its platform runs on the core
                 out.append({'key': key, 'name': spec['name'],
                             'installed': bool(exe), 'executable': exe,
                             'platforms': list(spec['platforms']) if active else [],
@@ -10656,7 +10678,7 @@ class RetroArchInterface:
         elif key == 'xenia':
             args = xenia.launch_args(xenia.data_dir(executable)) + args
         elif key == shadps4.KEY:
-            self._prepare_shadps4(executable, rom_path)
+            self._prepare_shadps4(shadps4.data_dir(executable), rom_path)
         if spec.get('prelaunch') == 'cemu_audio_repair':
             repair_cemu_audio_device(executable)
         if executable.startswith('flatpak:'):
@@ -10684,9 +10706,8 @@ class RetroArchInterface:
         return [executable] + args
 
     @staticmethod
-    def _prepare_shadps4(executable, rom_path):
-        """Get shadPS4's folders ready for a start. Never fatal."""
-        base = shadps4.data_dir(executable)
+    def _prepare_shadps4(base, rom_path, on_core=False):
+        """Get shadPS4's folders in ``base`` ready for a start. Never fatal."""
         try:
             if base and shadps4.prepare(base):
                 title = shadps4.save_id(rom_path)
@@ -10694,7 +10715,7 @@ class RetroArchInterface:
                     saves = shadps4.save_folder(base, title)
                     shadps4.settle(saves)
                     # Copies of one game share shadPS4's folder.
-                    packed = max((cache_dir() / 'folder_saves/ps4').glob(f'*/{title}.zip'),
+                    packed = max((cache_dir() / 'folder_saves' / shadps4.packs(on_core)).glob(f'*/{title}.zip'),
                                  key=lambda p: p.stat().st_mtime, default=None)
                     for name in packed and shadps4.mend(
                             saves, title, packed, cache_dir() / 'save_backups/ps4') or ():
@@ -10948,6 +10969,11 @@ class RetroArchInterface:
                     return None, 'Choose a RetroArch save folder before playing Wii U games.'
             except (OSError, ValueError) as exc:
                 return None, str(exc)
+        if core_name == shadps4.CORE:
+            if Path(rom_path).suffix.lower() == '.zar':
+                return None, shadps4.ZAR_MESSAGE
+            self._prepare_shadps4(shadps4.core_data_dir(
+                getattr(getattr(self, 'bios_manager', None), 'system_dir', None)), rom_path, on_core=True)
         if core_name == xbox_saves.HAKUX_CORE:
             err = self._hakux_blocker()
             if err:
@@ -11961,7 +11987,8 @@ class RetroArchInterface:
             logging.debug(f"ROM path exists: {os.path.exists(rom_path)}")
 
             # Launch RetroArch with debugging (don't capture output to see what happens)
-            quiet = (standalone_spec((standalone or {}).get('key')) or {}).get('quiet')
+            quiet = ((standalone_spec((standalone or {}).get('key')) or {}).get('quiet')
+                     or shadps4.endless_log(cmd))
             output = subprocess.DEVNULL if quiet else subprocess.PIPE
             result = subprocess.Popen(cmd,
                                     cwd=(str(Path(cmd[0]).parent) if IS_WINDOWS
@@ -17977,6 +18004,8 @@ class AutoSyncManager:
 
     def _pack_folder_unit(self, kind, rom_id, key, pack):
         """``pack(destination)`` into our cache, rewritten only when it changes."""
+        if kind == 'ps4':
+            kind = self._ps4_pack_kind()
         out = cache_dir() / 'folder_saves' / kind / str(rom_id) / f"{key.replace('/', '_')}.zip"
         fresh = pack(out.with_suffix('.zip.part'))
         if fresh is None:
@@ -18663,10 +18692,23 @@ class AutoSyncManager:
     # ── PS4 saves: shadPS4's savedata folder ─────────────────────────────────
 
     def _shadps4_data_dir(self):
-        """Where the shadPS4 here keeps its files, or None without one."""
+        """Where the shadPS4 here, or its core, keeps its files; None without one."""
+        if self._ps4_on_core():
+            return shadps4.core_data_dir(getattr(
+                getattr(self.retroarch, 'bios_manager', None), 'system_dir', None))
         exe = find_standalone_executable(
             shadps4.KEY, STANDALONE_EMULATORS[shadps4.KEY], self.settings)
         return shadps4.data_dir(exe) if exe else None
+
+    def _ps4_on_core(self):
+        ra = getattr(self, 'retroarch', None)
+        return bool(ra) and ra.ps4_on_core()
+
+    def _ps4_busy(self):
+        """The program that has PS4 saves open, or None."""
+        if self._ps4_on_core() and self.is_retroarch_running():
+            return 'RetroArch'
+        return 'shadPS4' if shadps4.is_running() else None
 
     def _ps4_title(self, rom_id):
         """The name of the game's save folder, from its own files, or None."""
@@ -18683,7 +18725,7 @@ class AutoSyncManager:
         games = [g for g in (self.get_games() or [])
                  if g.get('is_downloaded') and _platform_of(g) == 'ps4']
         base = self._shadps4_data_dir() if games else None
-        if base is None or shadps4.is_running():
+        if base is None or self._ps4_busy():
             return units
         for g in games:
             rom_id = g.get('rom_id')
@@ -18711,10 +18753,14 @@ class AutoSyncManager:
                           when))
         return units
 
-    @staticmethod
-    def _ps4_packed(rom_id, title):
+    def _ps4_pack_kind(self):
+        """shadPS4 and its core each have their own zips: one stands in for a
+        save that emulator has not finished writing."""
+        return shadps4.packs(self._ps4_on_core())
+
+    def _ps4_packed(self, rom_id, title):
         """Where _pack_folder_unit keeps the zip packed last."""
-        return cache_dir() / 'folder_saves/ps4' / str(rom_id) / f'{title}.zip'
+        return cache_dir() / 'folder_saves' / self._ps4_pack_kind() / str(rom_id) / f'{title}.zip'
 
     def _restore_ps4_save(self, rom_id, staged, backups):
         """Write a server save into shadPS4's folder; what was restored."""
@@ -19146,8 +19192,9 @@ class AutoSyncManager:
             self.log("ℹ️ Save-sync: Xenia is running; the save will restore "
                      "once it is closed.")
             return False
-        if platform == 'ps4' and shadps4.is_running():
-            self.log("ℹ️ Save-sync: shadPS4 is running; the save will restore "
+        busy = self._ps4_busy() if platform == 'ps4' else None
+        if busy:
+            self.log(f"ℹ️ Save-sync: {busy} is running; the save will restore "
                      "once it is closed.")
             return False
         if platform == 'ps4' and str(op.get('emulator') or '').lower() == shadps4.CONSOLE:
@@ -20778,6 +20825,8 @@ class AutoSyncManager:
             logging.warning(f"[CHANNELS] states of {unit.name} not read: {e}")
             states = None
         emulator, core = unit.stamp()
+        if unit.place():
+            sync.store.at(rom_file['id'], unit.place())
 
         def choose(current):
             # Two packs can differ and still hold one save: another client's
@@ -21031,6 +21080,8 @@ class AutoSyncManager:
                     # Unknown is not empty: leave this one alone this time.
                     handled.add(unit.rom_id)
                     continue
+                if unit.place():
+                    sync.store.at(file_id, unit.place())
                 state = sync.store.get(file_id)
                 channel = save_channels.pick_channel(listed[file_id], state)
                 snapshot = (channel or {}).get('current') or {}
