@@ -106,6 +106,40 @@ def test_windows_build_picker_and_custom_paths(desktop, tmp_path):
     assert sync_core.find_standalone_executable('eden', spec, desktop._settings) == str(stable)
 
 
+def test_cemu_settings_and_mlc_are_independent(desktop, tmp_path, monkeypatch):
+    exe = tmp_path / 'Taşınabilir' / 'Cemu.exe'
+    root = exe.parent / 'portable'
+    root.mkdir(parents=True)
+    exe.touch()
+    mlc = tmp_path / 'Ayrı sürücü' / 'Wii U'
+    mlc.mkdir(parents=True)
+    settings = desktop._settings
+    settings.set('Emulators', 'cemu_data_dir', str(tmp_path / 'old'))
+    change = desktop.set_windows_emulator_paths
+    monkeypatch.setattr(windows, 'pids', lambda *args: [])
+    assert asyncio.run(change('cemu', str(exe), str(mlc)))['success']
+    assert settings.get('Emulators', 'cemu_mlc_dir') == str(mlc)
+    assert not settings.get('Emulators', 'cemu_data_dir')
+    assert windows.data_dir('cemu', exe, settings) == root
+    assert not (root / 'settings.xml').exists()
+    before = settings.values.copy()
+    result = asyncio.run(change('cemu', str(exe), str(tmp_path / 'missing')))
+    assert not result['success'] and result['status'] == 'cemu-mlc'
+    desktop._retroarch = object()
+    for running in ('cemu', 'retroarch'):
+        monkeypatch.setattr(backend.emulator_saves, 'cemu_is_running', lambda: running == 'cemu')
+        monkeypatch.setattr(windows, 'pids', lambda key, *_: [42] if key == running else [])
+        assert asyncio.run(change('cemu', str(exe), ''))['status'] == 'running'
+        assert asyncio.run(desktop.set_core_override('wiiu', 'cemu'))['status'] == 'running'
+    result = asyncio.run(desktop.set_library_paths(str(tmp_path), str(mlc)))
+    assert result['status'] == 'running'
+    assert settings.values == before
+    desktop._retroarch = None
+    monkeypatch.setattr(windows, 'pids', lambda *args: [])
+    assert asyncio.run(change('cemu', str(exe), ''))['success']
+    assert not settings.get('Emulators', 'cemu_mlc_dir')
+
+
 def test_standalone_without_retroarch(desktop, tmp_path):
     exe = tmp_path / 'Oyun Arşivi' / 'Ryujinx.exe'
     folder = exe.parent / 'portable'

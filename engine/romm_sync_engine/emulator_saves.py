@@ -1242,6 +1242,9 @@ def eden_pids():
 def cemu_is_running():
     """True when a Cemu process appears to be running. The play-session
     tracker's only way to see a Wii U game end: nothing else watches Cemu."""
+    if os.name == 'nt':
+        from . import windows_emulators
+        return bool(windows_emulators.pids('cemu'))
     return bool(_pids_named('cemu'))
 
 

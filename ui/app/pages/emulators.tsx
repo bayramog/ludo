@@ -298,13 +298,30 @@ function SwitchEmulatorModal({ emulators, active, onPick, closeModal }: {
 
 function WindowsBuildModal(props: WindowsPathProps) {
   const { emu, closeModal } = props;
+  const cemu = emu.key === 'cemu';
   return (
-    <ChoiceModal title={emu.name} explains={t('emulators.windowsPaths')} closeModal={closeModal}
+    <ChoiceModal title={emu.name} closeModal={closeModal}
+      explains={cemu ? t('emulators.cemuPaths') : t('emulators.windowsPaths')}
       footer={<div style={{ wordBreak: 'break-all' }}>
         <div>{t('folders.emulatorPath')} · {emu.custom_path || emu.executable || t('folders.notSet')}</div>
-        <div>{t('emulators.dataFolder')} · {emu.custom_data_directory || emu.data_directory || t('folders.autoDetect')}</div>
+        {cemu ? (
+          <>
+            <div>settings.xml · {emu.settings_file || t('folders.notSet')}</div>
+            <div>MLC · {emu.mlc_directory || emu.custom_data_directory || t('folders.autoDetect')}</div>
+            {emu.legacy_data_directory && (
+              <div>{t('emulators.cemuLegacyFolder')} · {emu.legacy_data_directory}</div>
+            )}
+          </>
+        ) : (
+          <div>{t('emulators.dataFolder')} · {emu.custom_data_directory || emu.data_directory || t('folders.autoDetect')}</div>
+        )}
         {emu.save_directory && <div>{t('folders.saveFolder')} · {emu.save_directory}</div>}
       </div>}>
+      {cemu && (emu.legacy_data_directory || emu.path_error) && (
+        <div role="alert" style={{ padding: '8px 10px', fontSize: '12px', lineHeight: 1.4 }}>
+          {emu.legacy_data_directory ? t('emulators.cemuLegacy') : t('emulators.cemuPathError')}
+        </div>
+      )}
       <WindowsEmulatorPaths {...props} />
     </ChoiceModal>
   );

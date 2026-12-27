@@ -30,6 +30,9 @@ export function setWizardOpen(v: boolean) { _wizardOpen = v; }
 export type WindowsEmulator = {
   key: string; name: string;
   executable: string; data_directory: string; save_directory?: string;
+  // Standalone Cemu resolves settings.xml independently of its MLC.
+  settings_file?: string; mlc_directory?: string; path_error?: boolean;
+  legacy_data_directory?: string;
   // Keep the raw overrides separate from current detection. Choosing a folder
   // must not pin the current build (or vice versa).
   custom_path: string; custom_data_directory: string;

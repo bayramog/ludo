@@ -24,11 +24,20 @@ const status = {
   }],
 };
 
-async function onPage(path, method, run) {
+const cemuExe = "E:\\Tools\\Cemu\\Cemu.exe";
+const mlc = "F:\\Kayıtlar\\Wii U";
+const cemu = {
+  key: "cemu", name: "Cemu", executable: cemuExe, custom_path: cemuExe,
+  data_directory: "E:\\Tools\\Cemu\\portable", custom_data_directory: "",
+  settings_file: "E:\\Tools\\Cemu\\portable\\settings.xml",
+  mlc_directory: mlc, save_directory: mlc + "\\usr\\save",
+};
+
+async function onPage(path, method, run, emulatorStatus = status) {
   const srv = await startServer({ fixtures: {
     // Start from a clean profile: no Linux install or rollback history.
     get_config: { ...RPC_FIXTURES.get_config, windows: true },
-    get_emulator_status: status,
+    get_emulator_status: emulatorStatus,
     list_emulator_builds: { success: true, builds: [], selected: "" },
   } });
   let browser, r;
@@ -38,7 +47,7 @@ async function onPage(path, method, run) {
     const calls = [];
     await r.page.route("**/api/" + method, (route) => {
       calls.push(route.request().postDataJSON().args);
-      return route.fulfill({ json: { result: status } });
+      return route.fulfill({ json: { result: emulatorStatus } });
     });
     await r.page.evaluate(({ exe, data }) => {
       window.__rommDesktop = { ...window.__rommDesktop,
@@ -83,6 +92,31 @@ describe("Windows emulator paths", { skip }, () => {
       await r.activateText("Ryujinx nightly");
       assert.deepEqual(calls, [["ryujinx", path, data]]);
     }));
+
+  test("Cemu keeps settings in portable and accepts an MLC on a different drive", () =>
+    onPage("/romm-sync-emulators", "set_windows_emulator_paths", async (r, calls) => {
+      await r.activateText("Cemu");
+      const { text } = await r.probe();
+      assert.ok(text.includes(cemu.settings_file));
+      assert.ok(text.includes("MLC · " + mlc));
+      assert.ok(text.includes(cemu.save_directory));
+      assert.match(text, /with -m/);
+      await r.activateText("MLC folder");
+      assert.deepEqual(calls, [["cemu", cemuExe, data]]);
+    }, { ...status, windows_emulators: [cemu] }));
+
+  test("Cemu can clear a legacy data path without treating it as an MLC", () =>
+    onPage("/romm-sync-emulators", "set_windows_emulator_paths", async (r, calls) => {
+      await r.activateText("Cemu");
+      const { text } = await r.probe();
+      assert.ok(text.includes("Previous data folder · " + data));
+      assert.ok(!text.includes("MLC · " + data));
+      assert.deepEqual(calls, []);
+      await r.activateText("MLC folder · Automatic");
+      assert.deepEqual(calls, [["cemu", cemuExe, ""]]);
+    }, { ...status, windows_emulators: [
+      { ...cemu, mlc_directory: "", save_directory: "", path_error: true, legacy_data_directory: data },
+    ] }));
 
   test("RetroArch portable results go through library settings", () =>
     onPage("/romm-sync-settings", "set_library_paths", async (r, calls) => {

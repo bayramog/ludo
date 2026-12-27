@@ -44,6 +44,7 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
+IS_WINDOWS = os.name == 'nt'
 FLATPAK_ID = 'info.cemu.Cemu'
 # RetroArch's Cemu core, and the folder it keeps its files in.
 CORE = 'cemu'
@@ -67,6 +68,8 @@ class CemuAccountsError(Exception):
 class Install:
     config_dir: Path
     data_dir: Path
+    mlc_override: Path = None
+    persistent_id: int = None
 
     @property
     def settings_file(self):
@@ -74,16 +77,19 @@ class Install:
 
     @property
     def mlc(self):
+        if self.mlc_override is not None:
+            return self.mlc_override
+        if IS_WINDOWS:
+            return self.data_dir / 'mlc01'
         custom = _settings_value(self.settings_file, ('mlc_path',))
         return Path(custom).expanduser() if custom else self.data_dir / 'mlc01'
 
 
-def install_for(executable):
+def install_for(executable, settings=None):
     """The install a Cemu executable uses: 'flatpak:<id>', an AppImage, or a binary."""
-    if os.name == 'nt':
-        from . import windows_emulators
-        root = windows_emulators.data_dir('cemu', executable)
-        return Install(root, root)
+    if IS_WINDOWS:
+        from . import windows_cemu
+        return windows_cemu.install_for(executable, settings)
     home = Path.home()
     executable = str(executable or '')
     if executable.startswith('flatpak:'):
@@ -110,6 +116,11 @@ def core_install(save_dir):
 def core_account(inst, option=''):
     """The account the core plays as: its ``cemu_account`` option, a hex id,
     when that account exists, else the one every new console starts with."""
+    if IS_WINDOWS:
+        from . import windows_cemu
+        if option and not _HEX8.fullmatch(option):
+            raise ValueError('Invalid Cemu core account option.')
+        return windows_cemu.account(inst, int(option, 16) if option else MIN_ACCOUNT)
     listed = accounts(inst.mlc)
     pid = int(option, 16) if _HEX8.match(option or '') else MIN_ACCOUNT
     return pid if pid in listed else active_account(inst)
@@ -117,6 +128,12 @@ def core_account(inst, option=''):
 
 def installs(executable=None):
     """Installs with an mlc folder on disk, the one ``executable`` runs first."""
+    if IS_WINDOWS:
+        try:
+            inst = install_for(executable)
+            return [inst] if inst.mlc.is_dir() else []
+        except (OSError, ValueError):
+            return []
     found = []
     candidates = [install_for(executable)] if executable else []
     candidates += [install_for(f'flatpak:{FLATPAK_ID}'), install_for('')]
@@ -176,7 +193,11 @@ def accounts(mlc):
     out = {}
     try:
         entries = list(_act_dir(mlc).iterdir())
+    except FileNotFoundError:
+        return out
     except OSError:
+        if IS_WINDOWS:
+            raise
         return out
     for entry in entries:
         if not (entry.is_dir() and _HEX8.match(entry.name)):
@@ -187,9 +208,18 @@ def accounts(mlc):
         try:
             text = (entry / 'account.dat').read_text('utf-8', errors='replace')
         except OSError:
+            if IS_WINDOWS:
+                raise ValueError('Cannot read the Cemu account file.')
             continue
         fields = dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
         name = fields.get('MiiName', '')
+        if IS_WINDOWS:
+            # An existing unreadable account is not a clean install. In
+            # particular, never replace its account.dat with a new default.
+            if (fields.get('PersistentId', '').lower() != entry.name.lower()
+                    or not re.fullmatch('[0-9a-fA-F]{44}', name) or name[:4] == '0000'
+                    or not re.fullmatch('[0-9a-fA-F]{192}', fields.get('MiiData', ''))):
+                raise ValueError('Check the Cemu account in the selected MLC.')
         # Cemu's own validity rules (Account::ParseFile and CheckValid).
         if len(name) != 44 or len(fields.get('MiiData', '')) != 192 or not int(name[:4] or '0', 16):
             continue
@@ -199,6 +229,9 @@ def accounts(mlc):
 
 def active_account(inst):
     """The account Cemu plays as when launched without -a."""
+    if IS_WINDOWS:
+        from . import windows_cemu
+        return windows_cemu.account(inst, inst.persistent_id)
     listed = accounts(inst.mlc)
     value = _settings_value(inst.settings_file, ('Account', 'PersistentId'))
     try:

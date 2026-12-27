@@ -60,7 +60,10 @@ export function WindowsBuildChoices({ emuKey, current, builds = [], onPick }: {
 export function WindowsEmulatorPaths({ emu, builds, onSaved, closeModal }: WindowsPathProps) {
   // Save readers with no launch entry don't have a preloaded build list.
   const [extra, setExtra] = useState<EmulatorBuild[]>([]);
+  const cemu = emu.key === 'cemu';
+  const folderLabel = cemu ? t('emulators.cemuMlc') : t('emulators.dataFolder');
   const data = emu.key === 'eden' ? '' : emu.custom_data_directory;
+  const folder = cemu ? emu.mlc_directory || data : emu.data_directory;
   useEffect(() => {
     if (builds) return;
     let active = true;
@@ -75,7 +78,11 @@ export function WindowsEmulatorPaths({ emu, builds, onSaved, closeModal }: Windo
       const result = await setWindowsEmulatorPaths(emu.key, exe, data);
       if (!result?.success) {
         if (result?.status === 'running') {
-          toaster.toast({ title: t('emulators.switchRunning'), body: t('emulators.switchRunningBody') });
+          toaster.toast(cemu
+            ? { title: emu.name, body: t('emulators.cemuRunning') }
+            : { title: t('emulators.switchRunning'), body: t('emulators.switchRunningBody') });
+        } else if (cemu && result?.status === 'cemu-mlc') {
+          toaster.toast({ title: emu.name, body: t('emulators.cemuMlcError') });
         } else {
           toaster.toast({ title: emu.name, body: result?.status === 'eden-root'
             ? t('emulators.edenData') : result?.message || t('folders.couldNotUpdate') });
@@ -91,7 +98,7 @@ export function WindowsEmulatorPaths({ emu, builds, onSaved, closeModal }: Windo
     try {
       const picked = await openFilePicker(
         file ? FileSelectionType.FILE : FileSelectionType.FOLDER,
-        (file ? emu.executable : emu.data_directory) || '', file, !file);
+        (file ? emu.executable : folder) || '', file, !file);
       if (picked?.realpath) onSave(
         file ? picked.realpath : emu.custom_path,
         file ? data : picked.realpath);
@@ -109,11 +116,11 @@ export function WindowsEmulatorPaths({ emu, builds, onSaved, closeModal }: Windo
           onSelect={() => save('', data)} />
       )}
       {emu.key === 'eden' ? <div>{t('emulators.edenData')}</div> : (
-        <UserMenuRow icon={<FaFolderOpen size={14} />} label={t('emulators.dataFolder')}
+        <UserMenuRow icon={<FaFolderOpen size={14} />} label={folderLabel}
           onSelect={() => void choose(false)} />
       )}
-      {emu.custom_data_directory && (
-        <UserMenuRow icon={<FaSync size={14} />} label={`${t('emulators.dataFolder')} · ${t('emulators.automatic')}`}
+      {(emu.custom_data_directory || emu.legacy_data_directory) && (
+        <UserMenuRow icon={<FaSync size={14} />} label={`${folderLabel} · ${t('emulators.automatic')}`}
           onSelect={() => save(emu.custom_path, '')} />
       )}
     </>

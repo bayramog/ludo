@@ -154,9 +154,9 @@ def executable(key, spec, settings=None):
         try:
             return str(validate_executable(custom))
         except (OSError, ValueError):
-            # A detached portable Switch build may have its own user and NAND.
+            # A detached portable console may have its own user and saves.
             # Keep the pin until the drive returns or the user chooses again.
-            if key in switch_emulators.KEYS:
+            if key == 'cemu' or key in switch_emulators.KEYS:
                 return ''
     first = ''
     for exe in candidates(key, spec):
@@ -169,7 +169,7 @@ def executable(key, spec, settings=None):
 def data_dir(key, exe, settings=None):
     """Where Ludo should look. Never create a save directory during discovery."""
     custom = switch_emulators.setting(f'{key}_data_dir', settings)
-    if custom:
+    if custom and key != 'cemu':
         return Path(custom).expanduser()
     home = Path.home()
     roaming = _folder('APPDATA', home / 'AppData' / 'Roaming')
@@ -192,6 +192,30 @@ def data_dir(key, exe, settings=None):
                       'xemu': 'xemu/xemu'}.get(key, key)
 
 
+def pids(key, settings=None):
+    """Recognise normal builds, forks and an explicitly selected, renamed exe."""
+    import psutil
+    from pathlib import PureWindowsPath
+
+    if key == 'retroarch':
+        source = settings if settings is not None else switch_emulators._shared_settings()
+        selected = source.get('RetroArch', 'custom_path', '') if source else ''
+        spec = RETROARCH
+    else:
+        selected = switch_emulators.setting(f'{key}_path', settings)
+        spec = specs()[key]
+    names = {f'{stem}.exe'.casefold() for stem in spec['binaries']}
+    pinned = PureWindowsPath(selected) if selected else None
+    result = []
+    for proc in psutil.process_iter(['pid', 'name', 'exe']):
+        info = proc.info
+        name = (info['name'] or '').casefold()
+        path = info['exe']
+        if name in names or (pinned and path and PureWindowsPath(path) == pinned):
+            result.append(info['pid'])
+    return result
+
+
 def status(settings):
     rows = []
     for key, spec in specs().items():
@@ -200,7 +224,10 @@ def status(settings):
                      'data_directory': str(data_dir(key, exe, settings)),
                      'custom_path': switch_emulators.setting(f'{key}_path', settings),
                      'custom_data_directory': switch_emulators.setting(f'{key}_data_dir', settings)})
-        if exe and key in switch_emulators.KEYS:
+        if key == 'cemu':
+            from . import windows_cemu
+            windows_cemu.status(rows[-1], settings)
+        elif exe and key in switch_emulators.KEYS:
             from . import eden_config, ryujinx, windows_switch
             data = Path(rows[-1]['data_directory'])
             try:

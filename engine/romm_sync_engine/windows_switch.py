@@ -1,7 +1,7 @@
 """Windows Switch process guards for launches, profile changes and restores."""
 
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 
 from . import switch_emulators
 
@@ -86,21 +86,8 @@ def launch_args(key, executable, settings):
 
 
 def pids(key):
-    """Recognise normal builds, forks and an explicitly selected, renamed exe."""
-    import psutil
-    from .sync_core import STANDALONE_EMULATORS
-
-    names = {f'{stem}.exe'.casefold() for stem in STANDALONE_EMULATORS[key]['binaries']}
-    selected = switch_emulators.setting(f'{key}_path')
-    pinned = PureWindowsPath(selected) if selected else None
-    result = []
-    for proc in psutil.process_iter(['pid', 'name', 'exe']):
-        info = proc.info
-        name = (info['name'] or '').casefold()
-        path = info['exe']
-        if name in names or (pinned and path and PureWindowsPath(path) == pinned):
-            result.append(info['pid'])
-    return result
+    from . import windows_emulators
+    return windows_emulators.pids(key)
 
 
 def request_close(pids):

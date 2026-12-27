@@ -10301,9 +10301,11 @@ class RetroArchInterface:
             key = switch_emulators.active(self.settings)
             spec = STANDALONE_EMULATORS[key]
         exe = find_standalone_executable(key, spec, self.settings)
-        if key == 'cemu' and (self.wiiu_on_core(exe)
-                              or (not exe and self.core_download_support()['available'])):
-            return {}
+        if key == 'cemu':
+            missing_pin = IS_WINDOWS and switch_emulators.setting('cemu_path', self.settings)
+            if self.wiiu_on_core(exe) or (not exe and not missing_pin
+                                          and self.core_download_support()['available']):
+                return {}
         return {'key': key, 'name': spec['name'], 'executable': exe,
                 'installed': bool(exe)}
 
@@ -10319,6 +10321,9 @@ class RetroArchInterface:
             return False
         if any(self.get_core_override(slug) == cemu_saves.CORE for slug in WIIU_SLUGS):
             return True
+        if IS_WINDOWS and switch_emulators.setting('cemu_path', self.settings):
+            # A disconnected drive must not switch the player's MLC to the core.
+            return False
         if executable is None:
             executable = find_standalone_executable(
                 'cemu', STANDALONE_EMULATORS['cemu'], self.settings)
@@ -10559,7 +10564,11 @@ class RetroArchInterface:
             except Exception as e:
                 logging.warning(f"Ryujinx updates/DLC not refreshed: {e}")
         elif key == 'cemu':
-            args = self._cemu_account_args(executable) + args
+            if IS_WINDOWS:
+                from . import windows_cemu
+                args = windows_cemu.launch_args(executable, self.settings) + args
+            else:
+                args = self._cemu_account_args(executable) + args
         elif key == 'xenia':
             args = xenia.launch_args(xenia.data_dir(executable)) + args
         if spec.get('prelaunch') == 'cemu_audio_repair':
@@ -10731,7 +10740,7 @@ class RetroArchInterface:
                         rom_path, key, STANDALONE_EMULATORS[key],
                         standalone['executable']), None
                 except (OSError, ValueError) as exc:
-                    if not IS_WINDOWS or key not in switch_emulators.KEYS:
+                    if not IS_WINDOWS or (key != 'cemu' and key not in switch_emulators.KEYS):
                         raise
                     return None, str(exc)
 
@@ -10768,6 +10777,13 @@ class RetroArchInterface:
             return None, f"Core not found: {core_name}"
 
         core_path = available_cores[core_name]
+        if IS_WINDOWS and core_name == cemu_saves.CORE:
+            from . import windows_cemu
+            try:
+                if not windows_cemu.core_target(self, Path(rom_path), create=True):
+                    return None, 'Choose a RetroArch save folder before playing Wii U games.'
+            except (OSError, ValueError) as exc:
+                return None, str(exc)
         if core_name == xbox_saves.HAKUX_CORE:
             err = self._hakux_blocker()
             if err:
@@ -11804,6 +11820,9 @@ class RetroArchInterface:
         calling a method that does not exist here — every OSD message waited,
         logged an AttributeError twice a second, and was dropped.
         """
+        if IS_WINDOWS:
+            from . import windows_emulators
+            return bool(windows_emulators.pids('retroarch', self.settings))
         try:
             import psutil
         except ImportError:
@@ -15560,6 +15579,9 @@ class AutoSyncManager:
 
     def is_retroarch_running(self):
         """Check if RetroArch process is actually running (not just flatpak containers)"""
+        if IS_WINDOWS:
+            from . import windows_emulators
+            return bool(windows_emulators.pids('retroarch', self.settings))
         try:
             import psutil
             current_pid = os.getpid()  # Exclude our own process
@@ -18350,7 +18372,10 @@ class AutoSyncManager:
             if not title or not self.retroarch.wiiu_on_core():
                 return []
             rom_id = self._save_rom_id(rom_id)
-            inst, pid = self._cemu_target(create=True, rom_id=rom_id)
+            target = self._cemu_target(create=True, rom_id=rom_id)
+            if not target:
+                return []
+            inst, pid = target
             own = cemu_saves.unit(inst.mlc, title, pid)
             if title in cemu_saves.units(inst.mlc, pid):
                 return []
@@ -18688,7 +18713,7 @@ class AutoSyncManager:
         ra = getattr(self, 'retroarch', None)
         return bool(ra) and ra.wiiu_on_core()
 
-    def _cemu_target(self, create=False, rom_id=None):
+    def _cemu_target(self, create=False, rom_id=None, *, recheck=False):
         """(install, account id) whose Wii U saves this profile syncs, or None.
 
         On RetroArch's Cemu core both are ``rom_id``'s own (see
@@ -18700,6 +18725,21 @@ class AutoSyncManager:
         (see profiles.cemu_account), or Cemu's active one without profiles.
         """
         from . import profiles
+        if IS_WINDOWS:
+            from . import windows_cemu
+            try:
+                if self._wiiu_on_core():
+                    game = self._game_for_rom(rom_id) or {}
+                    version = (game.get('_variant_downloads') or {}).get(str(rom_id)) or {}
+                    local = version.get('local_path') or game.get('local_path')
+                    rom = resolve_wiiu_rom(local)[0] if local else None
+                    return windows_cemu.core_target(self.retroarch, rom, create or recheck)
+                exe = find_standalone_executable('cemu', STANDALONE_EMULATORS['cemu'],
+                                                 self.settings)
+                return windows_cemu.target(exe, self.settings, create, recheck) if exe else None
+            except (OSError, ValueError) as exc:
+                logging.warning("Wii U saves not synced: %s", exc)
+                return None
         if self._wiiu_on_core():
             inst = self._wiiu_core_install(rom_id)
             if not inst or not (create or inst.mlc.is_dir()):
@@ -18851,6 +18891,12 @@ class AutoSyncManager:
             if not title_id:
                 raise ValueError('no title id for it')
             pack_hash = RomMClient.compute_content_hash(staged)
+            if IS_WINDOWS:
+                # A download can outlive the selected drive, profile or game
+                # session. Do not allocate an account in a new MLC on recheck.
+                if (self._wiiu_busy()
+                        or self._cemu_target(rom_id=rom_id, recheck=True) != target):
+                    raise ValueError('The Wii U save target changed during download')
             parts = cemu_saves.restore(staged, inst.mlc, title_id, pid,
                                        cemu_saves.backup_dir_for(cache_dir()))
         except (ValueError, OSError, _zipfile.BadZipFile) as e:

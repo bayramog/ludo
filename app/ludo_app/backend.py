@@ -5041,6 +5041,14 @@ class LudoBackend:
                     ('Download', 'state_directory', state_directory),
                     ('RetroArch', 'config_directory', config_directory),
                 )
+                # A running Cemu core still owns the old RetroArch save root.
+                # Validate the batch before changing any of its directories.
+                rebind = any(value is not None and (group == 'RetroArch' or key == 'save_directory')
+                             and self._settings.get(group, key, '') != value.strip()
+                             for group, key, value in fields)
+                if rebind and await asyncio.to_thread(windows_emulators.pids, 'retroarch', self._settings):
+                    return {'success': False, 'status': 'running',
+                            'message': 'Close RetroArch before changing its paths.'}
                 for group, key, value in fields:
                     if value and value.strip():
                         if key == 'custom_path' and group == 'RetroArch':
@@ -6377,6 +6385,10 @@ class LudoBackend:
             ra = self._retroarch
             if not ra:
                 return {'success': False, 'message': 'RetroArch interface unavailable'}
+            if (sys.platform == 'win32' and slug in WIIU_SLUGS
+                    and await asyncio.to_thread(self._windows_wiiu_busy)):
+                return {'success': False, 'status': 'running',
+                        'message': 'Close Cemu and RetroArch before switching Wii U emulators.'}
             ra.set_core_override(slug, core or '')
             # Recompute so the UI reflects the new source/resolved core.
             label = slug
@@ -10740,8 +10752,13 @@ class LudoBackend:
         except (OSError, ValueError):
             return {'success': False, 'builds': []}
 
+    def _windows_wiiu_busy(self):
+        # Also guard switching from the standalone to the core and vice versa.
+        return (emulator_saves.cemu_is_running()
+                or bool(windows_emulators.pids('retroarch', self._settings)))
+
     async def set_windows_emulator_paths(self, key: str, executable: str, data_directory: str):
-        """Pin an installation and its existing data folder, or clear either override."""
+        """Pin a build and its data folder (the MLC itself for Cemu), or reset."""
         if sys.platform != 'win32' or key not in windows_emulators.specs():
             return {'success': False, 'message': 'Unknown emulator'}
         if not self._settings:
@@ -10758,8 +10775,14 @@ class LudoBackend:
                     raise ValueError('Choose an existing emulator data directory.')
                 data = str(folder)
             changes = {f'{key}_path': exe, f'{key}_data_dir': data}
+            if key == 'cemu':
+                # Cemu reads settings.xml from its own root. Only the MLC
+                # can be changed. Retire W3's old folder on an explicit edit.
+                changes.update(cemu_data_dir='', cemu_mlc_dir=data)
             if all(self._settings.get('Emulators', k, '') == v for k, v in changes.items()):
                 return {'success': True}
+            if key == 'cemu' and await asyncio.to_thread(self._windows_wiiu_busy):
+                return {'success': False, 'status': 'running'}
             if key in switch_emulators.KEYS:
                 if await asyncio.to_thread(lambda: emulator_saves.eden_is_running()
                                            or emulator_saves.ryujinx_is_running()):
@@ -10783,6 +10806,8 @@ class LudoBackend:
             return {'success': True}
         except Exception as e:
             logging.warning("could not change %s installation: %s", key, e)
+            if key == 'cemu' and isinstance(e, ValueError) and data_directory:
+                return {'success': False, 'status': 'cemu-mlc', 'message': str(e)}
             return {'success': False, 'message': str(e)}
 
     async def list_emulator_builds(self, key='eden'):
@@ -10862,8 +10887,9 @@ class LudoBackend:
             if not self._settings:
                 return {'success': False, 'message': 'Settings unavailable'}
             if sys.platform == 'win32':
+                option = 'cemu_mlc_dir' if key == 'cemu' else f'{key}_data_dir'
                 return await self.set_windows_emulator_paths(
-                    key, path or '', self._settings.get('Emulators', f'{key}_data_dir', ''))
+                    key, path or '', self._settings.get('Emulators', option, ''))
             self._settings.set('Emulators', f'{key}_path', str(path or ''))
             logging.info(f"{key} build set to {path or 'automatic'}")
             return {'success': True}
