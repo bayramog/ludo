@@ -173,6 +173,7 @@ def test_ryujinx_first_save_hint_is_read_only(desktop, tmp_path, monkeypatch):
     monkeypatch.setattr(desktop, '_switch_identity', lambda *args: {'base_id': 'abcd'})
     monkeypatch.setattr(backend.ryujinx, 'data_dir', lambda settings: tmp_path)
     monkeypatch.setattr(profiles, 'ryujinx_user', lambda create: None if not create else pytest.fail())
+    assert desktop._ryujinx_save_pending({})
     monkeypatch.setattr(backend.ryujinx, 'current_user', lambda base: 'user')
     assert desktop._ryujinx_save_pending({})
     assert not list(tmp_path.iterdir())

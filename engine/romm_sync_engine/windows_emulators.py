@@ -133,8 +133,13 @@ def _build_rows(spec, found, auto=None):
              'kind': 'path', 'current': exe == auto} for exe in found]
 
 
+# RetroArch has its own settings and launch path. Share the search without
+# registering it as a standalone emulator or routing it through that picker.
+RETROARCH = {'name': 'RetroArch', 'binaries': ('retroarch',)}
+
+
 def scan_portable(key, root):
-    spec = specs().get(key)
+    spec = RETROARCH if key == 'retroarch' else specs().get(key)
     if not spec or not spec.get('binaries'):
         raise ValueError('Unknown Windows emulator.')
     paths, truncated, skipped = windows_portable.scan(root, spec['binaries'])

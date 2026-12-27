@@ -10732,7 +10732,7 @@ class LudoBackend:
     async def scan_windows_emulators(self, key: str, root: str):
         """Search only the local folder the user picked, off the RPC loop.
         A match is a suggestion, never a change of the active emulator."""
-        if sys.platform != 'win32' or key not in windows_emulators.specs():
+        if sys.platform != 'win32':
             return {'success': False, 'builds': []}
         try:
             result = await asyncio.to_thread(windows_emulators.scan_portable, key, root)
@@ -13867,7 +13867,9 @@ class LudoBackend:
             user = profiles.ryujinx_user(create=False)
             uid = user.get('user_id') if user else ryujinx.current_user(base)
             if not uid:
-                return False
+                # A fresh portable folder may predate even Profiles.json.
+                # An existing but ambiguous profile is a different problem.
+                return not (base / 'system' / 'Profiles.json').exists()
             return info['base_id'].upper() not in ryujinx.save_parts(base, uid)
         except Exception as e:
             logging.debug("Ryujinx save allocation check failed: %s", e)

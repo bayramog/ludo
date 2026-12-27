@@ -12,24 +12,12 @@ export type WindowsPathProps = {
   onSaved: () => void; closeModal?: () => void;
 };
 
-// Eden picks its own data root based on the selected executable. Other
-// builds can keep an independently selected data folder.
-export function WindowsEmulatorPaths({ emu, builds, onSaved, closeModal }: WindowsPathProps) {
-  // Save readers with no launch entry don't have a preloaded build list.
-  const [extra, setExtra] = useState<EmulatorBuild[]>([]);
+export function WindowsBuildChoices({ emuKey, current, builds = [], onPick }: {
+  emuKey: string; current: string; builds?: EmulatorBuild[]; onPick: (path: string) => void;
+}) {
   const [matches, setMatches] = useState<EmulatorBuild[]>([]);
   const [notice, setNotice] = useState('');
   const [scanning, setScanning] = useState(false);
-  const data = emu.key === 'eden' ? '' : emu.custom_data_directory;
-  useEffect(() => {
-    if (builds) return;
-    let active = true;
-    listEmulatorBuilds(emu.key).then((r) => {
-      if (active && r?.success) setExtra(r.builds || []);
-    }).catch(() => { /* manual selection still works */ });
-    return () => { active = false; };
-  }, [emu.key, builds]);
-
   const scan = async () => {
     if (scanning) return;
     setScanning(true);
@@ -38,7 +26,7 @@ export function WindowsEmulatorPaths({ emu, builds, onSaved, closeModal }: Windo
       if (!picked?.realpath) return;
       setMatches([]);
       setNotice('');
-      const result = await scanWindowsEmulators(emu.key, picked.realpath);
+      const result = await scanWindowsEmulators(emuKey, picked.realpath);
       if (!result?.success) {
         setNotice(t('emulators.scanFailed'));
         return;
@@ -50,9 +38,38 @@ export function WindowsEmulatorPaths({ emu, builds, onSaved, closeModal }: Windo
     finally { setScanning(false); }
   };
   const choices = new Map<string, EmulatorBuild>();
-  for (const item of [...matches, ...(builds || extra)]) {
+  for (const item of [...matches, ...builds]) {
     choices.set(item.path.toLowerCase(), item);
   }
+  return (
+    <>
+      <UserMenuRow icon={<FaFolderOpen size={14} />} label={t('emulators.scanFolder')}
+        onSelect={() => void scan()} />
+      {(scanning || notice) && <div role="status">{scanning ? t('emulators.scanningFolder') : notice}</div>}
+      {Array.from(choices.values()).map((b) => (
+        <UserMenuRow key={b.path}
+          icon={current.toLowerCase() === b.path.toLowerCase() ? <FaCheck size={14} /> : <FaGamepad size={14} />}
+          label={b.label} onSelect={() => onPick(b.path)} />
+      ))}
+    </>
+  );
+}
+
+// Eden picks its own data root based on the selected executable. Other
+// builds can keep an independently selected data folder.
+export function WindowsEmulatorPaths({ emu, builds, onSaved, closeModal }: WindowsPathProps) {
+  // Save readers with no launch entry don't have a preloaded build list.
+  const [extra, setExtra] = useState<EmulatorBuild[]>([]);
+  const data = emu.key === 'eden' ? '' : emu.custom_data_directory;
+  useEffect(() => {
+    if (builds) return;
+    let active = true;
+    listEmulatorBuilds(emu.key).then((r) => {
+      if (active && r?.success) setExtra(r.builds || []);
+    }).catch(() => { /* manual selection still works */ });
+    return () => { active = false; };
+  }, [emu.key, builds]);
+
   const onSave = async (exe: string, data: string) => {
     try {
       const result = await setWindowsEmulatorPaths(emu.key, exe, data);
@@ -85,18 +102,12 @@ export function WindowsEmulatorPaths({ emu, builds, onSaved, closeModal }: Windo
     <>
       <UserMenuRow icon={<FaGamepad size={14} />} label={t('emulators.chooseExe')}
         onSelect={() => void choose(true)} />
-      <UserMenuRow icon={<FaFolderOpen size={14} />} label={t('emulators.scanFolder')}
-        onSelect={() => void scan()} />
-      {(scanning || notice) && <div role="status">{scanning ? t('emulators.scanningFolder') : notice}</div>}
+      <WindowsBuildChoices emuKey={emu.key} current={emu.executable} builds={builds || extra}
+        onPick={(path) => save(path, data)} />
       {emu.custom_path && (
         <UserMenuRow icon={<FaSync size={14} />} label={`${t('folders.emulatorPath')} · ${t('emulators.automatic')}`}
           onSelect={() => save('', data)} />
       )}
-      {Array.from(choices.values()).map((b) => (
-        <UserMenuRow key={b.path}
-          icon={emu.executable === b.path ? <FaCheck size={14} /> : <FaGamepad size={14} />}
-          label={b.label} onSelect={() => save(b.path, data)} />
-      ))}
       {emu.key === 'eden' ? <div>{t('emulators.edenData')}</div> : (
         <UserMenuRow icon={<FaFolderOpen size={14} />} label={t('emulators.dataFolder')}
           onSelect={() => void choose(false)} />

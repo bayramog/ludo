@@ -1,26 +1,30 @@
 """Windows RetroArch paths, shared by detection, launch and the core downloader."""
 
 import os
-import shutil
 from pathlib import Path
+
+from . import windows_emulators, windows_portable
 
 
 def executable(override=''):
-    """Prefer the selected binary, then the per-user install and Steam."""
+    """Prefer the pinned copy, installed builds and Steam before portable ones."""
     if override:
         path = Path(override)
-        if path.is_file() and path.suffix.lower() == '.exe':
-            return str(path)
-    local = Path(os.environ.get('LOCALAPPDATA') or Path.home() / 'AppData/Local')
-    programs = Path(os.environ.get('ProgramFiles') or r'C:\Program Files')
-    x86 = Path(os.environ.get('ProgramFiles(x86)') or r'C:\Program Files (x86)')
-    for root in (local / 'Programs/RetroArch', local / 'RetroArch', programs / 'RetroArch',
-                 x86 / 'RetroArch', Path(r'C:\RetroArch-Win64'),
-                 x86 / 'Steam/steamapps/common/RetroArch'):
+        # A disconnected drive doesn't mean the user chose another library.
+        return str(path) if path.is_file() and path.suffix.lower() == '.exe' else None
+    home = Path.home()
+    local = Path(os.environ.get('LOCALAPPDATA') or home / 'AppData' / 'Local')
+    roots = [local / 'Programs/RetroArch', local / 'RetroArch']
+    for key in ('ProgramFiles', 'ProgramFiles(x86)'):
+        if base := os.environ.get(key):
+            roots.append(Path(base) / 'RetroArch')
+    if steam := os.environ.get('ProgramFiles(x86)'):
+        roots.append(Path(steam) / 'Steam/steamapps/common/RetroArch')
+    for root in roots:
         candidate = root / 'retroarch.exe'
-        if candidate.is_file():
+        if candidate.is_absolute() and windows_portable.regular_file(candidate):
             return str(candidate)
-    return shutil.which('retroarch.exe')
+    return next(windows_emulators.candidates('retroarch', windows_emulators.RETROARCH), None)
 
 
 def roaming_dir():

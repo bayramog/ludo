@@ -84,6 +84,27 @@ describe("Windows emulator paths", { skip }, () => {
       assert.deepEqual(calls, [["ryujinx", path, data]]);
     }));
 
+  test("RetroArch portable results go through library settings", () =>
+    onPage("/romm-sync-settings", "set_library_paths", async (r, calls) => {
+      const path = data + "\\RetroArch.exe";
+      const scans = [];
+      await r.page.route("**/api/scan_windows_emulators", (route) => {
+        scans.push(route.request().postDataJSON().args);
+        return route.fulfill({ json: { result: {
+          success: true, builds: [{ path, label: "RetroArch USB" }],
+        } } });
+      });
+      // The general instructions also mention this filename.
+      await r.page.getByText("RetroArch.exe", { exact: true }).click();
+      await r.page.getByText("Search a drive or folder", { exact: false }).first().waitFor();
+      await r.activateText("Search a drive or folder");
+      await r.page.getByText("RetroArch USB").first().waitFor();
+      assert.deepEqual(scans, [["retroarch", data]]);
+      assert.deepEqual(calls, []);
+      await r.activateText("RetroArch USB");
+      assert.deepEqual(calls, [[null, null, null, path, null, null, null]]);
+    }));
+
   test("save states have a separate folder and manual updates replace the Linux updater", () =>
     onPage("/romm-sync-settings", "set_library_paths", async (r, calls) => {
       const { text } = await r.probe();

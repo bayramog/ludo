@@ -32,6 +32,9 @@ def check_drives():
 
 def check(root):
     disk, usb = root / 'D', root / 'E'
+    from romm_sync_engine import windows_retroarch
+    portable_ra = touch(disk / 'RetroArch-Win64/retroarch.exe')
+    hidden_ra = touch(usb / 'Arşiv/Arka oda/retroarch.exe')
     installed = touch(root / 'Programs/Eden/eden.exe')
     stable = touch(disk / 'Emulators/Eden/eden.exe')
     nightly = touch(usb / 'Games/Emulators/Eden Nightly/eden.exe')
@@ -48,6 +51,10 @@ def check(root):
     with patch.dict(os.environ, env), patch.object(emulators, '_documents', return_value=root), \
             patch.object(portable, 'local_drives', return_value=(disk, usb)), \
             patch('subprocess.Popen', side_effect=AssertionError('discovery started an exe')):
+        assert windows_retroarch.executable() == str(portable_ra)
+        assert windows_retroarch.executable(str(hidden_ra)) == str(hidden_ra)
+        assert windows_retroarch.executable(str(usb / 'gone.exe')) is None
+        assert [b['path'] for b in emulators.scan_portable('retroarch', usb)['builds']] == [str(hidden_ra)]
         eden = emulators.builds('eden', specs['eden'])
         assert [b['path'] for b in eden] == list(map(str, (installed, stable, nightly)))
         assert [b['current'] for b in eden] == [True, False, False]

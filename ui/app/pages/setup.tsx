@@ -1,3 +1,4 @@
+import { WindowsBuildChoices } from "./windowsEmulatorPaths";
 import { NAV_ENTER_FIRST } from "../scrub";
 import { cloneElement, useEffect, useRef, useState } from "react";
 import { finishOnboarding, getConfig, getProfiles, getRommLogo, getSteamTileStatus, pairDevice, repairEmulatorPaths, saveConfig, setDeviceNameRpc, setLibraryPaths, setSteamTile, testRommConnection } from "../rpc";
@@ -155,6 +156,7 @@ export function FoldersSection() {
         // Already default when nothing is configured, or when what IS configured
         // is exactly what we would have chosen anyway.
         isDefault={!configured || configured === def}
+        onBuild={status.windows && kind === 'exe' ? (path) => void write('exe', path) : undefined}
         onChoose={() => void pick(kind, inUse)}
         onReset={() => void write(kind, def)} />
     );
@@ -286,10 +288,10 @@ export function FoldersSection() {
 // rather than jumping straight into the picker: choosing a folder is only half
 // of what people want to do with one, and "back to the default" needs to say
 // what the default IS before you commit to it.
-function FolderActionsModal({ label, current, def, file, isDefault, onChoose, onReset, closeModal }:
+function FolderActionsModal({ label, current, def, file, isDefault, onChoose, onBuild, onReset, closeModal }:
   {
     label: string; current: string; def: string; file?: boolean; isDefault: boolean;
-    onChoose: () => void; onReset: () => void; closeModal?: () => void;
+    onChoose: () => void; onBuild?: (path: string) => void; onReset: () => void; closeModal?: () => void;
   }) {
   const panelRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -337,6 +339,8 @@ function FolderActionsModal({ label, current, def, file, isDefault, onChoose, on
           <div style={{ height: '1px', background: V2.border, margin: '0 4px 4px' }} />
           <UserMenuRow icon={<FaBoxOpen size={14} />} label={file ? t('emulators.chooseExe') : t('folders.chooseFolder')}
             onSelect={() => act(onChoose)} />
+          {onBuild && <WindowsBuildChoices emuKey="retroarch" current={current}
+            onPick={(path) => act(() => onBuild(path))} />}
           {/* Only when it would actually change something — a reset that is a
               no-op is noise, and worse, it implies the current value is wrong. */}
           {!isDefault && (
