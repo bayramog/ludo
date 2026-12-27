@@ -77,6 +77,7 @@ describe("bounded built game grids", { skip: !playwright ? "playwright unavailab
       await r.page.keyboard.press("ArrowDown");
       await r.page.waitForTimeout(60);
       assert.equal(await focused(r.page), GAMES[columns + 1 + resizedColumns].name);
+      await settleGridScroll(r.page);
       assert.ok(await r.page.evaluate(() => {
         const rect = document.activeElement.getBoundingClientRect();
         return rect.top >= 0 && rect.bottom <= innerHeight;
