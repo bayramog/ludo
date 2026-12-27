@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { activeSwitchEmulator, useEmulatorStatus } from "../emulator";
 import { t } from "../i18n";
-import { downloadBios, getBiosInventory, getSwitchAddonMode, setSwitchAddonMode, switchFirmwareStatus } from "../rpc";
+import { BiosChange, checkBiosSync, downloadBios, getBiosInventory, syncBios, getSwitchAddonMode, setSwitchAddonMode, switchFirmwareStatus } from "../rpc";
 import { Focusable, ModalRoot, showModal } from "@ludo/host";
 import { toaster } from "../toast";
 import { V2_FOCUS_STYLE, v2Page } from "../focus";
 import { libBack } from "../nav";
 import { GameActionButton, PlatformIcon, UserMenuRow, V2Segment, V2SettingsRow, V2SettingsSection, MODAL_SCRIM_INSET} from "../kit";
-import { FaCheckCircle, FaChevronLeft, FaDownload, FaHistory, FaMicrochip, FaSync, FaTimesCircle, FaChevronRight} from "react-icons/fa";
+import { FaCheckCircle, FaChevronLeft, FaDownload, FaExchangeAlt, FaHistory, FaMicrochip, FaSync, FaTimesCircle, FaTrash, FaChevronRight} from "react-icons/fa";
 import { _forceGamepadFocus } from "../shell";
 import { V2, fmtBytes } from "../theme";
 import { SwitchFirmwareConfirm, fmtFirmwareProgress, installSwitchFirmwareWatched, switchInstallSummary } from "../firmware";
@@ -31,14 +31,16 @@ import { SwitchFirmwareConfirm, fmtFirmwareProgress, installSwitchFirmwareWatche
 // has an HLE fallback and will merely run worse. Shared by the index row and
 // the detail panel so the two never disagree.
 function biosChip(row: any, chevron?: boolean) {
-  const ok = row.missing_count === 0;
-  const color = ok ? V2.success : (row.severity === 'required' ? V2.danger : V2.warning);
+  const changed = row.missing_count === 0 && row.changed_count > 0;
+  const ok = row.missing_count === 0 && !changed;
+  const color = ok ? V2.success : (!changed && row.severity === 'required' ? V2.danger : V2.warning);
   return (
     <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
       <span style={{
         fontSize: '10px', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em',
         color, border: `1px solid ${color}`, borderRadius: V2.radiusChip, padding: '1px 6px',
       }}>{ok ? t('bios.complete')
+            : changed ? t('bios.toSync')
             // Switch names what is missing instead of counting files: the
             // platform has exactly two things worth having, and "2 missing"
             // is a number you must open the panel to decode.
@@ -173,6 +175,33 @@ export function BiosDetailModal({ slug, platformName, seed, onChanged, closeModa
   const [addOnBusy, setAddOnBusy] = useState(false);
   useEffect(() => { const t = setTimeout(() => { if (panelRef.current) _forceGamepadFocus(panelRef.current); }, 60); return () => clearTimeout(t); }, []);
 
+  // What RomM changed since the files were downloaded; null until it answers.
+  const [sync, setSync] = useState<{ checked: boolean; changes: BiosChange[] } | null>(null);
+  const check = async () => {
+    try {
+      const r = await checkBiosSync(slug);
+      setSync({ checked: !!r?.checked, changes: r?.changes || [] });
+      // RomM was asked anew, so the list can differ from the one shown.
+      await load();
+      return r?.changes?.length || 0;
+    } catch { setSync({ checked: false, changes: [] }); }
+    return 0;
+  };
+  useEffect(() => { check().then((n) => { if (n) onChanged?.(); }); }, []);
+
+  const resync = async () => {
+    setBusy(true);
+    try {
+      const r = await syncBios(slug, changes);
+      toaster.toast({ title: 'BIOS', body: r?.success ? t('bios.synced')
+        : r?.failed?.length ? t('bios.syncFailedFor', { names: r.failed.join(', ') }) : t('bios.syncFailed') });
+      await check();
+      onChanged?.();
+    } catch {
+      toaster.toast({ title: 'BIOS', body: t('bios.syncFailed') });
+    } finally { setBusy(false); }
+  };
+
   const load = async () => {
     try {
       const r = await getBiosInventory(false);
@@ -188,7 +217,7 @@ export function BiosDetailModal({ slug, platformName, seed, onChanged, closeModa
   // belongs in Eden's NAND tree, and download_bios would drop it in RetroArch's
   // system directory where Eden never looks — so this platform routes to its
   // own installer. Everything else keeps the original path unchanged.
-  const isSwitch = slug === 'switch' || /nintendo\s*switch/i.test(
+  const isSwitch = slug ? slug === 'switch' : /nintendo\s*switch(?!\s*2)/i.test(
     row?.platform_name || row?.name || platformName || '');
 
   const fetchAll = async () => {
@@ -227,7 +256,7 @@ export function BiosDetailModal({ slug, platformName, seed, onChanged, closeModa
         const r = await downloadBios(slug, '');
         if (!r?.success) toaster.toast({ title: 'BIOS', body: r?.message || t('tile.downloadFailed') });
       }
-      await load();
+      await check();
       if (isSwitch) await loadFirmware();
       onChanged?.();
     } catch {
@@ -258,6 +287,14 @@ export function BiosDetailModal({ slug, platformName, seed, onChanged, closeModa
 
   const files = row?.files || [];
   const missing = row?.missing_count || 0;
+  const changes = sync?.changes || [];
+  const changeOf = (name: string) => changes.find((c) => c.name === name && c.kind !== 'removed');
+  // With none of the files here yet there is nothing to compare: it is a first
+  // download, and says so.
+  const canSync = changes.length > 0 && (files.some((f: any) => f.present) || changes.some((c) => c.kind !== 'added'));
+  const changeNote = (c?: BiosChange) => !c ? ''
+    : '  ·  ' + (c.kind === 'renamed' ? t('bios.renamedFrom', { name: c.old })
+      : c.kind === 'changed' ? t(c.newer ? 'bios.newerOnRomm' : 'bios.changedOnRomm') : t('bios.newOnRomm'));
   // installed_version is deliberately null when Eden's registered/ is empty,
   // so an absent firmware never reads as a version number.
   const fwLine = !isSwitch || !fw ? null
@@ -319,12 +356,25 @@ export function BiosDetailModal({ slug, platformName, seed, onChanged, closeModa
                 <UserMenuRow key={f.name}
                   icon={f.superseded
                     ? <FaHistory size={13} style={{ color: V2.fgFaint }} />
+                    : ['changed', 'renamed'].includes(changeOf(f.name)?.kind || '')
+                      ? <FaExchangeAlt size={13} style={{ color: V2.warning }} />
                     : f.present
                       ? <FaCheckCircle size={13} style={{ color: V2.success }} />
                       : <FaTimesCircle size={13} style={{ color: row.severity === 'required' ? V2.danger : V2.warning }} />}
-                  label={`${f.name}  ·  ${fmtBytes(f.size)}${f.superseded ? `  ·  ${t('bios.superseded')}` : ''}`}
+                  label={`${f.name}  ·  ${fmtBytes(f.size)}${f.superseded ? `  ·  ${t('bios.superseded')}` : ''}${canSync ? changeNote(changeOf(f.name)) : ''}`}
                   disabled onSelect={() => {}} />
               ))}
+              {changes.filter((c) => c.kind === 'removed').map((c) => (
+                <UserMenuRow key={`removed-${c.name}`}
+                  icon={<FaTrash size={12} style={{ color: V2.warning }} />}
+                  label={`${c.name}  ·  ${t('bios.removedOnRomm')}`}
+                  disabled onSelect={() => {}} />
+              ))}
+              {(!sync || !sync.checked) && (
+                <div style={{ padding: '6px 12px 8px', fontSize: '11.5px', color: V2.fgMuted }}>
+                  {sync ? t('bios.syncUnknown') : t('bios.syncChecking')}
+                </div>
+              )}
               {fwLine && (
                 <>
                 <div style={{ height: '1px', background: V2.border, margin: '4px 4px' }} />
@@ -374,12 +424,22 @@ export function BiosDetailModal({ slug, platformName, seed, onChanged, closeModa
                 </div>
                 </>
               )}
+              {canSync && (
+                <>
+                  <div style={{ height: '1px', background: V2.border, margin: '4px 4px' }} />
+                  <UserMenuRow
+                    icon={<FaSync size={13} style={busy ? { animation: 'spin 1s linear infinite' } : undefined} />}
+                    label={busy ? (progress || t('bios.syncing')) : t('bios.resync')}
+                    disabled={busy}
+                    onSelect={() => { if (!busy) (isSwitch ? fetchAll : resync)(); }} />
+                </>
+              )}
               {/* Nothing missing means nothing to say: the ticks above
                   already state it, and a paragraph restating them was the
                   panel's largest element for its least informative case. The
                   divider goes with the row it separates -- without one, it
                   would hang under the last file with nothing below it. */}
-              {missing > 0 && (
+              {missing > 0 && !canSync && (
                 <>
                   <div style={{ height: '1px', background: V2.border, margin: '4px 4px' }} />
                   <UserMenuRow

@@ -35,8 +35,15 @@ The parts worth a careful look, if you're auditing:
   kept beside the new one, one per emulator or core (`previous.py`), to go back
   to; a flatpak is asked for its earlier commit instead. `crashes.py` reads
   systemd's crash records, on the device only, to suggest it.
+- **BIOS files** — `bios_sync.py` renames, replaces and removes files in that
+  same folder, on request, following what RomM has. It goes by the record of
+  what came from RomM (`bios_files.json`), and copies a file that didn't to
+  `replaced_bios/` before replacing it.
 - **Switch keys and firmware** — `prod.keys` / `title.keys` handling in
-  `emulator_saves.py` and `bios_manager.py`.
+  `emulator_saves.py` and `bios_manager.py`. A sync asked for by the user also
+  replaces keys they put there themselves when RomM's open more, and older
+  firmware; both are copied to `replaced_bios/` first (`switch_bios.py`). Eden's
+  firmware goes to the NAND folder set in Eden, which another emulator may share.
 - **The local HTTP backend** — `desktop/backend/server.py` binds a random high
   port on loopback and dispatches `POST /api/<method>` straight to backend
   methods.

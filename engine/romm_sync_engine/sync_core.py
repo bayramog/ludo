@@ -30,7 +30,7 @@ from . import proc_watch
 from .flatpak_updates import progress_in
 from .i18n_msg import Msg, msg_fields
 from .updates import GITHUB_ANSWER_LASTS, ROOM, CheckFailed, UpdateFailed, failure, https_only
-from . import libretro_systems
+from . import bios_sync, libretro_systems
 from . import (cemu_saves, eden_config, emulator_saves, folder_saves, gamecube_saves,
                pcsx2_standalone, play_sessions, ps2_memcard, save_channels,
                save_convert, switch_content,
@@ -19022,17 +19022,21 @@ class AutoSyncManager:
                     or (emulator_saves.ryujinx_active()
                         and emulator_saves.switch_data_dirs()))
 
-    def _sync_switch_keys(self, bios, progress=None):
+    def _sync_switch_keys(self, bios, progress=None, replace_older=False):
         """Fetch independent prod/title keys uploads. Returns {'installed', ...}.
 
         Best-effort by design: a missing or failed key fetch must not abort a
         firmware install that would otherwise succeed. The caller reports the
         combined state, and 'no-keys' is what tells the user the set cannot
         boot -- not an exception from here.
+
+        ``replace_older`` also replaces keys the user put there, when RomM's
+        open more: only ever on request.
         """
         installed = 0
         errors = []
         changed_files = set()
+        unreachable = False
         try:
             entries = bios.find_keys_entries('switch')
         except Exception:
@@ -19048,18 +19052,21 @@ class AutoSyncManager:
                     emulator_saves.key_file_name(entry.get('file_name')) or 'prod.keys']
                 # Reapply a newer selected entry if an older one just changed its files.
                 if (not changed_files.intersection(names)
-                        and emulator_saves.keys_are_current(entry)):
+                        and emulator_saves.keys_are_current(entry)
+                        and not (replace_older and self._better_switch_keys(bios, entry))):
                     continue
                 path = bios.download_firmware_entry(
                     entry, machine_cache_dir() / 'firmware' / entry['file_name'],
                     progress=progress)
                 if not path:
+                    unreachable |= names != ['title.keys']      # those are optional
                     raise ValueError('download failed')
                 if emulator_saves.identify_upload(path) != 'keys':
                     raise ValueError('upload contains no valid key data')
                 files = []
                 written = emulator_saves.install_keys_file(
-                    path, installed_files=files, preserve_manual=True)
+                    path, installed_files=files, preserve_manual=True,
+                    replace_older=replace_older)
                 if written:
                     emulator_saves.write_keys_marker(
                         entry.get('file_name'), entry.get('md5_hash'), files)
@@ -19076,7 +19083,46 @@ class AutoSyncManager:
                               'check the RomM upload and connection, then retry')
         return {'installed': installed,
                 'status': 'failed' if errors else ('installed' if installed else 'up-to-date'),
+                'unreachable': unreachable,
                 'message': '; '.join(errors)}
+
+    @staticmethod
+    def _better_switch_keys(bios, entry):
+        """Would RomM's `entry` improve on keys the user put there? Its content
+        has to be compared: 14 KB, downloaded once."""
+        size = entry.get('file_size_bytes') or 0
+        if not emulator_saves.manual_key_files() or size > emulator_saves.KEYS_MAX_BYTES:
+            return False
+        path = bios.download_firmware_entry(
+            entry, machine_cache_dir() / 'firmware' / entry['file_name'])
+        return bool(path and emulator_saves.better_keys(path))
+
+    def switch_bios_changes(self):
+        """What RomM has newer than the emulator in use, as bios_sync's changes:
+        [{'kind', 'name', 'old', 'size', 'newer'}]. Older or equal is not a
+        change; ``newer`` is False when that can't be told."""
+        bios = getattr(self.retroarch, 'bios_manager', None)
+        if not bios or not self._switch_firmware_ready():
+            return []
+
+        def change(kind, entry, old='', newer=False):
+            return {'kind': kind, 'name': entry.get('file_name') or '', 'old': old or '',
+                    'size': entry.get('file_size_bytes') or 0, 'newer': bool(newer)}
+        found = []
+        entry = bios.find_firmware_entry('switch')
+        newer = entry and emulator_saves.firmware_is_newer(entry)
+        if entry and not emulator_saves.firmware_is_current(entry) and newer is not False:
+            here = (emulator_saves.firmware_status() or {}).get('count')
+            found.append(change(bios_sync.CHANGED if here else bios_sync.ADDED, entry,
+                                emulator_saves.installed_firmware_version() if here else '',
+                                newer))
+        for entry in bios.find_keys_entries('switch'):
+            if not emulator_saves.keys_are_current(entry):
+                missing = emulator_saves.keys_completeness([entry])['missing']
+                found.append(change(bios_sync.ADDED if missing else bios_sync.CHANGED, entry))
+            elif self._better_switch_keys(bios, entry):
+                found.append(change(bios_sync.CHANGED, entry, newer=True))
+        return found
 
     def ensure_switch_keys(self, progress=None):
         """Install prod.keys from RomM when it is missing or out of date.
@@ -19143,7 +19189,8 @@ class AutoSyncManager:
         # same count guard; this makes the label agree with it.
         if not status.get('count'):
             installed_version = None
-        if emulator_saves.firmware_is_current(entry):
+        if (emulator_saves.firmware_is_current(entry)
+                or emulator_saves.firmware_is_newer(entry) is False):
             return {'available': False, 'file_name': entry.get('file_name'),
                     'installed': status.get('count', 0), 'keys_ok': keys_ok,
                     'version': server_version,
@@ -19193,16 +19240,17 @@ class AutoSyncManager:
         if not self._switch_firmware_ready():
             return {'status': 'no-emulator',
                     'message': f'{name} is not installed on this device'}
-        if emulator_saves.ryujinx_active() and emulator_saves.ryujinx_is_running():
-            # Its firmware is swapped as a set, with the old files in use.
+        open_now = emulator_saves.firmware_user_running()
+        if open_now:
+            # The firmware is swapped as a set, with the old files in use.
             return {'status': 'failed',
-                    'message': f'Close {name} before installing firmware'}
+                    'message': f'Close {open_now} before installing firmware'}
 
         # Keys first, and independently. They are ~11 KB against the firmware's
         # ~324 MB, they are uploaded separately because that is how they
         # circulate, and firmware that is already correct on disk must not be
         # re-downloaded merely because the keys beside it are missing.
-        keys_result = self._sync_switch_keys(bios, progress=progress)
+        keys_result = self._sync_switch_keys(bios, progress=progress, replace_older=True)
         key_count = keys_result.get('installed', 0)
         keys_failed = keys_result.get('status') == 'failed'
 
@@ -19223,7 +19271,8 @@ class AutoSyncManager:
         # so re-running the same firmware was always harmless -- but it only
         # discovered that after pulling ~324 MB. Compare the server's md5 to
         # what the last successful install recorded instead.
-        if emulator_saves.firmware_is_current(entry):
+        if (emulator_saves.firmware_is_current(entry)
+                or emulator_saves.firmware_is_newer(entry) is False):
             skipped = (emulator_saves.firmware_status() or {}).get('count', 0)
             if not emulator_saves.switch_keys_present():
                 return {'status': 'no-keys', 'installed': 0, 'skipped': skipped,
@@ -19236,6 +19285,12 @@ class AutoSyncManager:
                     'keys': keys_result.get('installed', 0),
                     'message': (f'Installed {key_count} Switch key file(s); firmware already installed'
                                 if key_count else f"{entry.get('file_name')} is already installed")}
+
+        if keys_result.get('unreachable') and emulator_saves.switch_keys_present() and (
+                emulator_saves.firmware_status() or {}).get('count'):
+            # What is here works. Newer firmware with older keys would not.
+            return {'status': 'failed', 'installed': 0, 'skipped': 0,
+                    'keys': key_count, 'message': keys_result['message']}
 
         archive = bios.download_firmware_entry(
             entry, machine_cache_dir() / 'firmware' / entry['file_name'], progress=progress)
@@ -19251,7 +19306,8 @@ class AutoSyncManager:
             if kind == 'keys':
                 files = []
                 written = emulator_saves.install_keys_file(
-                    archive, installed_files=files, preserve_manual=True)
+                    archive, installed_files=files, preserve_manual=True,
+                    replace_older=True)
                 if written:
                     emulator_saves.write_keys_marker(
                         entry.get('file_name'), entry.get('md5_hash'), files)
@@ -19262,7 +19318,12 @@ class AutoSyncManager:
             return {'status': 'failed', 'keys': key_count,
                     'message': f"{entry.get('file_name')} contains no firmware"}
 
+        open_now = emulator_saves.firmware_user_running()
+        if open_now:        # opened since
+            return {'status': 'failed', 'keys': key_count,
+                    'message': f'Close {open_now} before installing firmware'}
         try:
+            self.log(f"📦 Switch firmware goes to {emulator_saves.switch_firmware_dir(create=True)}")
             result = emulator_saves.install_firmware_zip(archive)
         except Exception as e:
             self.log(f"❌ Firmware install failed: {e}")

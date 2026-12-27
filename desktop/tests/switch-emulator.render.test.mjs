@@ -24,13 +24,13 @@ const status = (active, installed) => ({
 });
 
 describe("Switch emulator choice", { skip: SKIP }, () => {
-  async function onPage(emulators, run) {
-    const srv = await startServer({ fixtures: { ...POPULATED_FIXTURES, get_emulator_status: emulators } });
+  async function onPage(emulators, run, more = {}) {
+    const srv = await startServer({ fixtures: { ...POPULATED_FIXTURES, get_emulator_status: emulators, ...more } });
     const browser = await launchBrowser(playwright);
     let r;
     try {
       r = await openRoute(browser, srv.origin, "/romm-sync-emulators");
-      await run(r);
+      await run(r, srv);
       assert.deepEqual(r.errors, []);
     } finally { await r?.close(); await browser.close(); await srv.close(); }
   }
@@ -59,5 +59,27 @@ describe("Switch emulator choice", { skip: SKIP }, () => {
     await r.pressPad(PAD.OK, { settleMs: 500 });
     assert.deepEqual(picks, [["ryujinx"]]);
     assert.match((await r.probe()).text, /Switch games now open in Ryujinx/);
+  }));
+
+  test("the one picked lacks RomM's firmware: it is offered", () => onPage(status("eden", ["eden", "ryujinx"]), async (r, srv) => {
+    await r.activateText("Play Switch games with");
+    await r.page.waitForTimeout(300);
+    await r.page.evaluate(() => [...document.querySelectorAll("[tabindex='0']")]
+      .filter((e) => e.innerText?.trim() === "Ryujinx").pop().click());
+    await r.page.waitForTimeout(700);
+    const { text } = await r.probe();
+    assert.match(text, /Install firmware 22\.5\.0\?/);
+    assert.ok(!text.includes("Your game download continues"), "no game is being downloaded");
+    assert.ok(!srv.calls.includes("install_switch_firmware"), "only once accepted");
+    // The dialog lands on Install.
+    assert.equal(await r.page.evaluate(() => document.activeElement?.innerText?.trim()), "Install");
+    await r.pressPad(PAD.OK, { settleMs: 500 });
+    await r.page.waitForTimeout(1500);
+    assert.ok(srv.calls.includes("install_switch_firmware"), `calls: ${srv.calls.join(", ")}`);
+  }, {
+    set_switch_emulator: { success: true, status: "ok", copied: 0 },
+    switch_firmware_status: { available: true, reason: "missing", version: "22.5.0", size: 340e6, keys_ok: true },
+    install_switch_firmware: { success: true, status: "running" },
+    get_switch_firmware_progress: { active: false, phase: "done", status: "installed", installed: 238 },
   }));
 });
