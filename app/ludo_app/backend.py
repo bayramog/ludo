@@ -1022,6 +1022,10 @@ class _RPCWork:
         publish()
 
 
+CORE_DAMAGED = Msg('engine.core.damaged',
+                   "The core could not be downloaded correctly. Try again later.")
+
+
 class _ProgressTable(dict):
     """rom_id -> download progress entry, which nudges the UI on what matters.
 
@@ -6438,6 +6442,10 @@ class LudoBackend:
                 lock.release()
             if result.get('success'):
                 logging.info(f"Installed emulator core: {core}")
+            elif result.get('why'):
+                said = (CORE_DAMAGED if result['why'] == 'damaged'
+                        else WHY.get(result['why'], WHY['']))
+                result = {**result, 'message': said, **msg_fields('message', said)}
             return result
         except Exception as e:
             logging.error(f"download_core error: {e}", exc_info=True)
@@ -14029,6 +14037,22 @@ class LudoBackend:
         """
         if not gap:
             return gap, []
+        fetched = await self._fetch_bios_gap(platform_name, gap)
+        # The core's own data files come from libretro, so RomM's list does not
+        # have them and its download does not wait for them. The launch itself
+        # looks for them too: here, it is for the warning to be true.
+        ra, added = self._retroarch, []
+        if gap['core'] in ra.get_available_cores():
+            added, _ = await asyncio.to_thread(ra.add_core_system_files, gap['core'])
+        if not fetched and not added:
+            return gap, []
+        # Re-derive rather than assume: a file can arrive under a name that still
+        # doesn't satisfy the check, and claiming a fixed gap we haven't
+        # re-measured is how a black screen gets launched with no warning at all.
+        return self._bios_gap(game, platform_name), fetched
+
+    async def _fetch_bios_gap(self, platform_name: str, gap: dict) -> list:
+        """The missing files RomM had, in the time a launch can wait for them."""
         timeout = self._bios_fetch_timeout(gap)
         try:
             fetched = await asyncio.wait_for(
@@ -14038,17 +14062,13 @@ class LudoBackend:
             logging.warning(f"[BIOS] pre-launch fetch for {platform_name} timed "
                             f"out after {timeout}s — launching "
                             f"with the warning instead")
-            return gap, []
+            return []
         except Exception as e:
             logging.warning(f"[BIOS] pre-launch fetch failed: {e}")
-            return gap, []
-        if not fetched:
-            return gap, []
-        logging.info(f"[BIOS] fetched before launch for {platform_name}: {fetched}")
-        # Re-derive rather than assume: a file can arrive under a name that still
-        # doesn't satisfy the check, and claiming a fixed gap we haven't
-        # re-measured is how a black screen gets launched with no warning at all.
-        return self._bios_gap(game, platform_name), fetched
+            return []
+        if fetched:
+            logging.info(f"[BIOS] fetched before launch for {platform_name}: {fetched}")
+        return fetched
 
     async def get_bios_inventory(self, refresh: bool = False):
         """Per-platform BIOS inventory for the BIOS page.
