@@ -47,6 +47,7 @@ const WALKS = [
   ["play time › by platform", "/romm-sync-playtime", "By platform"],
   ["play time › monthly recap", "/romm-sync-playtime", "September 2026"],
   ["emulators", "/romm-sync-emulators", null],
+  ["emulator settings", "/romm-sync-emulator-settings", null],
   ["cores", "/romm-sync-cores", null],
   ["bios", "/romm-sync-bios", null],
   ["platforms", "/romm-sync-platforms", null],

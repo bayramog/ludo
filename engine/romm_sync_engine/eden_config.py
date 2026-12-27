@@ -25,6 +25,7 @@ layout leaves the file exactly as it was.
 """
 
 import logging
+import os
 import re
 import shutil
 from pathlib import Path
@@ -42,6 +43,14 @@ EDEN_CONFIG_DIRS = (
 
 _SECTION = '[UI]'
 _ARRAY = 'Paths\\external_content_dirs'
+
+
+def config_dir_for(executable):
+    """The settings folder the Eden at ``executable`` uses, existing or not."""
+    if str(executable or '').startswith('flatpak:'):
+        return Path(EDEN_CONFIG_DIRS[0]).expanduser()
+    xdg = os.environ.get('XDG_CONFIG_HOME')
+    return Path(xdg) / 'eden' if xdg else Path(EDEN_CONFIG_DIRS[1]).expanduser()
 
 
 def config_path(extra_config_dir=None):

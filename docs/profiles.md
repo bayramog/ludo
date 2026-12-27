@@ -42,6 +42,7 @@ Switching profile later relinks the Steam account to the new choice.
 ~/.config/ludo/profiles/<id>/       every other profile: settings, sign-in, history
 ~/.config/ludo/cache/firmware/      shared: installed firmware and keys
 ~/.config/ludo/switch-mod-packages/ shared: Switch mod receipts
+~/.config/ludo/emulator_config.json shared: emulator settings from before Ludo's language and region
 ~/Ludo/profiles/<id>/{saves,states} RetroArch saves for every other profile
 ```
 

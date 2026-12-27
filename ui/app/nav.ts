@@ -28,7 +28,7 @@ export type NavId = 'home' | 'platforms' | 'collections' | 'search';
 // These module hooks are only set while LibraryRootPage is mounted; when they
 // are null (e.g. Settings opened from the QAM as a real route) callers fall
 // back to genuine navigation, preserving the old behavior.
-export type LibView = 'grid' | 'game' | 'settings' | 'stats' | 'cores' | 'emulators' | 'bios' | 'downloads' | 'platforms' | 'regions' | 'languages' | 'preflang' | 'playtime';
+export type LibView = 'grid' | 'game' | 'settings' | 'stats' | 'cores' | 'emulators' | 'emusettings' | 'emuglobal' | 'emuone' | 'bios' | 'downloads' | 'platforms' | 'regions' | 'languages' | 'preflang' | 'playtime';
 
 // ── History-aware back navigation ────────────────────────────────────────────
 // Navigation.Navigate always PUSHES a history entry. Backing out of our pages
@@ -138,6 +138,9 @@ const _libViewForRoute: Record<string, LibView> = {
   '/romm-sync-stats': 'stats',
   '/romm-sync-cores': 'cores',
   '/romm-sync-emulators': 'emulators',
+  '/romm-sync-emulator-settings': 'emusettings',
+  '/romm-sync-emulator-settings-global': 'emuglobal',
+  '/romm-sync-emulator-settings-one': 'emuone',
   '/romm-sync-bios': 'bios',
   '/romm-sync-downloads': 'downloads',
   '/romm-sync-platforms': 'platforms',

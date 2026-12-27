@@ -27,6 +27,7 @@ import { StatsPage } from "./pages/stats";
 import { DownloadsPage } from "./pages/downloads";
 import { CoresPage } from "./pages/cores";
 import { EmulatorsPage } from "./pages/emulators";
+import { EmulatorSettingsPage, GlobalEmulatorSettingsPage, OneEmulatorSettingsPage } from "./pages/emulatorSettings";
 import { SetupWizard } from "./pages/setup";
 import { primePlatformSummary, SettingsPage } from "./pages/settings";
 import { BiosPage } from "./pages/bios";
@@ -109,6 +110,9 @@ export function startApp(): { stop: () => void } {
   routerHook.addRoute("/romm-sync-stats", () => <RouteGuard><StatsPage /></RouteGuard>, { exact: true });
   routerHook.addRoute("/romm-sync-cores", () => <RouteGuard><CoresPage /></RouteGuard>, { exact: true });
   routerHook.addRoute("/romm-sync-emulators", () => <RouteGuard><EmulatorsPage /></RouteGuard>, { exact: true });
+  routerHook.addRoute("/romm-sync-emulator-settings", () => <RouteGuard><EmulatorSettingsPage /></RouteGuard>, { exact: true });
+  routerHook.addRoute("/romm-sync-emulator-settings-global", () => <RouteGuard><GlobalEmulatorSettingsPage /></RouteGuard>, { exact: true });
+  routerHook.addRoute("/romm-sync-emulator-settings-one", () => <RouteGuard><OneEmulatorSettingsPage /></RouteGuard>, { exact: true });
   routerHook.addRoute("/romm-sync-bios", () => <RouteGuard><BiosPage /></RouteGuard>, { exact: true });
   routerHook.addRoute("/romm-sync-platforms", () => <RouteGuard><PlatformsPage /></RouteGuard>, { exact: true });
   routerHook.addRoute("/romm-sync-regions", () => <RouteGuard><RegionsPage /></RouteGuard>, { exact: true });
@@ -290,6 +294,9 @@ export function startApp(): { stop: () => void } {
       routerHook.removeRoute("/romm-sync-stats");
       routerHook.removeRoute("/romm-sync-cores");
       routerHook.removeRoute("/romm-sync-emulators");
+      routerHook.removeRoute("/romm-sync-emulator-settings");
+      routerHook.removeRoute("/romm-sync-emulator-settings-global");
+      routerHook.removeRoute("/romm-sync-emulator-settings-one");
       routerHook.removeRoute("/romm-sync-bios");
       routerHook.removeRoute("/romm-sync-platforms");
       routerHook.removeRoute("/romm-sync-regions");

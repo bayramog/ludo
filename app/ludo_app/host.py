@@ -26,12 +26,15 @@ class HostProfile:
                    they want ('-decky.zip' vs '-x86_64.AppImage').
     download_dir:  writable directory for downloaded update artifacts.
     name:          human-readable host, for logs.
+    in_steam:      the shell runs inside Steam, so the language set there is
+                   the one its user reads.
     """
 
     version: str
     asset_suffix: str
     download_dir: Path
     name: str = "unknown"
+    in_steam: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, "version", str(self.version).lstrip("vV"))

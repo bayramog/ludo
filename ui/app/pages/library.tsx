@@ -4,7 +4,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, Fra
 import { dateLocale, t, tLanguage, useLocale } from "../i18n";
 import { deleteCollectionRoms, getConfig, getMostPlayed, getRecapDue, dismissRecap, playTimeSyncIfDue, getHomeData, getLibraryGames, getLibraryGroups, getResumeStateEnabled, getServiceStatus, repairEmulatorPaths, searchGames, toggleCollectionSync, checkLibraryStale, refreshFromRomm} from "../rpc";
 import { CardRow, CollectionTile, GameTile, PlatformTile, _resumeStatesPref, _setResumeStatesPref, _stateThumbListeners, _stateThumbs, loadStateThumbs, tileElFor} from "../tiles";
-import { _autoFocusFirstRef, _forceGamepadFocus, _gpFocusEl, playSteamSound, returnFocusRomId, setReturnFocusTarget, useAutoFocus } from "../shell";
+import { _autoFocusFirstRef, _forceGamepadFocus, _gpFocusEl, playSteamSound, returnFocusRomId, setReturnFocusTarget, useAutoFocus, focusIsInDialogOver } from "../shell";
 import { Bumper, GameActionButton, PickerModal, RowActionPill, V2SearchField, useEtaFromPct, Shimmer} from "../kit";
 import { QrCode, useQrPairing } from "../pairing";
 import { V2, fmtPlayTime, formatEta, formatSpeed } from "../theme";
@@ -25,6 +25,7 @@ import { SettingsPage } from "./settings";
 import { StatsPage } from "./stats";
 import { CoresPage } from "./cores";
 import { EmulatorsPage } from "./emulators";
+import { EmulatorSettingsPage, GlobalEmulatorSettingsPage, OneEmulatorSettingsPage } from "./emulatorSettings";
 import { BiosPage } from "./bios";
 import { DownloadsPage } from "./downloads";
 import { PlatformsPage } from "./platforms";
@@ -1505,8 +1506,9 @@ export function PairAgainModal({ closeModal }: { closeModal?: () => void }) {
 // stacks the inner pages (game grid, game detail, settings family) on top as
 // internal views, so backing out of any of them re-shows the still-mounted
 // tabs tree instead of rebuilding it (see the LibView comment above).
-// What a focusable says, for recognising it again after its page is rebuilt.
-const rowText = (el: Element) => ((el as HTMLElement).innerText || '').replace(/\s+/g, ' ').trim();
+// What a focusable says (its name, for one that is an icon alone), for
+// recognising it again after its page is rebuilt.
+const rowText = (el: Element) => ((el as HTMLElement).innerText?.trim() || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
 
 export function LibraryRootPage() {
   const [stack, setStack] = useState<LibView[]>([]);
@@ -1666,7 +1668,7 @@ export function LibraryRootPage() {
         const host = viewRef.current;
         if (!host) return;
         const cur = _gpFocusEl();
-        if (cur && host.contains(cur)) return;
+        if ((cur && host.contains(cur)) || focusIsInDialogOver(host)) return;
         const first = host.querySelector('[tabindex]') as HTMLElement | null;
         if (first) _forceGamepadFocus(first);
       } catch { /* ignore */ }
@@ -1691,6 +1693,9 @@ export function LibraryRootPage() {
           {top === 'stats' && <StatsPage />}
           {top === 'cores' && <CoresPage />}
           {top === 'emulators' && <EmulatorsPage />}
+          {top === 'emusettings' && <EmulatorSettingsPage />}
+          {top === 'emuglobal' && <GlobalEmulatorSettingsPage />}
+          {top === 'emuone' && <OneEmulatorSettingsPage />}
           {top === 'bios' && <BiosPage />}
           {top === 'downloads' && <DownloadsPage />}
           {top === 'platforms' && <PlatformsPage />}

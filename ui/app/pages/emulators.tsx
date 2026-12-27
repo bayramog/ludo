@@ -2,7 +2,7 @@ import { cloneElement, useEffect, useRef, useState } from "react";
 import { t } from "../i18n";
 import { EmulatorBuild, PreviousVersion, listEmulatorBuilds, setEmulatorBuild, setSwitchEmulator } from "../rpc";
 import { Focusable, GamepadButton, ModalRoot, showModal } from "@ludo/host";
-import { FaCheck, FaChevronLeft, FaChevronRight, FaDownload, FaGamepad, FaHistory, FaSync, FaTrash } from "react-icons/fa";
+import { FaCheck, FaChevronLeft, FaChevronRight, FaCog, FaDownload, FaGamepad, FaHistory, FaSync, FaTrash } from "react-icons/fa";
 import { toaster } from "../toast";
 import { V2, fmtBytes } from "../theme";
 import { V2_FOCUS_STYLE, v2Page } from "../focus";
@@ -10,6 +10,7 @@ import { libBack, libNavigate } from "../nav";
 import { GameActionButton, MODAL_SCRIM_INSET, RowActionPill, UserMenuRow, V2CardRow, V2SettingsSection } from "../kit";
 import { _forceGamepadFocus } from "../shell";
 import { EmuStandalone, activeSwitchEmulator, emulatorAdvice, loadEmulatorStatus, resumeInstall, startStandaloneInstall, switchEmulators, useAnyInstall, useEmulatorStatus } from "../emulator";
+import { WithGear, reloadEmulatorSettings, useEmulatorSettings } from "../emulatorSettings";
 import { EmulatorUpdates, EmulatorUpdatesSection, failures, runProgress, useEmulatorUpdates, useFocusKept, withDates } from "../emulatorUpdates";
 // Settings ▸ Emulators — every emulator Ludo drives, one row each in the same
 // shape: the name, where it lives, and a line about how it was found. A opens
@@ -47,6 +48,7 @@ export function EmulatorsPage() {
     });
   };
   useEffect(loadBuilds, [keys]);
+  const { info: settings } = useEmulatorSettings(status ? `${keys} ${status.core_count}` : null);
 
   const pickBuild = (key: string) => {
     const set = builds[key];
@@ -58,6 +60,7 @@ export function EmulatorsPage() {
           setBuilds((all) => ({ ...all, [key]: { ...set, selected: path } }));
           try {
             await setEmulatorBuild(key, path);
+            reloadEmulatorSettings();
             // A build Ludo can't use (an old PCSX2) hands its games to the core.
             loadEmulatorStatus(true);
             toaster.toast({ title: set.name, body: path ? t('emulators.buildSelected') : t('folders.backToAuto') });
@@ -118,16 +121,18 @@ export function EmulatorsPage() {
       const chosen = set?.list.find((b) => b.path === set.selected);
       const inUse = chosen?.path || set?.list.find((b) => b.current)?.path || e.executable;
       rows.push(
-        <V2CardRow key={e.key} icon={<FaGamepad size={15} />} title={e.name}
-          subtitle={
-            <span style={{ wordBreak: 'break-all' }}>
-              {showPath(inUse || t('emulators.detected'))}
-              <span style={{ color: V2.fgFaint }}>
-                {'  ·  '}{chosen ? t('emulators.chosenByYou') : t('folders.detected')}
-              </span>
-            </span>}
-          onClick={set ? () => pickBuild(e.key) : undefined}
-          right={<FaChevronRight size={12} style={{ color: V2.fgFaint }} />} />
+        <WithGear key={e.key} emulator={e.key} info={settings}>
+          <V2CardRow icon={<FaGamepad size={15} />} title={e.name}
+            subtitle={
+              <span style={{ wordBreak: 'break-all' }}>
+                {showPath(inUse || t('emulators.detected'))}
+                <span style={{ color: V2.fgFaint }}>
+                  {'  ·  '}{chosen ? t('emulators.chosenByYou') : t('folders.detected')}
+                </span>
+              </span>}
+            onClick={set ? () => pickBuild(e.key) : undefined}
+            right={<FaChevronRight size={12} style={{ color: V2.fgFaint }} />} />
+        </WithGear>
       );
     }
   }
@@ -150,6 +155,15 @@ export function EmulatorsPage() {
               onClick={() => updates.install(ready.map((u) => u.id))} />
           </div>
         )}
+      </div>
+      <div style={{
+        borderRadius: V2.radiusCard, background: V2.surface,
+        border: `1px solid ${V2.border}`, overflow: 'hidden', marginBottom: '24px',
+      }}>
+        <V2CardRow first last icon={<FaCog size={15} />} title={t('emuSettings.heading')}
+          subtitle={t('emuSettings.headingHint')}
+          onClick={() => libNavigate('/romm-sync-emulator-settings')}
+          right={<FaChevronRight size={12} style={{ color: V2.fgFaint }} />} />
       </div>
       {/* With no emulator at all, "up to date" would be a strange thing to read. */}
       {(!status || status.installed || status.standalone?.some((e) => e.installed))

@@ -124,6 +124,7 @@ function _startBenchPoll(before: string | null) {
 const ACTIVITY_ICONS: Record<string, any> = {
   download: FaDownload, install: FaDownload, sync: FaSync, save: FaSave, delete: FaTrash,
   account: FaUser, error: FaExclamationTriangle, emulator_update: FaMicrochip,
+  emulator_config: FaLanguage,
 };
 
 // Settings' shape — whether the RetroDECK and Steam sections exist, and the

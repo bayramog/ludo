@@ -2,11 +2,12 @@ import { useEffect, useRef, useState } from "react";
 import { t } from "../i18n";
 import { _forceGamepadFocus } from "../shell";
 import { downloadCore, getCoreMappings, getDownloadableCores, setCoreOverride } from "../rpc";
-import { GameActionButton, PlatformIcon, RowActionPill, UserMenuRow, V2SearchField, V2SettingsRow, V2SettingsSection, MODAL_SCRIM_INSET} from "../kit";
+import { GameActionButton, PlatformIcon, RowActionPill, UserMenuRow, V2CardRow, V2SearchField, V2SettingsRow, V2SettingsSection, MODAL_SCRIM_INSET} from "../kit";
 import { FaCheck, FaChevronLeft, FaChevronRight, FaDownload, FaLayerGroup, FaPuzzlePiece, FaUndo, FaGamepad, FaSync} from "react-icons/fa";
 import { Focusable, ModalRoot, showModal } from "@ludo/host";
 import { toaster } from "../toast";
 import { askPs3Link } from "../ps3Link";
+import { WithGear, useEmulatorSettings } from "../emulatorSettings";
 import { V2_FOCUS_STYLE, v2Page } from "../focus";
 import { V2 } from "../theme";
 import { libBack } from "../nav";
@@ -261,6 +262,7 @@ export function CoresPage() {
   const [listUnavailable, setListUnavailable] = useState(false);
 
   const emu = useEmulatorStatus();
+  const { info: settings } = useEmulatorSettings(loading ? null : cores.join(' '));
 
   const load = async () => {
     try {
@@ -374,31 +376,37 @@ export function CoresPage() {
             title={t('cores.noPlatforms')}
             subtitle={t('cores.noPlatformsHint')} />
         ) : rows.map((row) => (
-          <V2SettingsRow key={row.slug}
-            bareIcon
-            icon={<PlatformIcon slug={row.slug} size={28} />}
-            title={row.platform_name}
-            subtitle={busy === row.slug
-              ? t('cores.downloadingCoreShort')
-              : row.standalone
-                ? (row.standalone_default
-                  ? t('cores.standaloneOrCore', { name: row.standalone.name })
-                  : row.standalone.installed
-                  ? t('cores.standaloneOnItsOwn', { name: row.standalone.name })
-                  : t('cores.standaloneNotInstalled', { name: row.standalone.name }))
-              : row.source === 'none'
-                ? ((row.download_candidates || []).length
-                  ? t('cores.noneDownload', { core: row.download_candidates[0] })
-                  : noDownloadReason
-                    ? t('cores.noneReason', { reason: noDownloadReason })
-                    : t('cores.nonePick'))
-                : row.source === 'override'
-                  ? t('cores.pinnedByYou')
-                  : row.source === 'standalone' && String(row.override || '').startsWith('standalone:')
-                    ? t('cores.standalonePinned', { name: row.resolved_core })
-                    : t('cores.autoResolved')}
-            onClick={() => { if (!row.standalone || row.standalone_default) openPicker(row); }}
-            right={badge(row)} />
+          <div key={row.slug} style={{
+            borderRadius: V2.radiusCard, background: V2.surface, border: `1px solid ${V2.border}`, overflow: 'hidden',
+          }}>
+            <WithGear first last emulator={row.emulator} info={settings}>
+              <V2CardRow
+                bareIcon
+                icon={<PlatformIcon slug={row.slug} size={28} />}
+                title={row.platform_name}
+                subtitle={busy === row.slug
+                  ? t('cores.downloadingCoreShort')
+                  : row.standalone
+                    ? (row.standalone_default
+                      ? t('cores.standaloneOrCore', { name: row.standalone.name })
+                      : row.standalone.installed
+                      ? t('cores.standaloneOnItsOwn', { name: row.standalone.name })
+                      : t('cores.standaloneNotInstalled', { name: row.standalone.name }))
+                  : row.source === 'none'
+                    ? ((row.download_candidates || []).length
+                      ? t('cores.noneDownload', { core: row.download_candidates[0] })
+                      : noDownloadReason
+                        ? t('cores.noneReason', { reason: noDownloadReason })
+                        : t('cores.nonePick'))
+                    : row.source === 'override'
+                      ? t('cores.pinnedByYou')
+                      : row.source === 'standalone' && String(row.override || '').startsWith('standalone:')
+                        ? t('cores.standalonePinned', { name: row.resolved_core })
+                        : t('cores.autoResolved')}
+                onClick={() => { if (!row.standalone || row.standalone_default) openPicker(row); }}
+                right={badge(row)} />
+            </WithGear>
+          </div>
         ))}
       </V2SettingsSection>
       )}

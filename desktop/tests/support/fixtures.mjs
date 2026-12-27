@@ -74,6 +74,7 @@ export const RPC_FIXTURES = {
   // does `r.mappings.map(...)`, so an object here threw during render and
   // left a blank page — the exact failure this suite exists to notice.
   get_core_mappings: { success: true, mappings: [], available_cores: [] },
+  get_emulator_languages: { success: true, choice: "off", system: "", languages: [], emulators: [], others: [] },
 
   // ── Library ───────────────────────────────────────────────────────────
   get_library_groups: { success: true, groups: [] },
@@ -158,6 +159,21 @@ export const POPULATED_FIXTURES = {
     stale_paths: [], save_dirs: {}, bios_dir: "/home/t/bios",
     configured_paths: {}, default_paths: {}, expected_paths: {},
   },
+  // Eden has a language of its own; Cemu and the core follow the one of all.
+  get_emulator_languages: {
+    success: true, choice: "system", system: "fr", languages: ["fr", "en", "de", "sv"],
+    emulators: [
+      { key: "eden", name: "Eden", used: true, choice: "de", language: "de", languages: ["fr", "en", "de"],
+        region_choice: "jp", region: "jp", region_auto: "eu", regions: ["eu", "us", "jp"] },
+      { key: "cemu", name: "Cemu", used: true, choice: "", language: "fr", languages: ["fr", "en", "de"],
+        region_choice: "", region: "", region_auto: "", regions: [] },
+      { key: "core_snes9x", name: "Snes9x", used: true, choice: "", language: "fr", languages: ["fr", "en", "de"],
+        region_choice: "", region: "eu", region_auto: "eu", regions: ["eu", "us", "jp"] },
+      { key: "ryujinx", name: "Ryujinx", used: false, choice: "", language: "en", languages: ["fr", "en"],
+        region_choice: "", region: "us", region_auto: "eu", regions: ["eu", "us"] },
+    ],
+    others: [{ key: "xemu", name: "xemu" }, { key: "core_mgba", name: "mGBA" }],
+  },
   // Enough activity that the Settings page grows as it loads: rows above the
   // ones under test arrive late, which is what a position-based focus memory
   // gets wrong.
@@ -184,7 +200,7 @@ export const POPULATED_FIXTURES = {
     mappings: [{
       slug: "test", platform_name: "Test Platform",
       resolved_core: "snes9x", source: "override", override: "snes9x",
-      retrodeck_default: null, retrodeck_choices: ["snes9x"],
+      retrodeck_default: null, retrodeck_choices: ["snes9x"], emulator: "core_snes9x",
     }],
   },
   get_plugin_stats: {

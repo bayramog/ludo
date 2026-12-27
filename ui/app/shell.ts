@@ -30,6 +30,13 @@ export function _forceGamepadFocus(el: any): void {
 
 export function _gpFocusEl(): Element | null { return host.focus.current(); }
 
+/** Is focus in a dialog opened over `el`? Pressing A twice opens a row's picker
+ *  while its page is still settling, and nothing may take focus back then. */
+export function focusIsInDialogOver(el: Element | null | undefined): boolean {
+  const dialog = _gpFocusEl()?.closest?.('.romm-modal-collapse, .desk-modal, [role="dialog"]');
+  return !!dialog && !(el && dialog.contains(el));
+}
+
 export function _summonVirtualKeyboard(): void { host.keyboard.show(); }
 
 export function _dismissVirtualKeyboard(): void { host.keyboard.hide(); }
@@ -84,7 +91,7 @@ export function useAutoFocus(ready: boolean, dep?: any) {
       setTimeout(() => {
         try {
           const el = _returnFocusTarget?.() || (_returnFocusRomId == null ? ref.current : null);
-          if (el) { _forceGamepadFocus(el); keepPageTopIfFits(el); }
+          if (el && !focusIsInDialogOver(el)) { _forceGamepadFocus(el); keepPageTopIfFits(el); }
         } catch { }
       }, d));
     return () => timers.forEach(clearTimeout);

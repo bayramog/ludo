@@ -9,7 +9,7 @@ from ludo_app.backend import LudoBackend
 from ludo_app.host import HostProfile
 
 DESKTOP = HostProfile("1.0.0", "-x86_64.AppImage", Path("/tmp/desk-rt"), "desktop")
-CEMU = {'name': 'Cemu', 'installed': True}
+CEMU = {'key': 'cemu', 'name': 'Cemu', 'installed': True}
 
 
 @pytest.fixture
@@ -36,8 +36,10 @@ def test_going_back_to_auto_shows_the_standalone_again(b):
     pinned = pick(b, 'cemu')
     assert (pinned['source'], pinned['resolved_core']) == ('override', 'cemu')
     assert 'standalone' not in pinned
+    assert pinned['emulator'] == 'core_cemu'
     auto = pick(b, '')
     assert (auto['source'], auto['resolved_core'], auto['standalone']) == ('standalone', 'Cemu', CEMU)
+    assert auto['emulator'] == 'cemu'
 
 
 def test_an_optional_standalone_does_not_own_the_row(b):

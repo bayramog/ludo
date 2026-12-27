@@ -127,7 +127,8 @@ export function tMsg(key: string | null | undefined, vars: Record<string, string
   const has = (k: string) => k in dict || k in en;
   const plural = vars && typeof vars.count === 'number';
   if (!has(key) && !(plural && has(`${key}_other`))) return english;
-  return t(key, vars || undefined);
+  // The engine names a language by its code; {{language}} is its name here.
+  return t(key, vars?.lang ? { ...vars, language: tLanguage(String(vars.lang)) } : vars || undefined);
 }
 
 /** A language's name in the interface's language ("French" / "français"),

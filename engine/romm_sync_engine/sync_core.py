@@ -29,6 +29,7 @@ from . import events as _events
 from . import proc_watch
 from .flatpak_updates import progress_in
 from .i18n_msg import Msg, msg_fields
+from .emulator_config.language import EmulatorLanguage
 from .updates import GITHUB_ANSWER_LASTS, ROOM, CheckFailed, UpdateFailed, failure, https_only
 from . import libretro_systems
 from . import (cemu_saves, eden_config, emulator_saves, folder_saves, gamecube_saves,
@@ -2027,6 +2028,12 @@ class SettingsManager:
             self.config = configparser.ConfigParser()
             SettingsManager._shared[str(self.config_file)] = self.config
             self.load_settings()
+
+    def refresh(self):
+        """Pick up what the other frontend, or a hand, wrote to settings.ini."""
+        with SettingsManager._lock:
+            if self._file_changed():
+                self.load_settings()
 
     def _file_changed(self):
         """True when settings.ini has been written since we last read it."""
@@ -10310,6 +10317,18 @@ class RetroArchInterface:
         target = shared if use_shared else own
         return target, target if target.is_file() else shared
 
+    def all_core_option_files(self, library_name):
+        """(the core's own options file, the one to start it from, [those of
+        its games and folders]), or None. RetroArch reads one of them only: a
+        game's, else its folder's, else the core's."""
+        files = self._core_option_files(library_name)
+        if not files:
+            return None
+        folder = Path(self.find_retroarch_config_dir() or self._unconfigured_tree()) \
+            / 'config' / library_name
+        return *files, sorted(p for p in folder.glob('*.opt')
+                              if p.name != f'{library_name}.opt')
+
     def core_option(self, library_name, key):
         """What a core's option is set to, or '' while it has its default."""
         files = self._core_option_files(library_name)
@@ -10685,6 +10704,20 @@ class RetroArchInterface:
 
     def build_launch_command(self, rom_path, platform_name=None, core_name=None,
                              entry_slot=None, platform_slug=None, regions=None):
+        """_resolve_launch_command, with the emulator it starts put in the
+        user's language first (emulator_config.language)."""
+        cmd, err = self._resolve_launch_command(
+            rom_path, platform_name, core_name, entry_slot, platform_slug, regions)
+        if cmd and not err:
+            try:
+                EmulatorLanguage(self, self.settings).check(cmd, platform_name, platform_slug)
+            except Exception as e:
+                # The game starts all the same, in whatever language it was.
+                logging.warning(f"[LANGUAGE] check before a launch failed: {e}", exc_info=True)
+        return cmd, err
+
+    def _resolve_launch_command(self, rom_path, platform_name=None, core_name=None,
+                                entry_slot=None, platform_slug=None, regions=None):
         """Resolve the exact emulator argv for a ROM, without launching it.
 
         Returns (cmd_list, error). On success error is None. Shared by both the
