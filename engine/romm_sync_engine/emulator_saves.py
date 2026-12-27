@@ -372,6 +372,22 @@ def find_eden_saves(extra_data_dir=None):
     return [_save_row(title_id, found) for title_id, found in best.items()]
 
 
+def eden_save_folders(extra_data_dir=None):
+    """(title id, folder) of every Eden save find_eden_saves chooses from."""
+    from . import profiles
+    user = profiles.eden_user()
+    if user and 'error' in user:
+        return []
+    out = []
+    for data_dir in eden_data_dirs(extra_data_dir):
+        root = data_dir.joinpath(*_EDEN_SAVE_ROOT)
+        if user:
+            root = root / ('0' * 16) / user['save_dir']
+        if root.is_dir():
+            out += _walk_for_titles(root)
+    return out
+
+
 def _eden_part(root, directory):
     """Is this save folder a user's ('account') or the console's ('device')?"""
     above = directory.relative_to(root).parts[:-1]

@@ -19087,6 +19087,14 @@ class AutoSyncManager(_SwitchAddOns):
         ra = getattr(self, 'retroarch', None)
         return bool(ra) and ra.wiiu_on_core()
 
+    def _cemu_executable(self):
+        """The standalone Cemu here, or ''."""
+        try:
+            return find_standalone_executable('cemu', STANDALONE_EMULATORS['cemu'],
+                                              self.settings) or ''
+        except Exception:
+            return ''
+
     def _cemu_target(self, create=False, rom_id=None):
         """(install, account id) whose Wii U saves this profile syncs, or None.
 
@@ -19105,11 +19113,7 @@ class AutoSyncManager(_SwitchAddOns):
                 return None
             return inst, cemu_saves.core_account(
                 inst, self.retroarch.core_option(cemu_saves.CORE_DIR, 'cemu_account'))
-        try:
-            exe = find_standalone_executable('cemu', STANDALONE_EMULATORS['cemu'],
-                                             self.settings) or ''
-        except Exception:
-            exe = ''
+        exe = self._cemu_executable()
         found = cemu_saves.installs(exe or None)
         if not found and not create:
             return None

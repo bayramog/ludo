@@ -1245,7 +1245,9 @@ export function SettingsPage() {
         toaster.toast({
           title: t('account.loggedOut'),
           body: wipeData
-            ? t('account.deletedAndSignedOut', { count: result.deleted_roms ?? 0 })
+            ? [t('account.deletedAndSignedOut', { count: result.deleted_roms ?? 0 }),
+               result.kept_saves?.length && t('account.savesKept', { names: result.kept_saves.join(', ') }),
+              ].filter(Boolean).join(' ')
             : t('account.signedOutKept'),
         });
         // Hand back to the setup wizard so the user can sign in again. Pop the
@@ -1255,7 +1257,7 @@ export function SettingsPage() {
         try { Navigation.NavigateBack(); } catch { /* ignore */ }
         setTimeout(() => { Navigation.Navigate("/romm-sync-setup"); Navigation.CloseSideMenus(); }, 60);
       } else {
-        toaster.toast({ title: t('account.logoutFailed'), body: result?.error ?? t('common.unknownError') });
+        toaster.toast({ title: t('account.logoutFailed'), body: result?.error ? tMsg(result.error_key, result.error_vars, result.error) : t('common.unknownError') });
       }
     } catch (error) {
       toaster.toast({ title: t('account.logoutFailed'), body: String(error) });

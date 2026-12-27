@@ -426,6 +426,7 @@ def folder_matches(folder_name, save_id):
     return _without_region(folder).startswith(_without_region(stem))
 
 
+_WHOLE_ID = re.compile(r'[A-Z]{4}\d{5}$')
 # The console's own folders ("BADATA-SYSTEM", "BEEXEC-SYSTEM"...): browser
 # settings and system updates, which no game owns.
 _SYSTEM_FOLDER = re.compile(r'^B[AEI](DATA|EXEC)-', re.IGNORECASE)
@@ -589,6 +590,41 @@ def restore_zip(card_path, zip_bytes, save_id):
             f.write(original)
     os.replace(tmp, card_path)
     return sorted(folders)
+
+
+def delete_saves(card_path, save_ids):
+    """Take these games' saves off a card image, every other one staying as it
+    is. Returns how many games had one; raises CardError, leaving the card
+    untouched, when it can't be read."""
+    with open(card_path, 'rb') as f:
+        original = f.read()
+    if not original.translate(None, b'\x00\xff'):
+        return 0        # never formatted
+    card = Card(original)
+    gone, games = set(), 0
+    for save_id in save_ids:
+        if not _WHOLE_ID.search(_normalize(save_id)):
+            continue    # a prefix would match other games' folders
+        names = {f.name for f in game_folders(card, save_id)} - gone
+        games += bool(names)
+        gone |= names
+    if not gone:
+        return 0
+    others = {f.name: card.files(f) for f in card.folders() if f.name not in gone}
+    for name in gone:
+        card.delete_folder(name)
+    # Read the result back through a fresh parser before anything touches disk.
+    check = Card(card.image())
+    if ({f.name: [d for _, d in check.files(f)] for f in check.folders()}
+            != {name: [d for _, d in files] for name, files in others.items()}):
+        raise CardError('another save changed while deleting')
+    tmp = f'{card_path}.tmp'
+    with open(tmp, 'wb') as f:
+        f.write(card.image())
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, card_path)
+    return games
 
 
 # ── comparing two saves ────────────────────────────────────────────────

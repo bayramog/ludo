@@ -23,7 +23,7 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import xbox_sign
+from . import sigil_saves, xbox_sign
 
 EMULATOR = 'xemu'
 LAYOUT = 'xemu'
@@ -405,6 +405,36 @@ def restore_folder(unit, hdd, title_id):
     finally:
         shutil.rmtree(new, ignore_errors=True)
     shutil.rmtree(old, ignore_errors=True)
+
+
+def clear_image(image, game, disc):
+    """Delete a game's saves from a drive image; False when it has none there.
+
+    Sigil can't delete, but a restore replaces all of a game's folders: this
+    puts back only its icons and its other data (TDATA), which are no save.
+    """
+    def drive():
+        return dict(options={'hdd_path': str(image)}, game_ids=[game.save_id])
+
+    root = str(Path(image).parent)
+    here = sigil_saves.collect(game, LAYOUT, str(disc), root, **drive()).data
+    if not here or not has_save(here):
+        return False
+    out = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(here)) as src, zipfile.ZipFile(out, 'w') as dst:
+        kept = [i for i in src.infolist() if not i.is_dir() and not holds_save([i.filename])]
+        for info in kept:
+            dst.writestr(info, src.read(info))
+        if not any(i.filename.lower().startswith('udata/') for i in kept):
+            # A unit needs something of the game's own folder.
+            dst.writestr(zipfile.ZipInfo(
+                f'UDATA/{game.save_id.lower()}/TitleMeta.xbx', (2001, 11, 15, 0, 0, 0)), b'')
+    sigil_saves.restore(out.getvalue(), game, LAYOUT, str(disc), root,
+                        overwrite_local=True, **drive())
+    left = sigil_saves.collect(game, LAYOUT, str(disc), root, **drive()).data
+    if left and has_save(left):
+        raise OSError(f'the save is still on {image}')
+    return True
 
 
 def is_running():
