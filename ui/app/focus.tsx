@@ -18,6 +18,8 @@ import { V2Bg } from "./media";
 // outline (our components supply their own glow), without touching box-shadow
 // so our focus glows survive.
 export const V2_FOCUS_STYLE = `
+  /* Every waiting icon turns with this one, on any page. */
+  @keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
   .romm-ui *:focus, .romm-ui *:focus-visible { outline: none !important; }
   /* Nothing here is a document to be read and copied — drag-selecting a game
      title just leaves stray highlight behind. Scoped to .romm-ui so Steam's own

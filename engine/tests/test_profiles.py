@@ -279,6 +279,19 @@ class ProfilesTest(unittest.TestCase):
                 self.assertIn(line, after)
         self.assertFalse((cfg_dir / ra.OVERLAY_RESTORE_FILE).exists())
 
+    def test_vita_core_launches_without_option_categories(self):
+        # More of them than options: RetroArch up to 1.22.2 crashed on it.
+        ra, cfg_dir = self.make_ra()
+        cfg = cfg_dir / 'retroarch.cfg'
+        cfg.write_text(cfg.read_text() + 'core_option_category_enable = "true"\n')
+        before = cfg.read_text()
+        off = 'core_option_category_enable = "false"'
+        self.assertNotIn(off, Path(ra._launch_overlay_config('/c/snes9x_libretro.so')).read_text())
+        self.assertIn(off, Path(ra._launch_overlay_config('/c/vita3k_libretro.so')).read_text())
+        cfg.write_text(before.replace('category_enable = "true"', 'category_enable = "false"'))
+        ra.restore_overlaid_settings()
+        self.assertEqual(cfg.read_text(), before)
+
     def test_save_on_quit_lasts_the_session_only(self):
         # No choice made: the overlay says nothing, RetroArch's own value rules.
         ra, cfg_dir = self.make_ra()

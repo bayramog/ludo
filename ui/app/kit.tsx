@@ -276,12 +276,15 @@ export function PlatformIcon({ slug, fsSlug, size, onTone }: { slug?: string | n
 // `armed` inverts the danger combination — the tinted-background/red-text row
 // becomes a solid red fill with light text, so a half-pressed destructive row
 // reads as live at a glance rather than as another idle menu entry.
-export function UserMenuRow({ icon, label, danger, armed, disabled, onSelect, trailing, okHint }:
+export function UserMenuRow({ icon, label, danger, armed, disabled, readable, onSelect, trailing, okHint }:
   { icon: any; label: any; danger?: boolean; armed?: boolean; disabled?: boolean; onSelect: () => void; trailing?: any;
+    // With `disabled`: nothing to press, but something to read.
+    readable?: boolean;
     // The bottom bar's label for A on this row; "Select" when absent.
     okHint?: string }) {
   const [hot, setHot] = useState(false);
-  const fg = disabled ? V2.fgFaint : (armed ? '#fff' : (danger ? V2.danger : V2.fg));
+  const dim = disabled && !readable;
+  const fg = dim ? V2.fgFaint : (armed ? '#fff' : (danger ? V2.danger : V2.fg));
   const bg = armed
     ? (hot ? '#ff6a6a' : V2.danger)
     : ((hot && !disabled) ? (danger ? 'rgba(255,80,80,0.12)' : V2.surfaceHover) : 'transparent');
@@ -294,9 +297,9 @@ export function UserMenuRow({ icon, label, danger, armed, disabled, onSelect, tr
         display: 'flex', alignItems: 'center', gap: '11px', padding: '9px 12px',
         borderRadius: V2.radiusMd, cursor: disabled ? 'default' : 'pointer',
         background: bg,
-        color: fg, transition: 'background 0.12s ease, color 0.12s ease', opacity: disabled ? 0.55 : 1,
+        color: fg, transition: 'background 0.12s ease, color 0.12s ease', opacity: dim ? 0.55 : 1,
       }}>
-      <div style={{ flexShrink: 0, width: '16px', display: 'flex', justifyContent: 'center', color: disabled ? V2.fgFaint : (armed ? '#fff' : (danger ? V2.danger : V2.fgMuted)) }}>{icon}</div>
+      <div style={{ flexShrink: 0, width: '16px', display: 'flex', justifyContent: 'center', color: dim ? V2.fgFaint : (armed ? '#fff' : (danger ? V2.danger : V2.fgMuted)) }}>{icon}</div>
       <span style={{ fontSize: '13.5px', fontWeight: 500 }}>{label}</span>
       {trailing}
     </Focusable>

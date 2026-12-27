@@ -27,6 +27,37 @@ _PREFIX = 'core:'
 _ELF_MACHINE = {'x86_64': 62, 'amd64': 62, 'aarch64': 183, 'arm64': 183}
 
 
+def _ahead_id(name):
+    return f'ahead:{_PREFIX}{name}'
+
+
+def newer_than_list(built, entry):
+    """Whether a core built on ``built`` (2026-12-27) is one the list doesn't
+    describe yet. The buildbot can publish builds hours before their CRCs: on
+    2026-12-27 it served that day's Dolphin with the day before's."""
+    listed = entry.get('date')
+    return bool(listed) and built >= listed
+
+
+def installed_from_list(name, crc, built, entry):
+    """Remember a core just installed whose CRC isn't the list's: until the list
+    catches up, the build it names is the older one, not an update."""
+    if crc == entry['crc']:
+        previous.note(_ahead_id(name))
+    else:
+        previous.note(_ahead_id(name), crc=crc, built=built, list_crc=entry['crc'])
+
+
+def _served(name, entry):
+    """(crc, day) of the build the buildbot serves, as far as is known: the
+    list's, unless a later one was installed and the list is still behind it."""
+    ahead = previous.notes(_ahead_id(name))
+    if ahead and (ahead.get('list_crc') == entry['crc']
+                  or entry['date'] < ahead.get('built', '')):
+        return ahead['crc'], ahead['built']
+    return entry['crc'], entry['date']
+
+
 def is_locked(core_path):
     """``mgba_libretro.lck``, or ``mgba_libretro.so.lck`` up to RetroArch 1.20."""
     p = Path(core_path)
@@ -43,7 +74,7 @@ def _for_another_machine(core_path):
                 and int.from_bytes(head[18:20], 'little') != wanted)
 
 
-def _crc(path):
+def crc_of(path):
     crc = 0
     with open(path, 'rb') as f:
         while block := f.read(1 << 20):
@@ -93,7 +124,7 @@ class CoreUpdates:
                 st = Path(path).stat()
                 seen = known.get(path)
                 if not seen or seen[:2] != [st.st_mtime_ns, st.st_size]:
-                    seen = [st.st_mtime_ns, st.st_size, _crc(path)]
+                    seen = [st.st_mtime_ns, st.st_size, crc_of(path)]
                 found[path] = seen
             except OSError as e:
                 log.warning("could not read %s: %s", path, e)
@@ -136,10 +167,12 @@ class CoreUpdates:
         items, unknown = [], set()
         for name, path in installed.items():
             if name in index:
-                crc = index[name]['crc']
+                crc, day = _served(name, index[name])
                 if path in crcs and crcs[path] != crc:
-                    items.append(self._item(name, path, index[name]['date'], 0,
-                                            lambda held: held.get('crc') == crc))
+                    item = self._item(name, path, day, 0, lambda held: held.get('crc') == crc)
+                    # The listed build is an old one only to who went back to it.
+                    if crcs[path] != index[name]['crc'] or item.get('held'):
+                        items.append(item)
                 continue
             try:
                 release = ra.github_core_release(name)
@@ -199,7 +232,7 @@ class CoreUpdates:
         if not r.get('success'):
             return failure(r.get('message') or '', r.get('why') or '')
         previous.note(item['id'])
-        return {'success': True}
+        return {'success': True, **({'unchanged': True} if r.get('unchanged') else {})}
 
     # ── Going back ──────────────────────────────────────────────────────────
 
@@ -219,7 +252,7 @@ class CoreUpdates:
         why = self._untouchable(path)
         if why:
             return failure(f'{path}: {why}')
-        held = {'crc': _crc(path), 'day': self._day(path)}
+        held = {'crc': crc_of(path), 'day': self._day(path)}
         previous.put_back(path)
         previous.note(item['id'], held=held)
         return {'success': True}

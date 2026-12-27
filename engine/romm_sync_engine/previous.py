@@ -11,6 +11,9 @@ What else has to be remembered is in one small file, by item id:
   told      a crash of the present version was already told about
   commit, version, day, at    a flatpak's version from before, and when it was
             replaced
+
+core_updates keeps there too, as ``ahead:<item id>``, a core newer than the
+buildbot's list of them.
 """
 import json
 import logging

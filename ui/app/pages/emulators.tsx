@@ -1,5 +1,6 @@
 import { cloneElement, useEffect, useRef, useState } from "react";
 import { t } from "../i18n";
+import { offerFirmwareForSwitchEmulator } from "../firmware";
 import { EmulatorBuild, PreviousVersion, listEmulatorBuilds, setEmulatorBuild, setSwitchEmulator } from "../rpc";
 import { Focusable, GamepadButton, ModalRoot, showModal } from "@ludo/host";
 import { FaCheck, FaChevronLeft, FaChevronRight, FaDownload, FaGamepad, FaHistory, FaSync, FaTrash } from "react-icons/fa";
@@ -77,6 +78,7 @@ export function EmulatorsPage() {
         await loadEmulatorStatus(true);
         toaster.toast({ title: t('emulators.switchChanged', { name: e.name }),
                         body: r.copied ? t('emulators.savesCopied', { count: r.copied }) : '' });
+        await offerFirmwareForSwitchEmulator();
       } else if (r?.status === 'running') {
         toaster.toast({ title: t('emulators.switchRunning'), body: t('emulators.switchRunningBody') });
       } else {
