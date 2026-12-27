@@ -116,7 +116,7 @@ try:
     from .emulator_updates import WHY, EmulatorUpdates
     from romm_sync_engine.updates import failure
     from romm_sync_engine import retrodeck_vita3k, vita_games
-    from romm_sync_engine import shadps4, xenia
+    from romm_sync_engine import save_wipe, shadps4, xenia
     from romm_sync_engine.i18n_msg import msg_fields
     from romm_sync_engine.emulator_config import languages as console_languages
     from romm_sync_engine.emulator_config.language import EmulatorLanguage
@@ -1505,15 +1505,7 @@ class LudoBackend:
         # (or in RetroDECK while Ludo was closed) that hasn't uploaded yet.
         # The client is attached in _connect; nothing here touches the network.
         if self._auto_sync is None:
-            self._auto_sync = AutoSyncManager(
-                romm_client=None,
-                retroarch=self._retroarch,
-                settings=self._settings,
-                log_callback=lambda msg: logging.info(f"[AUTO-SYNC] {msg}"),
-                get_games_callback=lambda: self._available_games,
-                rom_removed_callback=self._on_rom_removed_from_server,
-                parent_window=None,
-            )
+            self._auto_sync = self._new_auto_sync()
             # Play sessions are recorded offline too, before sync can start.
             self._auto_sync.start_play_watch()
 
@@ -1569,6 +1561,17 @@ class LudoBackend:
                          daemon=True, name="emulator-crashes").start()
 
         logging.info("Sync started (retry + reachability threads; managers start on connect)")
+
+    def _new_auto_sync(self, client=None):
+        return AutoSyncManager(
+            romm_client=client,
+            retroarch=self._retroarch,
+            settings=self._settings,
+            log_callback=lambda msg: logging.info(f"[AUTO-SYNC] {msg}"),
+            get_games_callback=lambda: self._available_games,
+            rom_removed_callback=self._on_rom_removed_from_server,
+            parent_window=None,
+        )
 
     def _stop_sync(self):
         self._detach_sync()()
@@ -2796,15 +2799,7 @@ class LudoBackend:
                 # need it long before connect gets here — so this is the fallback
                 # and the else branch below (attaching the client) is the live path.
                 if self._auto_sync is None:
-                    self._auto_sync = AutoSyncManager(
-                        romm_client=self._romm_client,
-                        retroarch=self._retroarch,
-                        settings=self._settings,
-                        log_callback=lambda msg: logging.info(f"[AUTO-SYNC] {msg}"),
-                        get_games_callback=lambda: self._available_games,
-                        rom_removed_callback=self._on_rom_removed_from_server,
-                        parent_window=None,
-                    )
+                    self._auto_sync = self._new_auto_sync(self._romm_client)
                     self._auto_sync.start_play_watch()
                 else:
                     self._auto_sync.romm_client = self._romm_client
@@ -6820,13 +6815,25 @@ class LudoBackend:
             return {'success': False, 'message': str(e)}
 
     async def reset_all_settings(self):
-        """Delete all downloaded ROMs from ALL collections, delete downloaded
-        BIOS files, and reset sync state.  Credentials are preserved."""
+        """Delete all downloaded ROMs from ALL collections, their saves and
+        downloaded BIOS files, and reset sync state.  Credentials are preserved.
+
+        Refused, with nothing touched, while an emulator is open: it would write
+        its save again after the deletion, or damage the drive it holds."""
         import configparser, shutil
         config_dir   = CONFIG_DIR
         ini_path     = config_dir / 'settings.ini'
 
         try:
+            saves = self._auto_sync
+            if saves is None and self._retroarch:
+                saves = self._new_auto_sync()
+            emulator = save_wipe.busy(saves) if saves else ''
+            if emulator:
+                why = Msg('engine.logout.closeEmulator', f'Close {emulator} first.',
+                          emulator=emulator)
+                return {'success': False, 'error': str(why), **msg_fields('error', why)}
+
             # Grab BIOS system_dir before stopping sync (needs retroarch ref)
             bios_system_dir = None
             if self._retroarch and hasattr(self._retroarch, 'bios_manager') and self._retroarch.bios_manager:
@@ -6845,6 +6852,12 @@ class LudoBackend:
 
             self._stop_sync()
             logging.info("Reset: sync stopped")
+
+            # Saves emulators keep in folders and drives of their own. Before the
+            # ROMs go: which save is a game's is read from its file.
+            wiped_saves, kept_saves = save_wipe.wipe(saves) if saves else (0, [])
+            logging.info(f"Reset: deleted {wiped_saves} emulator save(s); "
+                         f"left alone: {kept_saves or 'none'}")
 
             config = configparser.ConfigParser()
             read_settings(config, ini_path)
@@ -6868,6 +6881,22 @@ class LudoBackend:
             # what we delete is exactly what we showed as downloaded.
             deleted_roms = 0
             for g in (self._available_games or []):
+                # Other versions of the game, on disk under its record.
+                for version in self._variant_downloads(g).values():
+                    path = version.get('local_path')
+                    if not path or path == g.get('local_path'):
+                        continue
+                    try:
+                        if Path(path).is_dir():
+                            shutil.rmtree(path)
+                        else:
+                            Path(path).unlink()
+                        deleted_roms += 1
+                    except FileNotFoundError:
+                        pass
+                    except Exception as e:
+                        logging.error(f"Reset: failed to delete {path}: {e}")
+                g.pop('_variant_downloads', None)
                 if not g.get('is_downloaded'):
                     continue
                 lp = g.get('local_path')
@@ -6952,6 +6981,15 @@ class LudoBackend:
                     except Exception as e:
                         logging.error(f"Reset: failed to delete save {sp}: {e}")
                         continue
+                    # Ludo's copies of the saves it replaced ("x.srm.backup",
+                    # "x.srm.local-<time>"), whole saves themselves.
+                    if bucket == 'saves':
+                        for old in (*sp.parent.glob(f'{glob.escape(sp.name)}.backup'),
+                                    *sp.parent.glob(f'{glob.escape(sp.name)}.local-*')):
+                            try:
+                                old.unlink()
+                            except OSError as e:
+                                logging.error(f"Reset: could not delete {old}: {e}")
                     # A state carries sidecars RetroArch wrote next to it: the
                     # .png thumbnail shown in the restore UI and the .backup
                     # RetroArch keeps of the last overwrite. Neither is in the
@@ -6991,7 +7029,8 @@ class LudoBackend:
             logging.info(f"Reset complete: {deleted_roms} ROM(s), {deleted_bios} BIOS file(s), "
                          f"{deleted_saves} save/state file(s) deleted")
             return {'success': True, 'deleted_roms': deleted_roms,
-                    'deleted_bios': deleted_bios, 'deleted_saves': deleted_saves}
+                    'deleted_bios': deleted_bios,
+                    'deleted_saves': deleted_saves + wiped_saves, 'kept_saves': kept_saves}
 
         except Exception as e:
             logging.error(f"reset_all_settings error: {e}", exc_info=True)
@@ -7024,6 +7063,8 @@ class LudoBackend:
                 # reset_all_settings deletes ROMs/BIOS, clears sync state, and
                 # sets needs_onboarding; it also stops sync.
                 result = await self.reset_all_settings()
+                if not result.get('success'):
+                    return result       # still signed in, to try again
             else:
                 self._stop_sync()
             if retired:
