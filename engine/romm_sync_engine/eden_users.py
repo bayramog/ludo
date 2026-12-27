@@ -35,6 +35,10 @@ class EdenUsersError(Exception):
 
 
 def profiles_file(data_dir):
+    from . import switch_emulators
+    if switch_emulators.IS_WINDOWS:
+        from . import eden_config
+        return eden_config.nand_dir(data_dir).joinpath(*PROFILES_PATH[1:])
     return Path(data_dir).joinpath(*PROFILES_PATH)
 
 

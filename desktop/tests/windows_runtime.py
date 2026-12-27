@@ -97,10 +97,11 @@ def check_saves(root):
     # anything from the checkout in place of the staged packages.
     tests = root / "tests"
     tests.mkdir()
-    for name in ("test_xbox_saves", "test_wii_saves", "test_save_convert", "test_windows_retroarch",
-                 "test_sigil_saves", "test_switch_nsz"):
+    suites = ("test_save_convert", "test_sigil_saves", "test_switch_nsz", "test_windows_retroarch",
+              "test_windows_portable", "test_windows_switch_saves", "test_windows_switch")
+    for name in ("test_xbox_saves", "test_wii_saves", *suites):
         shutil.copy2(ROOT / f"engine/tests/{name}.py", tests)
-    for name in ("test_save_convert", "test_sigil_saves", "test_switch_nsz", "test_windows_retroarch"):
+    for name in suites:
         subprocess.run([PYTHON, "-B", tests / f"{name}.py"], cwd=root, check=True, timeout=60)
 
     sys.path.append(str(tests))

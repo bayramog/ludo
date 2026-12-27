@@ -4,9 +4,14 @@ Both can be installed at once. Launches, save sync, firmware, keys, updates
 and mods all follow ONE of them, the active one, so a game's save is never
 read from one emulator and restored into the other.
 
-The user's pick is ``[Emulators] switch_emulator``. Without one, or when the
-picked emulator is gone, it is the first installed, Eden before Ryujinx.
+The user's pick is ``[Emulators] switch_emulator``. Without one, the first
+installed wins, Eden before Ryujinx. Windows keeps an explicit choice even
+while its portable drive is absent so sync cannot move to another install.
 """
+
+import os
+
+IS_WINDOWS = os.name == 'nt'
 
 KEYS = ('eden', 'ryujinx')
 DEFAULT = 'eden'
@@ -64,7 +69,7 @@ def executable(key, settings=None):
 def active(settings=None):
     """'eden' or 'ryujinx'."""
     wanted = setting('switch_emulator', settings)
-    if wanted in KEYS and executable(wanted, settings):
+    if wanted in KEYS and (IS_WINDOWS or executable(wanted, settings)):
         return wanted
     for key in KEYS:
         if executable(key, settings):

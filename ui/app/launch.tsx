@@ -353,6 +353,9 @@ export async function runLaunch(romId: number, gameName: string, disc: string | 
         onClick: () => libNavigate('/romm-sync-bios'),
       });
     }
+    if (r?.success && r?.ryujinx_save_pending) {
+      toaster.toast({ title: t('emulators.ryujinxFirstSave'), body: t('emulators.ryujinxFirstSaveBody'), duration: 10000 });
+    }
     if (r?.success && r?.controller_note) {
       toaster.toast({ title: t('emulators.ryujinxControllerTitle'), body: t('emulators.ryujinxController'), duration: 10000 });
     }

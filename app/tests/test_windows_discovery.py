@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from ludo_app import backend
-from romm_sync_engine import paths, sync_core, windows_emulators as windows
+from romm_sync_engine import paths, profiles, switch_emulators, sync_core, windows_emulators as windows
 
 
 class Settings:
@@ -28,6 +28,11 @@ def desktop(monkeypatch, tmp_path):
     monkeypatch.setattr(windows, '_documents', lambda: tmp_path / 'Belgeler')
     monkeypatch.setattr(backend, 'sys', SimpleNamespace(platform='win32'))
     monkeypatch.setattr(sync_core, 'IS_WINDOWS', True)
+    monkeypatch.setattr(switch_emulators, 'IS_WINDOWS', True)
+    monkeypatch.setattr(windows.windows_portable, 'local_drives', lambda: (Path(tmp_path.anchor),))
+    monkeypatch.setattr(windows.windows_portable, 'COMMON_ROOTS', ())
+    monkeypatch.setattr(backend.emulator_saves, 'eden_is_running', lambda: False)
+    monkeypatch.setattr(backend.emulator_saves, 'ryujinx_is_running', lambda: False)
     b = backend.LudoBackend.__new__(backend.LudoBackend)
     b._settings = Settings()
     b._romm_client = None
@@ -77,7 +82,7 @@ def test_windows_profile_roots_preserve_w2(desktop, tmp_path, monkeypatch):
 def test_windows_build_picker_and_custom_paths(desktop, tmp_path):
     stable = tmp_path / 'ProgramFiles' / 'eden' / 'eden.exe'
     nightly = Path.home() / 'Emulators' / 'Eden Nightly' / 'eden.exe'
-    data = tmp_path / 'Oyun Arşivi' / 'Kayıtlar'
+    data = nightly.parent / 'user'
     for exe in (stable, nightly):
         exe.parent.mkdir(parents=True)
         exe.touch()
@@ -92,7 +97,8 @@ def test_windows_build_picker_and_custom_paths(desktop, tmp_path):
     assert sync_core.find_standalone_executable('eden', spec, desktop._settings) == str(nightly)
     assert windows.data_dir('eden', nightly, desktop._settings) == data
     before = desktop._settings.values.copy()
-    for key, exe, root in [('eden', str(stable), str(data / 'missing')),
+    for key, exe, root in [('eden', str(stable), str(data)),
+                           ('eden', str(stable), str(data / 'missing')),
                            ('eden', str(data), ''), ('unknown', str(stable), '')]:
         assert not asyncio.run(desktop.set_windows_emulator_paths(key, exe, root))['success']
         assert desktop._settings.values == before
@@ -132,3 +138,43 @@ def test_library_paths_are_checked_as_a_group(desktop, tmp_path):
     assert desktop._settings.get('Download', 'state_directory') == folder
     assert asyncio.run(change(state_directory=''))['success']
     assert desktop._settings.get('Download', 'state_directory') == ''
+
+
+
+def test_scan_never_pins_or_runs_an_executable(desktop, tmp_path):
+    exe = tmp_path / 'Diğer' / 'a' / 'b' / 'Ryujinx.exe'
+    exe.parent.mkdir(parents=True)
+    exe.touch()
+    scan = desktop.scan_windows_emulators
+    result = asyncio.run(scan('ryujinx', str(tmp_path)))
+    assert result['success'] and not result['truncated']
+    assert [row['path'] for row in result['builds']] == [str(exe)]
+    assert not asyncio.run(scan('ryujinx', 'relative'))['success']
+    assert not asyncio.run(scan('other', str(tmp_path)))['success']
+    assert desktop._settings.values == {}
+
+
+def test_cannot_change_switch_settings_during_play(desktop, tmp_path, monkeypatch):
+    exe = tmp_path / 'Ryujinx.exe'
+    exe.touch()
+    desktop._settings.set('Emulators', 'ryujinx_path', str(exe))
+    before = desktop._settings.values.copy()
+    desktop._auto_sync = object()
+    monkeypatch.setattr(backend.emulator_saves, 'eden_is_running', lambda: True)
+    change = desktop.set_windows_emulator_paths('ryujinx', str(exe), str(tmp_path))
+    assert asyncio.run(change)['status'] == 'running'
+    assert asyncio.run(desktop.set_switch_emulator('ryujinx'))['status'] == 'running'
+    assert desktop._settings.values == before
+
+
+def test_ryujinx_first_save_hint_is_read_only(desktop, tmp_path, monkeypatch):
+    desktop._auto_sync = object()
+    monkeypatch.setattr(switch_emulators, 'active', lambda settings: 'ryujinx')
+    monkeypatch.setattr(desktop, '_switch_identity', lambda *args: {'base_id': 'abcd'})
+    monkeypatch.setattr(backend.ryujinx, 'data_dir', lambda settings: tmp_path)
+    monkeypatch.setattr(profiles, 'ryujinx_user', lambda create: None if not create else pytest.fail())
+    monkeypatch.setattr(backend.ryujinx, 'current_user', lambda base: 'user')
+    assert desktop._ryujinx_save_pending({})
+    assert not list(tmp_path.iterdir())
+    monkeypatch.setattr(backend.ryujinx, 'save_parts', lambda *args: {'ABCD': {}})
+    assert not desktop._ryujinx_save_pending({})

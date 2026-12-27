@@ -116,7 +116,15 @@ class ContainerError(Exception):
 def eden_content_dir(extra_data_dir=None, create=False):
     """Where Eden expects installed updates and DLC, or None when Eden is absent."""
     for data_dir in eden_data_dirs(extra_data_dir):
-        target = data_dir.joinpath(*_EDEN_CONTENT_DIR)
+        from . import switch_emulators
+        if switch_emulators.IS_WINDOWS:
+            from . import eden_config
+            try:
+                target = eden_config.nand_dir(data_dir).joinpath(*_EDEN_CONTENT_DIR[1:])
+            except ValueError:
+                return None
+        else:
+            target = data_dir.joinpath(*_EDEN_CONTENT_DIR)
         if target.is_dir():
             return target
         if create:

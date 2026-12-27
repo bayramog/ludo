@@ -29,6 +29,7 @@ import re
 import shutil
 from pathlib import Path
 
+from . import switch_emulators
 from .emulator_saves import eden_data_dirs, eden_is_running
 
 log = logging.getLogger(__name__)
@@ -51,6 +52,11 @@ def config_path(extra_config_dir=None):
     naming an install means that install, and silently falling back would write
     into an emulator the caller never named.
     """
+    if not extra_config_dir and switch_emulators.IS_WINDOWS:
+        dirs = eden_data_dirs()
+        if not dirs:
+            return None
+        extra_config_dir = dirs[0] / 'config'
     if extra_config_dir:
         candidate = Path(extra_config_dir).expanduser() / 'qt-config.ini'
         return candidate if candidate.is_file() else None
@@ -157,7 +163,7 @@ def register_external_content_dir(directory, extra_config_dir=None):
 
     existing = external_content_dirs(extra_config_dir)
     index = len(existing) + 1
-    value = str(Path(directory).expanduser())
+    value = Path(directory).expanduser().as_posix()
 
     size_key = _ARRAY + '\\size'
     size_line = f"{size_key}={index}"
@@ -500,26 +506,93 @@ def add_ons_enabled(title_id, extra_config_dir=None):
     }
 
 
-def _setting(section, key, extra_config_dir=None):
+def _setting(section, key, extra_config_dir=None, *, strict=False):
     """One value from Eden's config, unquoted, or ''."""
-    path = config_path(extra_config_dir)
+    if strict and extra_config_dir:
+        path = Path(extra_config_dir) / 'qt-config.ini'
+    else:
+        path = config_path(extra_config_dir)
     if path is None:
         return ''
     try:
-        lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
-    except OSError:
+        lines = path.read_text(encoding='utf-8-sig',
+                               errors='strict' if strict else 'replace').splitlines()
+    except FileNotFoundError:
+        return ''
+    except (OSError, UnicodeError) as error:
+        if strict:
+            raise ValueError('Cannot read the selected Eden configuration') from error
         return ''
     inside = False
     for line in lines:
         stripped = line.strip()
         if stripped.startswith('[') and stripped.endswith(']'):
-            inside = stripped == section
+            inside = stripped.replace(' ', '%20') == section
             continue
         if inside:
             k, sep, value = line.partition('=')
             if sep and k.strip() == key:
                 return value.strip().strip('"')
     return ''
+
+
+def _data_dir(data_dir):
+    if data_dir is not None:
+        return Path(data_dir)
+    dirs = eden_data_dirs()
+    if not dirs:
+        raise ValueError('Cannot determine the selected Eden data directory')
+    return dirs[0]
+
+
+def _storage_dir(data, key):
+    """Eden reads these paths literally, even with a true \\default flag.
+
+    SetEdenPath accepts only existing folders. Never create a disconnected
+    custom folder or silently write into a different installation instead.
+    """
+    if not switch_emulators.IS_WINDOWS:
+        return None
+    value = _setting('[Data%20Storage]', key, data / 'config', strict=True)
+    if not value:
+        return None
+    path = Path(value)
+    if not path.is_absolute() or not path.is_dir():
+        raise ValueError(f'Eden {key} is unavailable')
+    return path
+
+
+def nand_dir(data_dir=None):
+    """System data, including profiles and firmware, belongs to the NAND."""
+    data = _data_dir(data_dir)
+    return _storage_dir(data, 'nand_directory') or data / 'nand'
+
+
+def save_root(data_dir=None):
+    """SaveDir can be outside the NAND. Its user/save suffix is fixed."""
+    data = _data_dir(data_dir)
+    base = _storage_dir(data, 'save_directory') or nand_dir(data)
+    return base / 'user' / 'save'
+
+
+def current_user(data_dir):
+    """A Windows account must be selected in this install's own user list."""
+    from . import eden_users
+    try:
+        listed = eden_users.users(data_dir)
+        if not listed:
+            return None
+        config = Path(data_dir) / 'config'
+        default = _setting('[System]', r'current_user\default', config, strict=True)
+        if default.lower() in ('true', '1'):
+            return listed[0]
+        selected = _setting('[System]', 'current_user', config, strict=True)
+        if not selected:
+            return listed[0] if len(listed) == 1 else None
+        index = int(selected)
+        return listed[index] if 0 <= index < len(listed) else None
+    except (OSError, ValueError):
+        return None
 
 
 def mod_load_root(extra_config_dir=None):

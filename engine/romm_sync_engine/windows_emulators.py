@@ -2,13 +2,14 @@
 
 The build picker, launch path and save readers must agree on an installation.
 Never start a binary to identify it, search the working directory or walk
-arbitrary ROM trees. A portable install elsewhere can always be pinned.
+arbitrary trees during automatic discovery. Deeper searches are opt-in.
 """
 import os
 from functools import lru_cache
+from itertools import islice
 from pathlib import Path
 
-from . import switch_emulators
+from . import switch_emulators, windows_portable
 
 # Also recognise readers that don't yet have a native launch spec. Finding
 # one must not turn a save-only integration into a playable platform.
@@ -59,11 +60,14 @@ def _documents():
     return Path.home() / 'Documents'
 
 
-@lru_cache(maxsize=32)
-def _children(base, modified_ns):
+@lru_cache(maxsize=64)
+def _children(base, modified_ns, portable):
     # All emulator lookups share these roots. A changed directory timestamp
     # invalidates just that root, without a lasting cache of executable paths.
-    return tuple(sorted(base.iterdir(), key=lambda p: p.name.casefold()))
+    with os.scandir(base) as entries:
+        # A drive root or Games folder can hold a whole ROM collection.
+        folders = islice(entries, 1024) if portable else entries
+        return tuple(sorted((Path(e.path) for e in folders), key=lambda p: p.name.casefold()))
 
 
 def _locations(key, spec):
@@ -71,25 +75,36 @@ def _locations(key, spec):
     local = _folder('LOCALAPPDATA', home / 'AppData' / 'Local')
     names = {key.casefold(), spec['name'].casefold()}
     names.update(n.casefold() for n in spec['binaries'])
-    # One level only, so side-by-side builds like "Eden Nightly" and
-    # "PCSX2-v2.9" appear separately, in a deterministic order.
-    for base in (_folder('ProgramFiles', None), _folder('ProgramFiles(x86)', None),
-                 local / 'Programs', local, _folder('APPDATA', home / 'AppData' / 'Roaming'),
-                 home / 'Emulators', home / 'Games', _documents() / 'Emulators'):
-        if base is None:
-            continue
+    drives = windows_portable.local_drives()
+
+    def installs(base, portable=False):
+        if base is None or not windows_portable.directory(base, drives):
+            return
+        if portable:
+            yield base
         try:
-            for folder in _children(base, base.stat().st_mtime_ns):
+            # One level only, including side-by-side builds like "Eden Nightly".
+            for folder in _children(base, base.stat().st_mtime_ns, portable):
                 name = folder.name.casefold()
                 if name in names or any(name.startswith((n + ' ', n + '-', n + '_'))
                                         for n in names):
-                    yield folder
+                    if windows_portable.directory(folder, drives):
+                        yield folder
         except OSError:
-            continue
+            return
+
+    for base in (_folder('ProgramFiles', None), _folder('ProgramFiles(x86)', None),
+                 local / 'Programs', local, _folder('APPDATA', home / 'AppData' / 'Roaming'),
+                 home / 'Emulators', home / 'Games', _documents() / 'Emulators'):
+        yield from installs(base)
     for entry in os.environ.get('PATH', '').split(os.pathsep):
         path = Path(entry.strip('"'))
-        if path.is_absolute():
+        if windows_portable.directory(path, drives):
             yield path
+    # Keep existing install and PATH precedence when a USB drive is attached.
+    for drive in drives:
+        for relative in windows_portable.COMMON_ROOTS:
+            yield from installs(drive / relative, portable=True)
 
 
 def candidates(key, spec):
@@ -100,7 +115,7 @@ def candidates(key, spec):
             if path in seen:
                 continue
             seen.add(path)
-            if path.is_file():
+            if windows_portable.regular_file(path):
                 yield str(path)
 
 
@@ -109,8 +124,22 @@ def builds(key, spec):
     found = list(candidates(key, spec))
     auto = next((exe for exe in found if standalone_usable(spec, exe)),
                 found[0] if found else '')
-    return [{'path': exe, 'label': f"{spec['name']} ({Path(exe).parent.name})",
+    return _build_rows(spec, found, auto)
+
+
+def _build_rows(spec, found, auto=None):
+    # "Eden" can be the folder name on more than one volume.
+    return [{'path': exe, 'label': f"{spec['name']} ({Path(exe).parent})",
              'kind': 'path', 'current': exe == auto} for exe in found]
+
+
+def scan_portable(key, root):
+    spec = specs().get(key)
+    if not spec or not spec.get('binaries'):
+        raise ValueError('Unknown Windows emulator.')
+    paths, truncated, skipped = windows_portable.scan(root, spec['binaries'])
+    return {'builds': _build_rows(spec, sorted(paths, key=str.casefold)),
+            'truncated': truncated, 'skipped': skipped}
 
 
 def executable(key, spec, settings=None):
@@ -120,7 +149,10 @@ def executable(key, spec, settings=None):
         try:
             return str(validate_executable(custom))
         except (OSError, ValueError):
-            pass  # A removed build falls back to the usual search.
+            # A detached portable Switch build may have its own user and NAND.
+            # Keep the pin until the drive returns or the user chooses again.
+            if key in switch_emulators.KEYS:
+                return ''
     first = ''
     for exe in candidates(key, spec):
         if standalone_usable(spec, exe):
@@ -163,4 +195,15 @@ def status(settings):
                      'data_directory': str(data_dir(key, exe, settings)),
                      'custom_path': switch_emulators.setting(f'{key}_path', settings),
                      'custom_data_directory': switch_emulators.setting(f'{key}_data_dir', settings)})
+        if exe and key in switch_emulators.KEYS:
+            from . import eden_config, ryujinx, windows_switch
+            data = Path(rows[-1]['data_directory'])
+            try:
+                if key == 'eden' and windows_switch.eden_root_matches(exe, data):
+                    rows[-1]['save_directory'] = str(eden_config.save_root(data))
+                elif key == 'ryujinx' and windows_switch.ryujinx_root_matches(exe, data):
+                    rows[-1]['save_directory'] = str(data.joinpath(*ryujinx.SAVE_ROOT))
+            except (OSError, ValueError):
+                # Keep the build picker accessible if a save drive is offline.
+                pass
     return rows

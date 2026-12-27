@@ -52,7 +52,7 @@ def configured_data_dir(settings=None):
 
 def data_dir_for(executable, settings=None):
     """The data folder the Ryujinx at ``executable`` uses, existing or not."""
-    if os.name == 'nt':
+    if switch_emulators.IS_WINDOWS:
         from . import windows_emulators
         return windows_emulators.data_dir('ryujinx', executable, settings)
     own = configured_data_dir(settings)
@@ -72,7 +72,12 @@ def data_dir_for(executable, settings=None):
 
 def data_dir(settings=None):
     """The active install's data folder, or None when it doesn't exist yet."""
-    path = data_dir_for(switch_emulators.executable('ryujinx', settings), settings)
+    exe = switch_emulators.executable('ryujinx', settings)
+    path = data_dir_for(exe, settings)
+    if switch_emulators.IS_WINDOWS:
+        from . import windows_switch
+        if not exe or not windows_switch.ryujinx_root_matches(exe, path):
+            return None
     return path if path.is_dir() else None
 
 
@@ -211,17 +216,32 @@ def _profiles_path(base):
 
 def users(base):
     """[{'user_id', 'name'}] in Ryujinx's order, [] when it never ran."""
-    listed = _read_json(_profiles_path(base), {}).get('profiles') or []
+    return _users(_read_json(_profiles_path(base), {}))
+
+
+def _users(data):
+    listed = data.get('profiles')
+    if not isinstance(listed, list):
+        return []
     return [{'user_id': str(p.get('user_id') or '').lower(), 'name': p.get('name') or ''}
             for p in listed if isinstance(p, dict) and p.get('user_id')]
 
 
 def current_user(base):
     """The user a game started without -p plays as."""
-    last = str(_read_json(_profiles_path(base), {}).get('last_opened') or '').lower()
-    if last and last in {u['user_id'] for u in users(base)}:
+    data = _read_json(_profiles_path(base), {})
+    last = str(data.get('last_opened') or '').lower()
+    ids = [u['user_id'] for u in _users(data)]
+    if switch_emulators.IS_WINDOWS:
+        # An unmounted portable drive or an unreadable list must never
+        # redirect a restore into Ryujinx's hard-coded default account.
+        if not last and len(ids) == 1:
+            last = ids[0]
+        if (ids.count(last) != 1 or not re.fullmatch('[0-9a-f]{32}', last)
+                or last == '0' * 32):
+            return None
         return last
-    return DEFAULT_USER
+    return last if last and last in ids else DEFAULT_USER
 
 
 def add_user(base, name, user_id=None):
@@ -257,6 +277,8 @@ def launch_user_args(base, user_id):
     name = next((u['name'] for u in listed if u['user_id'] == user_id), None)
     if not name:
         return []
+    if switch_emulators.IS_WINDOWS and sum(u['name'] == name for u in listed) != 1:
+        return []
     first = next(u for u in listed if u['name'] == name)
     return ['-p', name] if first['user_id'] == user_id else []
 
@@ -290,6 +312,8 @@ def save_folders(base, user_id):
 def save_parts(base, user_id):
     """{title_id: {'account': folder, 'device': folder}}, those a game has: one
     user's saves and the ones the whole console shares."""
+    if switch_emulators.IS_WINDOWS and not user_id:
+        return {}
     found = {}
     try:
         folders = sorted(p for p in Path(base).joinpath(*SAVE_ROOT).iterdir()
@@ -297,6 +321,14 @@ def save_parts(base, user_id):
     except OSError:
         return {}
     for folder in folders:
+        if switch_emulators.IS_WINDOWS:
+            # Backup copies and orphaned ExtraData files are not indexed
+            # game saves. Never manufacture a new /0 for one of those.
+            if not re.fullmatch('[0-9a-fA-F]{16}', folder.name):
+                continue
+            data = committed_dir(folder)
+            if not data.is_dir() or data.is_symlink() or (folder / '0').is_symlink():
+                continue
         info = read_extra_data(folder)
         if not info or not title_ids.is_switch_title_id(info['title_id']):
             continue

@@ -18,6 +18,9 @@ const status = {
   windows_emulators: [{
     key: "pcsx2", name: "PCSX2", executable: "", custom_path: "",
     data_directory: data, custom_data_directory: data,
+  }, {
+    key: "ryujinx", name: "Ryujinx", executable: "", custom_path: "",
+    data_directory: data, custom_data_directory: data, save_directory: data + "\\bis\\user\\save",
   }],
 };
 
@@ -58,6 +61,27 @@ describe("Windows emulator paths", { skip }, () => {
       await r.activateText("PCSX2");
       await r.activateText("Choose an .exe file");
       assert.deepEqual(calls, [["pcsx2", exe, data]]);
+    }));
+
+  test("scanning a portable tree waits for the user to select a result", () =>
+    onPage("/romm-sync-emulators", "set_windows_emulator_paths", async (r, calls) => {
+      const path = data + "\\A\\B\\Ryujinx.exe";
+      const scans = [];
+      await r.page.route("**/api/scan_windows_emulators", (route) => {
+        scans.push(route.request().postDataJSON().args);
+        return route.fulfill({ json: { result: {
+          success: true, truncated: true, builds: [{ path, label: "Ryujinx nightly" }],
+        } } });
+      });
+      await r.activateText("Ryujinx");
+      assert.ok((await r.probe()).text.includes(data + "\\bis\\user\\save"));
+      await r.activateText("Search a drive or folder");
+      await r.page.getByText("Ryujinx nightly").first().waitFor();
+      assert.deepEqual(scans, [["ryujinx", data]]);
+      assert.deepEqual(calls, []);
+      assert.match((await r.probe()).text, /Some folders could not be searched/);
+      await r.activateText("Ryujinx nightly");
+      assert.deepEqual(calls, [["ryujinx", path, data]]);
     }));
 
   test("save states have a separate folder and manual updates replace the Linux updater", () =>

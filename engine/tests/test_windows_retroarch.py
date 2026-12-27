@@ -111,6 +111,24 @@ def check(root):
     cmd, error = ra.build_launch_command(game, 'Game Boy Advance', platform_slug='gba')
     assert not error and cmd[2] == str(other / 'gpsp_libretro.dll')
 
+    # The same config can put either tree inside the other, share a single
+    # folder, or point at entirely separate locations. Discover each file once.
+    del settings.data['Download', 'state_directory']
+    for layout, (save, state) in enumerate((('S', 'S/T'), ('T/S', 'T'), ('A', 'A'), ('S', 'T'))):
+        base = root / str(layout)
+        saves, states = base / save, base / state
+        for folder in (saves, states):
+            folder.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(f'savefile_directory = "{saves}"\nsavestate_directory = "{states}"\n',
+                       encoding='utf-8')
+        (saves / 'Test.srm').touch()
+        (states / 'Test.state3').touch()
+        ra._resolve_installation()
+        assert ra.save_dirs == {'saves': saves, 'states': states}
+        files = ra.get_save_files()
+        assert [Path(f['path']) for f in files['saves']] == [saves / 'Test.srm']
+        assert [Path(f['path']) for f in files['states']] == [states / 'Test.state3']
+
     cfg.unlink()
     roaming = windows_retroarch.roaming_dir()
     roaming.mkdir(parents=True, exist_ok=True)

@@ -54,9 +54,14 @@ def installer():
         raise switch_mods.ModError('Open Eden once before installing mods')
     if len(data) > 1:
         raise switch_mods.ModError('Multiple Eden data folders found; the target installation is ambiguous')
-    known = dict(zip((Path(p).expanduser().resolve() for p in emulator_saves.EDEN_DATA_DIRS),
-                     (Path(p).expanduser() for p in eden_config.EDEN_CONFIG_DIRS)))
-    config = known.get(data[0].resolve())
+    if switch_emulators.IS_WINDOWS:
+        config = data[0] / 'config'
+        if not eden_config.config_path(config):
+            raise switch_mods.ModError('Open this Eden build once to create its configuration')
+    else:
+        known = dict(zip((Path(p).expanduser().resolve() for p in emulator_saves.EDEN_DATA_DIRS),
+                         (Path(p).expanduser() for p in eden_config.EDEN_CONFIG_DIRS)))
+        config = known.get(data[0].resolve())
     if config is None or eden_config.config_path(config) is None:
         raise switch_mods.ModError('A matching native or Flatpak Eden configuration was not found')
     load = eden_config.mod_load_root(config)

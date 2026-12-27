@@ -62,7 +62,7 @@ _DEVICE_SAVE_TITLES = frozenset((
 
 # Installed system firmware. Flat: a live install holds 229 .nca files here and
 # no subdirectories at all.
-_EDEN_FIRMWARE_DIR = ('nand', 'system', 'Contents', 'registered')
+_EDEN_FIRMWARE_DIR = ('system', 'Contents', 'registered')
 
 # Key files that ride along in a firmware archive, written into Eden's keys/
 # directory rather than the firmware directory. Every Switch firmware
@@ -127,12 +127,15 @@ def eden_data_dirs(extra=None):
     would only misreport; installing firmware would modify an emulator the
     caller never named.
     """
+    if switch_emulators.IS_WINDOWS:
+        from . import windows_switch
+        exe = switch_emulators.executable('eden')
+        path = eden_install_data_dir(exe)
+        if not path or (extra and not windows_switch.eden_root_matches(exe, extra)):
+            return []
+        return [path] if path.is_dir() else []
     if extra:
         path = Path(extra).expanduser()
-        return [path] if path.is_dir() else []
-
-    if os.name == 'nt':
-        path = eden_data_dir_for(switch_emulators.executable('eden'))
         return [path] if path.is_dir() else []
 
     candidates = []
@@ -151,20 +154,28 @@ def eden_data_dirs(extra=None):
 
 def eden_data_dir_for(executable):
     """The data directory the Eden at ``executable`` uses, existing or not."""
-    if os.name == 'nt':
-        from . import windows_emulators
-        return windows_emulators.data_dir('eden', executable)
+    if switch_emulators.IS_WINDOWS:
+        from . import windows_switch
+        return windows_switch.eden_root(executable)
     if str(executable or '').startswith('flatpak:'):
         return Path(EDEN_DATA_DIRS[0]).expanduser()
     return Path(os.environ.get('EDEN_DATA_DIR') or EDEN_DATA_DIRS[1]).expanduser()
 
 
-def eden_install_data_dir():
+def eden_install_data_dir(exe=None):
     """Data directory of the Eden Ludo would launch, or None when no Eden is
     installed. Unlike eden_data_dirs, it need not exist yet: Eden makes it on
     its first start."""
-    exe = switch_emulators.executable('eden')
-    return eden_data_dir_for(exe) if exe else None
+    if exe is None:
+        exe = switch_emulators.executable('eden')
+    if not exe:
+        return None
+    if switch_emulators.IS_WINDOWS:
+        from . import windows_switch
+        custom = switch_emulators.setting('eden_data_dir')
+        if custom and not windows_switch.eden_root_matches(exe, custom):
+            return None
+    return eden_data_dir_for(exe)
 
 
 def ryujinx_active(extra_data_dir=None):
@@ -193,6 +204,11 @@ def switch_install_data_dir():
     """Data folder of the active Switch emulator (it need not exist yet), or
     None when none is installed."""
     if ryujinx_active():
+        if switch_emulators.IS_WINDOWS:
+            if ryujinx.configured_data_dir():
+                return ryujinx.data_dir()
+            exe = switch_emulators.executable('ryujinx')
+            return ryujinx.data_dir_for(exe) if exe else None
         return ryujinx.data_dir_for(switch_emulators.executable('ryujinx'))
     return eden_install_data_dir()
 
@@ -319,11 +335,57 @@ def _newest_mtime(directory):
     return newest
 
 
-def _profile_eden_user():
-    """The current profile's Eden user (see profiles.eden_user): None when
-    profiles are not in use, else {'save_dir'} or {'error'}."""
+def _profile_eden_user(data_dir=None):
+    """Current profile, or Eden's selected account on Windows without profiles."""
     from . import profiles
-    return profiles.eden_user(create=True)
+    user = profiles.eden_user(create=True, data_dir=data_dir)
+    if user is None and switch_emulators.IS_WINDOWS:
+        from . import eden_config
+        return eden_config.current_user(data_dir) or {'error': 'Cannot identify the Eden user'}
+    return user
+
+
+def _eden_titles(parent):
+    """Only immediate title directories. Do not mistake a backup for a save."""
+    try:
+        return {p.name.upper() for p in parent.iterdir()
+                if title_ids.is_switch_title_id(p.name) and not p.is_symlink() and p.is_dir()}
+    except OSError:
+        return set()
+
+
+def _windows_eden_paths(extra, title_id=None):
+    """Eden's SaveDataFactory picks an existing modern /0 first, even if
+    empty. For new saves it still uses the old, byte-reversed user ID.
+    Resolve discovery and restore together to avoid choosing by timestamp.
+    """
+    from . import eden_config, profiles
+    dirs = eden_data_dirs(extra)
+    if not dirs or (title_id is not None and not title_ids.is_switch_title_id(title_id)):
+        return
+    try:
+        root = eden_config.save_root(dirs[0])
+        user = _profile_eden_user(dirs[0])
+    except (OSError, ValueError) as error:
+        log.info("Eden saves skipped: %s", error)
+        return
+    if 'error' in user:
+        log.info("Eden saves skipped for this profile: %s", user['error'])
+        return
+    legacy = root / ('0' * 16)
+    layouts = [('account', legacy / user['save_dir'], root / 'account' / user['uuid'])]
+    if not profiles.profiles_in_use():
+        layouts.append(('device', legacy / _DEVICE_USER, root / 'device'))
+    for part, old, new in layouts:
+        titles = ([title_id.upper()] if title_id is not None else
+                  sorted(_eden_titles(old) | _eden_titles(new)))
+        for title in titles:
+            modern = new / (title[:-2] + '00') / '0'
+            path = modern if modern.is_dir() else old / title
+            if path.is_symlink() or path.parent.is_symlink():
+                continue
+            if title_id is not None or path.is_dir():
+                yield title, part, path
 
 
 def find_eden_saves(extra_data_dir=None):
@@ -341,6 +403,12 @@ def find_eden_saves(extra_data_dir=None):
     save to all of them.
     """
     best = {}
+    if switch_emulators.IS_WINDOWS:
+        for title_id, part, directory in _windows_eden_paths(extra_data_dir):
+            modified = _newest_mtime(directory)
+            if modified is not None:
+                best.setdefault(title_id, {})[part] = (directory, modified)
+        return [_save_row(title_id, found) for title_id, found in best.items()]
     user = _profile_eden_user()
     if user and 'error' in user:
         log.info("Eden saves skipped for this profile: %s", user['error'])
@@ -541,8 +609,12 @@ def eden_firmware_dir(extra_data_dir=None, create=False):
     every one an .nca — so "installed firmware" means the NCAs sitting flat in
     this directory, and nothing else.
     """
+    from . import eden_config
     for data_dir in eden_data_dirs(extra_data_dir):
-        target = data_dir.joinpath(*_EDEN_FIRMWARE_DIR)
+        try:
+            target = eden_config.nand_dir(data_dir).joinpath(*_EDEN_FIRMWARE_DIR)
+        except ValueError:
+            continue
         if target.is_dir():
             return target
         if create:
@@ -963,11 +1035,12 @@ def detected_firmware_version(extra_data_dir=None):
     if ryujinx_active(extra_data_dir):
         base = ryujinx.data_dir()
         return ryujinx.detected_firmware_version(base) if base else None
+    from . import eden_config
     for data_dir in eden_data_dirs(extra_data_dir):
-        registered = data_dir.joinpath(*_EDEN_FIRMWARE_DIR)
         try:
+            registered = eden_config.nand_dir(data_dir).joinpath(*_EDEN_FIRMWARE_DIR)
             fw_mtime = registered.stat().st_mtime
-        except OSError:
+        except (OSError, ValueError):
             continue
         for name in ('eden_log.txt', 'eden_log.txt.old.txt'):
             log = data_dir / 'log' / name
@@ -1160,6 +1233,9 @@ def eden_pids():
     Cheap /proc scan rather than a dependency -- a false negative only costs
     the caller its guard, and a false positive only defers what it guards.
     """
+    if os.name == 'nt':
+        from . import windows_switch
+        return windows_switch.pids('eden')
     return _pids_named('eden')
 
 
@@ -1223,6 +1299,9 @@ _RYUJINX_COMMS = ('ryujinx', 'ryubing', 'kenji')
 
 def ryujinx_pids():
     """PIDs of the running Ryujinx processes, forks included."""
+    if os.name == 'nt':
+        from . import windows_switch
+        return windows_switch.pids('ryujinx')
     return [pid for comm in _RYUJINX_COMMS for pid in _pids_named(comm)]
 
 
@@ -1253,11 +1332,15 @@ def close_eden(timeout=10.0):
 
 
 def _close(pids, name, timeout):
-    for pid in pids():
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError as e:
-            log.debug("could not signal %s (%s): %s", name, pid, e)
+    if os.name == 'nt':
+        from . import windows_switch
+        windows_switch.request_close(pids())
+    else:
+        for pid in pids():
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError as e:
+                log.debug("could not signal %s (%s): %s", name, pid, e)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if not pids():
@@ -1277,6 +1360,13 @@ def eden_restore_dir(title_id, extra_data_dir=None, part=None):
     ``part`` asks for the 'account' or the 'device' save, by default the one
     the game has. A device save has one place, whoever plays.
     """
+    if switch_emulators.IS_WINDOWS:
+        if not title_id:
+            return None
+        choices = {p: path for _, p, path in _windows_eden_paths(extra_data_dir, title_id)}
+        if part:
+            return choices.get(part)
+        return next((p for p in choices.values() if p.is_dir()), choices.get('account'))
     for save in find_eden_saves(extra_data_dir):
         if save['title_id'].lower() == title_id.lower():
             found = save['parts'].get(part) if part else save['path']

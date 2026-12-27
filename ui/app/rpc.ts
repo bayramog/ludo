@@ -71,8 +71,11 @@ export const listEmulatorBuilds = callable<[string], {
 export const setSwitchEmulator = callable<[string], {
   success: boolean; status: string; copied?: number }>("set_switch_emulator");
 export const setEmulatorBuild = callable<[string, string], any>("set_emulator_build");
+export const scanWindowsEmulators = callable<[string, string], {
+  success: boolean; builds: EmulatorBuild[]; truncated?: boolean; skipped?: number;
+}>("scan_windows_emulators");
 export const setWindowsEmulatorPaths = callable<[string, string, string], {
-  success: boolean; message?: string;
+  success: boolean; message?: string; status?: string;
 }>("set_windows_emulator_paths");
 export const getSyncIndicator = callable<[], any>("get_sync_indicator");
 // Notification switches: the master mute and the connect/disconnect pair.

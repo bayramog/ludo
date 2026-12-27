@@ -10729,6 +10729,17 @@ class LudoBackend:
             logging.error(f"get_romm_artwork error: {e}", exc_info=True)
             return {'success': False, 'art': {}}
 
+    async def scan_windows_emulators(self, key: str, root: str):
+        """Search only the local folder the user picked, off the RPC loop.
+        A match is a suggestion, never a change of the active emulator."""
+        if sys.platform != 'win32' or key not in windows_emulators.specs():
+            return {'success': False, 'builds': []}
+        try:
+            result = await asyncio.to_thread(windows_emulators.scan_portable, key, root)
+            return {'success': True, **result}
+        except (OSError, ValueError):
+            return {'success': False, 'builds': []}
+
     async def set_windows_emulator_paths(self, key: str, executable: str, data_directory: str):
         """Pin an installation and its existing data folder, or clear either override."""
         if sys.platform != 'win32' or key not in windows_emulators.specs():
@@ -10749,6 +10760,20 @@ class LudoBackend:
             changes = {f'{key}_path': exe, f'{key}_data_dir': data}
             if all(self._settings.get('Emulators', k, '') == v for k, v in changes.items()):
                 return {'success': True}
+            if key in switch_emulators.KEYS:
+                if await asyncio.to_thread(lambda: emulator_saves.eden_is_running()
+                                           or emulator_saves.ryujinx_is_running()):
+                    return {'success': False, 'status': 'running'}
+                if data:
+                    from romm_sync_engine import windows_switch
+                    chosen = exe or await asyncio.to_thread(
+                        lambda: next(windows_emulators.candidates(
+                            key, windows_emulators.specs()[key]), ''))
+                    if key == 'ryujinx' and not windows_switch.ryujinx_root_matches(chosen, data):
+                        return {'success': False, 'message': 'Choose a different Ryujinx data folder.'}
+                    if key == 'eden' and not windows_switch.eden_root_matches(chosen, data):
+                        return {'success': False, 'status': 'eden-root',
+                                'message': 'Choose the data folder used by this Eden build.'}
             self._stop_sync()
             try:
                 for option, value in changes.items():
@@ -13419,6 +13444,9 @@ class LudoBackend:
                 # disk, and silence there reads as a stall.
                 out['bios_fetched'] = bios_fetched
             switch_gap = self._switch_gap(g)
+            if ok and sys.platform == 'win32' and self._platform_slug_for(g).lower() == 'switch':
+                if await asyncio.to_thread(self._ryujinx_save_pending, g):
+                    out['ryujinx_save_pending'] = True
             if switch_gap:
                 out['switch_warning'] = switch_gap
             elif ok and self._ryujinx_controller_note(g):
@@ -13821,6 +13849,29 @@ class LudoBackend:
         except Exception as e:
             logging.debug(f"switch firmware check failed: {e}")
             return {}
+
+    def _ryujinx_save_pending(self, game: dict) -> bool:
+        """A Ryujinx restore needs its own per-title metadata. Never create
+        an account or a save allocation just to show the first-run message."""
+        try:
+            if switch_emulators.active(self._settings) != 'ryujinx':
+                return False
+            sync = self._auto_sync
+            info = self._switch_identity(sync, game) if sync else None
+            if not info or not info.get('base_id'):
+                return False
+            from romm_sync_engine import profiles
+            base = ryujinx.data_dir(self._settings)
+            if not base:
+                return True
+            user = profiles.ryujinx_user(create=False)
+            uid = user.get('user_id') if user else ryujinx.current_user(base)
+            if not uid:
+                return False
+            return info['base_id'].upper() not in ryujinx.save_parts(base, uid)
+        except Exception as e:
+            logging.debug("Ryujinx save allocation check failed: %s", e)
+            return False
 
     def _ryujinx_controller_note(self, game: dict) -> bool:
         """True once: the first Switch launch in Ryujinx with no controller set

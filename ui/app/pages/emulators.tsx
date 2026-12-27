@@ -303,6 +303,7 @@ function WindowsBuildModal(props: WindowsPathProps) {
       footer={<div style={{ wordBreak: 'break-all' }}>
         <div>{t('folders.emulatorPath')} · {emu.custom_path || emu.executable || t('folders.notSet')}</div>
         <div>{t('emulators.dataFolder')} · {emu.custom_data_directory || emu.data_directory || t('folders.autoDetect')}</div>
+        {emu.save_directory && <div>{t('folders.saveFolder')} · {emu.save_directory}</div>}
       </div>}>
       <WindowsEmulatorPaths {...props} />
     </ChoiceModal>

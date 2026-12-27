@@ -10546,10 +10546,14 @@ class RetroArchInterface:
             rom_path = Path(xenia.resolve_rom(rom_path) or rom_path).absolute()
             grant_root = rom_path.parent
         args = [a.replace('{rom}', str(rom_path)) for a in spec['args']]
-        if key == 'eden':
+        if IS_WINDOWS and key in switch_emulators.KEYS:
+            from . import windows_switch
+            args = windows_switch.launch_args(key, executable, self.settings) + args
+        elif key == 'eden':
             args = self._eden_user_args(executable) + args
         elif key == 'ryujinx':
             args = self._ryujinx_args() + args
+        if key == 'ryujinx':
             try:
                 self.refresh_ryujinx_add_ons()
             except Exception as e:
@@ -10722,9 +10726,14 @@ class RetroArchInterface:
                                   "memory card for this game")
                 # On to the platform's core, below.
             else:
-                return self.build_standalone_launch_command(
-                    rom_path, key, STANDALONE_EMULATORS[key],
-                    standalone['executable']), None
+                try:
+                    return self.build_standalone_launch_command(
+                        rom_path, key, STANDALONE_EMULATORS[key],
+                        standalone['executable']), None
+                except (OSError, ValueError) as exc:
+                    if not IS_WINDOWS or key not in switch_emulators.KEYS:
+                        raise
+                    return None, str(exc)
 
         if not self.retroarch_executable:
             return None, "RetroArch executable not found"

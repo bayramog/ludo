@@ -28,7 +28,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import paths
+from . import paths, switch_emulators
 from .settings_file import read_settings
 
 DEFAULT = paths.DEFAULT_PROFILE
@@ -270,12 +270,15 @@ def eden_user(create=False, data_dir=None):
     if not uuid and current == DEFAULT:
         # The first profile keeps whoever Eden had selected: their saves are
         # already under that user.
-        listed = eden_users.users(dirs[0]) or []
-        try:
-            index = int(eden_config._setting('[System]', 'current_user') or 0)
-        except ValueError:
-            index = 0
-        chosen = listed[index] if 0 <= index < len(listed) else (listed[0] if listed else None)
+        if switch_emulators.IS_WINDOWS:
+            chosen = eden_config.current_user(dirs[0])
+        else:
+            listed = eden_users.users(dirs[0]) or []
+            try:
+                index = int(eden_config._setting('[System]', 'current_user') or 0)
+            except ValueError:
+                index = 0
+            chosen = listed[index] if 0 <= index < len(listed) else (listed[0] if listed else None)
         if chosen is None:
             return {'error': 'Eden has no users'}
         uuid = chosen['uuid']
@@ -337,6 +340,8 @@ def ryujinx_user(create=False):
     if not user_id and current == DEFAULT:
         user_id = ryujinx.current_user(base)
         if user_id not in known:
+            if switch_emulators.IS_WINDOWS:
+                return {'error': 'Select the account to use in Ryujinx first'}
             user_id = ryujinx.users(base)[0]['user_id']
     else:
         if not create:
