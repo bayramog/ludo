@@ -1559,11 +1559,14 @@ export function LibraryRootPage() {
         if (v === 'game') returnRomId.current = getLibGameHolder()?.rom_id ?? null;
         const host = viewRef.current;
         const cur = _gpFocusEl();
-        savedFocus.current.push({
+        // A game opened over another game's page (started from Steam) takes its
+        // place: the page reads one holder, so two can't be stacked.
+        const onGame = (s: LibView[]) => v === 'game' && s[s.length - 1] === 'game';
+        if (!onGame(stackRef.current)) savedFocus.current.push({
           sig: host && cur && host.contains(cur) && rowText(cur) ? sigOf(cur, host) : null,
           scroll: scroller()?.scrollTop ?? 0,
         });
-        setStack((s) => [...s, v]);
+        setStack((s) => (onGame(s) ? [...s] : [...s, v]));
       },
       () => {
         const { sig: saved, scroll } = savedFocus.current.pop() ?? { sig: null, scroll: 0 };

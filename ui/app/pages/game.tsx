@@ -10,7 +10,7 @@ import { deleteGame, downloadGame, getGameDetail, refreshGameMetadata, getLocalD
 import { _libRefreshListeners, _switchModsChangedListeners } from "../events";
 import { _forceGamepadFocus, _gpFocusEl, playSteamSound, useAutoFocus } from "../shell";
 import { Bumper, GameActionButton, PlatformIcon, V2Button, V2CardRow, V2SettingsRow, V2Switch, MODAL_SCRIM_INSET, SectionHeading, ToastCover, useRommImage, useArmedPress} from "../kit";
-import { _dlSucceeded, _setDlActive, awaitDownload, cancelDownload, claimDownloadStart, releaseDownloadStart, useDownloadProgress, useIsDownloading, downloadOne} from "../downloads";
+import { _dlSucceeded, _setDlActive, awaitDownload, cancelDownload, claimDownloadStart, downloadBusy, joinDownload, releaseDownloadStart, useDownloadProgress, useIsDownloading, downloadOne} from "../downloads";
 import { maybePromptSwitchFirmware } from "../firmware";
 import { libBack, libNavigate } from "../nav";
 import { GameCover, _coverCache, _coverCacheSet } from "../media";
@@ -28,6 +28,7 @@ import { usePs3AddOns } from "../ps3AddOns";
 import { SwitchDlcModal, addOnLabel, fetchLabel, openUpdatePicker, runEdenChange, useFetchProgress } from "../switchAddOns";
 import { SwitchModPackagesSection } from "../switchModPackages";
 import { useGameSteamShortcut } from "../steamShortcut";
+import { usePlayRequest, waitForServer } from "../steamPlay";
 import { gameLanguage, openingVersion, regionRanks, sortByRank, speaks, versionRank as rankVersion } from "../versionOrder";
 import { MDI, Mdi, VersionPill, type Version } from "../versionPill";
 import { openGameMenu } from "../gameMenu";
@@ -1707,6 +1708,11 @@ export function SaveDataTab({ romId }: { romId: number }) {
 }
 
 export function GameDetailPage() {
+  // Keyed: a game started from Steam can replace the one whose page is open.
+  return <GamePage key={getLibGameHolder()?.rom_id ?? 0} />;
+}
+
+function GamePage() {
   const game = getLibGameHolder();
   const cached = game ? peekDetail(game.rom_id) : undefined;
   const [detail, setDetail] = useState<any>(cached ?? null);
@@ -1750,7 +1756,12 @@ export function GameDetailPage() {
   const globalDownloading = useIsDownloading(dlId);
   const downloading = busy === 'download' || globalDownloading;
   const smoothPct = useSmoothNumber(dlPct, downloading);
-  const cancelArm = useArmedPress(() => { if (game) cancelDownload(dlId); });
+  const cancelArm = useArmedPress(() => {
+    if (!game) return;
+    // Too late to stop the download is not too late to stop the start.
+    playRequest?.finish(null);
+    cancelDownload(dlId);
+  });
   // Nothing to launch into: Play dims rather than disappearing, and says why
   // when focused. Downloading stays available — building a library before you
   // own an emulator is legitimate.
@@ -1764,10 +1775,12 @@ export function GameDetailPage() {
   const orphan = !!game?.is_orphan;
   const noEmulator = cannotLaunch(emu, game?.platform, game?.platform_slug);
   const [ctaFocused, setCtaFocused] = useState(false);
-  // The game's own Steam shortcut (#105), for downloaded games only: a
-  // shortcut to a game that isn't here would launch into "not downloaded".
-  const steamShortcut = useGameSteamShortcut(game?.rom_id,
-    game?.name || 'game', isDownloaded);
+  // The game's own Steam shortcut (#105). Not downloaded is fine: starting it
+  // from Steam downloads it first (#170). No file on RomM leaves nothing to start.
+  const steamShortcut = useGameSteamShortcut(game?.rom_id, game?.name || 'game',
+    isDownloaded || !(detail?.no_server_file || game?.no_server_file), isDownloaded);
+  // Started from Steam before it was downloaded: download, then play.
+  const playRequest = usePlayRequest(game?.rom_id);
   // Land gamepad focus on the primary CTA (Play / Download) when the page
   // opens. As an internal view (LibraryRootPage) there is no route change, so
   // Steam gives us no focus pass — without this the generic view focus-pull
@@ -1927,6 +1940,19 @@ export function GameDetailPage() {
     return ok;
   };
 
+  useEffect(() => {
+    if (!game || !playRequest?.take()) return;
+    void (async () => {
+      let ok = false;
+      try {
+        await waitForServer(playRequest);
+        if (!playRequest.live) return;
+        ok = downloadBusy(game.rom_id) ? await joinDownload(game.rom_id) : await doDownload();
+        if (ok && isMultiRegion) void loadVersions(false);
+      } finally { playRequest.finish(ok ? setBusy : null); }
+    })();
+  }, [playRequest]);
+
   // Hold A on Download / Play: pick the version (region) to get or start.
   const isMultiRegion = !!game?.region_count && game.region_count > 1;
 
@@ -2078,6 +2104,7 @@ export function GameDetailPage() {
     openGameMenu({
       romId: game.rom_id, name: detail?.name || game.name, platform: game.platform,
       hasCover: game.has_cover || !!detail?.has_cover, downloaded: isDownloaded,
+      noFile: !!(detail?.no_server_file || game.no_server_file),
       primary: isDownloaded
         ? { label: resumable ? t('tile.resume') : t('tile.play'), disabled: noEmulator, run: () => doLaunch() }
         : { label: detail?.no_server_file ? t('tile.noFile') : t('tile.download'), disabled: !!detail?.no_server_file || downloading, run: () => { void doDownload(); } },
@@ -2395,6 +2422,29 @@ export function GameDetailPage() {
             {/* One place for both Play and Download, so switching version
                 doesn't remount the picker out from under the focus. */}
             {(ctaDownload || !confirmDelete) && versionControls}
+            {/* Icon only until hovered or focused, then labelled: "Add to
+                Steam", or "In Steam" with a check once added. */}
+            {steamShortcut.supported && !downloading && !confirmDelete && (
+              <GameActionButton variant="surface" disabled={steamShortcut.busy}
+                collapse expand={steamShortcut.busy}
+                onClick={steamShortcut.toggle}
+                okHint={steamShortcut.installed ? t('menu.removeFromSteam') : t('menu.addToSteam')}
+                label={steamShortcut.busy
+                  ? (steamShortcut.installed ? t('game.removing') : t('game.adding'))
+                  : steamShortcut.installed ? t('game.inSteam') : t('menu.addToSteam')}
+                icon={steamShortcut.busy
+                  ? <FaSync size={15} style={{ animation: 'spin 1s linear infinite' }} />
+                  : <span style={{ position: 'relative', display: 'inline-flex', marginRight: steamShortcut.installed ? '3px' : 0 }}>
+                      <FaSteam size={17} />
+                      {steamShortcut.installed && (
+                        <span style={{
+                          position: 'absolute', right: '-5px', bottom: '-4px', width: '12px', height: '12px',
+                          borderRadius: '50%', background: V2.success, color: '#0b0b12',
+                          display: 'grid', placeItems: 'center', boxShadow: '0 0 0 2px rgba(20,20,30,0.9)',
+                        }}><FaCheck size={7} /></span>
+                      )}
+                    </span>} />
+            )}
             {ctaDownload ? null : !confirmDelete ? (
               <span key="play-extras" style={{ display: 'inline-flex', alignItems: 'center', gap: '10px', animation: ctaSwitched.current ? 'ctaExtrasIn 0.3s cubic-bezier(0.22,1,0.36,1)' : undefined }}>
                 {noEmulator && ctaFocused && (
@@ -2403,29 +2453,6 @@ export function GameDetailPage() {
                       ? t('game.standaloneMissing', { emulator: gameStandalone.name, platform: game?.platform || t('tile.thisPlatform') })
                       : t('game.noEmulatorInstalled')}
                   </span>
-                )}
-                {/* Icon only until hovered or focused, then labelled: "Add to
-                    Steam", or "In Steam" with a check once added. */}
-                {steamShortcut.supported && (
-                  <GameActionButton variant="surface" disabled={steamShortcut.busy}
-                    collapse expand={steamShortcut.busy}
-                    onClick={steamShortcut.toggle}
-                    okHint={steamShortcut.installed ? t('menu.removeFromSteam') : t('menu.addToSteam')}
-                    label={steamShortcut.busy
-                      ? (steamShortcut.installed ? t('game.removing') : t('game.adding'))
-                      : steamShortcut.installed ? t('game.inSteam') : t('menu.addToSteam')}
-                    icon={steamShortcut.busy
-                      ? <FaSync size={15} style={{ animation: 'spin 1s linear infinite' }} />
-                      : <span style={{ position: 'relative', display: 'inline-flex', marginRight: steamShortcut.installed ? '3px' : 0 }}>
-                          <FaSteam size={17} />
-                          {steamShortcut.installed && (
-                            <span style={{
-                              position: 'absolute', right: '-5px', bottom: '-4px', width: '12px', height: '12px',
-                              borderRadius: '50%', background: V2.success, color: '#0b0b12',
-                              display: 'grid', placeItems: 'center', boxShadow: '0 0 0 2px rgba(20,20,30,0.9)',
-                            }}><FaCheck size={7} /></span>
-                          )}
-                        </span>} />
                 )}
                 <GameActionButton variant="surface" accent="danger" onClick={() => setConfirmDelete(true)} okHint={t('menu.delete')}
                   focusRef={deleteRef} icon={<FaTrash size={15} />} />
@@ -2463,6 +2490,16 @@ export function GameDetailPage() {
                 )}
               </>
             )}
+            {playRequest && ctaDownload && (
+              <span style={{ fontSize: '13px', fontWeight: 600, color: V2.fg2 }}>{t('game.startsWhenDownloaded')}</span>
+            )}
+            {/* The same for a screen reader, in steps rather than every percent. */}
+            <span role="status" style={{ position: 'absolute', width: '1px', height: '1px', overflow: 'hidden', clipPath: 'inset(50%)', whiteSpace: 'nowrap' }}>
+              {busy === 'launch' ? t('game.launching')
+                : !playRequest || !downloading ? ''
+                : dlPct != null && dlPct >= 25 ? t('game.percentDownloaded', { percent: Math.floor(dlPct / 25) * 25 })
+                : `${t('game.downloading')} ${t('game.startsWhenDownloaded')}`}
+            </span>
             {/* Live transfer readout — speed · ETA, shown beside the button only
                 while a download is in flight (kept off the cover tiles by design). */}
             {downloading && dlProg && (dlProg.speed > 0 || dlProg.eta > 0) && (

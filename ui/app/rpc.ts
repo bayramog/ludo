@@ -127,6 +127,7 @@ export const setSteamTile = callable<[boolean, string, string, string], any>("se
 // Per-game Steam shortcuts (#105). Desktop writes shortcuts.vdf through
 // setGameSteamShortcut; the Deck plugin creates live shortcuts itself and
 // reports them with recordGameSteamShortcut.
+export const getGameLaunchInfo = callable<[number], any>("get_game_launch_info");
 export const getGameSteamShortcut = callable<[number], any>("get_game_steam_shortcut");
 export const setGameSteamShortcut = callable<[number, boolean, string, string, string], any>("set_game_steam_shortcut");
 export const getGameSteamArt = callable<[number], any>("get_game_steam_art");

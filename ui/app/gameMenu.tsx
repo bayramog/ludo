@@ -24,6 +24,8 @@ export type GameMenuSpec = {
   platform?: string | null;
   hasCover: boolean;
   downloaded: boolean;
+  /** RomM has no file for it: nothing Steam could start. */
+  noFile?: boolean;
   /** Play / Resume / Download; omitted where the caller has no primary action. */
   primary?: { label: string; disabled?: boolean; run: () => void };
   /** Shown when the game has regional versions. */
@@ -45,7 +47,7 @@ export function openGameMenu(spec: GameMenuSpec) {
 function GameMenuModal({ spec, closeModal }: { spec: GameMenuSpec; closeModal?: () => void }) {
   const panelRef = useRef<HTMLDivElement>(null);
   useEffect(() => { const t = setTimeout(() => { if (panelRef.current) _forceGamepadFocus(panelRef.current); }, 60); return () => clearTimeout(t); }, []);
-  const steam = useGameSteamShortcut(spec.romId, spec.name, spec.downloaded);
+  const steam = useGameSteamShortcut(spec.romId, spec.name, spec.downloaded || !spec.noFile);
   const [armed, setArmed] = useState(false);
   const close = () => closeModal?.();
   const run = (fn: () => void) => () => { close(); fn(); };

@@ -740,7 +740,7 @@ export const GameTile = memo(function GameTile({ game, onOpen, onActiveCover, fo
   // so a stray Y can no longer arm it straight from the grid.
   const openMenu = () => openGameMenu({
     romId: game.rom_id, name: game.name, platform: game.platform, hasCover: game.has_cover,
-    downloaded: dl,
+    downloaded: dl, noFile: !!game.no_server_file,
     primary: {
       label: dl ? (resume ? t('tile.resume') : t('tile.play')) : game.no_server_file ? t('tile.noFile') : t('tile.download'),
       disabled: !dl && (!!game.no_server_file || downloadBlocked),

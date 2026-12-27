@@ -592,13 +592,17 @@ function registerRommWindowGoneWatch() {
 const GAME_SENTINEL = "ludo-rom:";
 // rom id → unsigned appid of the live shortcut.
 const _gameShortcuts = new Map<number, number>();
+// Added a moment ago (appid → when): Steam may not list it yet.
+const _justAdded = new Map<number, number>();
 let _gameShortcutsLoad: Promise<void> | null = null;
 let _gameShortcutEventsOff: (() => void) | null = null;
 let _gameShortcutRetry: any = null;
 // Which shortcut the launch the intercept started should run. Keyed by rom so
 // a different game's Play in Ludo never picks it up, and expiring because a
 // save-conflict prompt the user dismisses ends that launch without a word.
-let _gameLaunchTarget: { romId: number; appid: number; at: number } | null = null;
+// `busy` while Ludo is still working towards the launch: a game that has to be
+// downloaded first (#170) can take far longer than that.
+let _gameLaunchTarget: { romId: number; appid: number; at: number; busy?: boolean } | null = null;
 const GAME_LAUNCH_TARGET_TTL_MS = 10 * 60 * 1000;
 // The shortcut we are RunGame'ing ourselves, which the intercept lets through.
 let _gameLaunchPending: number | null = null;
@@ -616,14 +620,105 @@ function _romForApp(appid: number): number | null {
   return null;
 }
 
+// ── The platform's collection ───────────────────────────────────────────────
+//
+// A game's shortcut also goes into a Steam collection named after its platform
+// (#170): the user's own if they have one, else one we create and delete again
+// with its last game. collectionStore is Steam's undocumented internal store,
+// so every step is optional: a shortcut without a collection is still fine.
+const OUR_COLLECTIONS_KEY = 'romm:steam-collections';
+
+function _ourCollections(): string[] {
+  try {
+    const v = JSON.parse(localStorage.getItem(OUR_COLLECTIONS_KEY) || '[]');
+    return Array.isArray(v) ? v : [];
+  } catch { return []; }
+}
+function _setOurCollections(ids: string[]) {
+  try { localStorage.setItem(OUR_COLLECTIONS_KEY, JSON.stringify(ids)); } catch { /* ignore */ }
+}
+
+/** The user's plain collections: not the ones Steam fills by filter. */
+function _userCollections(): any[] {
+  const all = (window as any).collectionStore?.userCollections;
+  return Array.from(all || []).filter((c: any) => c && !c.bIsDynamic
+    && c.id !== 'favorite' && c.id !== 'hidden') as any[];
+}
+
+function _appsIn(c: any): any[] { return Array.from(c?.allApps || []); }
+
+async function _overviewOf(appid: number): Promise<any> {
+  // A shortcut just added takes Steam a moment to list.
+  for (let i = 0; i < 20; i++) {
+    const o = (window as any).appStore?.GetAppOverviewByAppID?.(appid);
+    if (o) return o;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+  return null;
+}
+
+async function _joinCollection(appid: number, platform: string) {
+  try {
+    const store = (window as any).collectionStore;
+    const name = platform.trim();
+    if (!name || !store?.NewUnsavedCollection || !store.userCollections) return;
+    const app = await _overviewOf(appid);
+    if (!app) return;
+    const same = (c: any) => String(c.displayName ?? '').trim().toLowerCase() === name.toLowerCase();
+    const have = _userCollections().find(same);
+    if (have) {
+      if (_appsIn(have).some((a) => a?.appid === app.appid)) return;
+      have.AsDragDropCollection().AddApps([app]);
+      await have.Save();
+      return;
+    }
+    const made = store.NewUnsavedCollection(name, undefined, [app]);
+    if (!made) return;
+    await made.Save();
+    if (made.id) _setOurCollections([..._ourCollections(), made.id]);
+  } catch (e) { console.error('[RomM] add to collection', e); }
+}
+
+/** Before the shortcut goes: Steam can't name it afterwards. */
+async function _leaveCollections(appid: number) {
+  try {
+    const app = (window as any).appStore?.GetAppOverviewByAppID?.(appid);
+    if (!app) return;
+    for (const c of _userCollections()) {
+      if (!_appsIn(c).some((a) => a?.appid === app.appid)) continue;
+      const last = _appsIn(c).length === 1;
+      const ours = _ourCollections();
+      if (last && ours.includes(c.id)) {
+        await c.Delete();
+        _setOurCollections(ours.filter((id) => id !== c.id));
+      } else {
+        c.AsDragDropCollection().RemoveApps([app]);
+        await c.Save();
+      }
+    }
+  } catch (e) { console.error('[RomM] remove from collection', e); }
+}
+
 // Pull the registry, apply queued removals, and forget shortcuts the user
 // deleted in Steam themselves. Safe to call repeatedly.
-async function syncGameShortcuts(): Promise<void> {
+// One at a time, adds and removes included: a sync refills the map from a
+// registry read that may predate them, and two adds for a new platform would
+// each make its collection.
+let _gameSync: Promise<unknown> = Promise.resolve();
+function _queued<T>(work: () => Promise<T>): Promise<T> {
+  const run = _gameSync.then(work);
+  _gameSync = run.catch(() => { });
+  return run;
+}
+const syncGameShortcuts = () => _queued(_syncGameShortcuts);
+
+async function _syncGameShortcuts(): Promise<void> {
   const r = await getDeckSteamShortcuts();
   if (!r?.success) return;
   const apps = _sc()?.Apps;
   for (const [rom, appid] of Object.entries<any>(r.removals || {})) {
     const aid = Number(appid) >>> 0;
+    await _leaveCollections(aid);
     try { if (_shortcutExists(aid)) await apps?.RemoveShortcut?.(aid); }
     catch (e) { console.error('[RomM] remove game shortcut', e); continue; }
     _gameShortcuts.delete(Number(rom));
@@ -633,7 +728,7 @@ async function syncGameShortcuts(): Promise<void> {
   const ready = _shortcutStoreReady();
   for (const [rom, appid] of Object.entries<any>(r.shortcuts || {})) {
     const aid = Number(appid) >>> 0;
-    if (ready && !_shortcutExists(aid)) {
+    if (ready && !_shortcutExists(aid) && Date.now() - (_justAdded.get(aid) ?? 0) > 60000) {
       // Removed from Steam's side (the user deleted the shortcut there).
       try { await recordGameSteamShortcut(Number(rom), null); } catch { /* ignore */ }
       continue;
@@ -707,7 +802,6 @@ async function addGameShortcut(romId: number): Promise<GameShortcutResult> {
     return { ok: false, installed: false, message: 'Steam shortcuts are not available on this Steam build.' };
   }
   try {
-    await _gameShortcutsLoaded();
     const exe = await rommShortcutExe();
     if (exe === ROMM_SHORTCUT_EXE) {
       return { ok: false, installed: false, message: "Ludo's launcher could not be found." };
@@ -716,6 +810,7 @@ async function addGameShortcut(romId: number): Promise<GameShortcutResult> {
     if (appid == null || (_shortcutStoreReady() && !_shortcutExists(appid))) {
       appid = Number(await apps.AddShortcut(`Game ${romId}`, exe, "", "")) >>> 0;
       _gameShortcuts.set(romId, appid);
+      _justAdded.set(appid, Date.now());
       // Named now, not after the cover fetch: AddShortcut's name does not
       // stick, and a shortcut still called "romm-session-host" when the plugin
       // reloads would look like a duplicate Ludo tile to cleanupRommShortcuts.
@@ -733,6 +828,7 @@ async function addGameShortcut(romId: number): Promise<GameShortcutResult> {
     if (info?.icon_path) {
       try { await apps.SetShortcutIcon?.(appid, info.icon_path); } catch { /* ignore */ }
     }
+    await _joinCollection(appid, info?.platform_name || '');
     return { ok: true, installed: true };
   } catch (e) {
     console.error('[RomM] addGameShortcut', e);
@@ -742,8 +838,8 @@ async function addGameShortcut(romId: number): Promise<GameShortcutResult> {
 
 async function removeGameShortcut(romId: number): Promise<GameShortcutResult> {
   try {
-    await _gameShortcutsLoaded();
     const appid = _gameShortcuts.get(romId);
+    if (appid != null) await _leaveCollections(appid);
     if (appid != null && _shortcutExists(appid)) await _sc()?.Apps?.RemoveShortcut?.(appid);
     _gameShortcuts.delete(romId);
     await recordGameSteamShortcut(romId, null);
@@ -766,10 +862,14 @@ function _interceptGameShortcut(appid: number, strAppId: string): boolean {
   // Started from Steam's library: no launch-spec yet. Cancel it and run Ludo's
   // launch, which comes back through launchTile(romId).
   try { _sc()?.Apps?.TerminateApp?.(strAppId, false); } catch { /* ignore */ }
-  _gameLaunchTarget = { romId, appid, at: Date.now() };
+  const target = { romId, appid, at: Date.now(), busy: true };
+  _gameLaunchTarget = target;
   const name = _appName(appid) || 'Game';
-  setTimeout(() => {
-    try { _hooks?.launchGame(romId, name); } catch (e) { console.error('[RomM] launchGame', e); }
+  setTimeout(async () => {
+    try { await _hooks?.launchGame(romId, name); } catch (e) { console.error('[RomM] launchGame', e); }
+    // From here the usual time limit: a prompt may still lead to the launch.
+    target.busy = false;
+    target.at = Date.now();
   }, 0);
   return true;
 }
@@ -778,7 +878,7 @@ function _takeGameLaunchTarget(romId?: number): number | null {
   const t = _gameLaunchTarget;
   if (!t || romId == null || t.romId !== romId) return null;
   _gameLaunchTarget = null;
-  if (Date.now() - t.at > GAME_LAUNCH_TARGET_TTL_MS) return null;
+  if (!t.busy && Date.now() - t.at > GAME_LAUNCH_TARGET_TTL_MS) return null;
   return t.appid;
 }
 
@@ -899,13 +999,16 @@ export const launcher: HostLauncher = {
   },
 
   async hasGameShortcut(romId: number): Promise<boolean> {
-    await _gameShortcutsLoaded();
+    // Afresh, so a game just deleted doesn't still count as in Steam.
+    await syncGameShortcuts().catch(() => { });
     const aid = _gameShortcuts.get(romId);
     return aid != null && (!_shortcutStoreReady() || _shortcutExists(aid));
   },
 
-  setGameShortcut: (romId: number, enabled: boolean) =>
-    (enabled ? addGameShortcut(romId) : removeGameShortcut(romId)),
+  async setGameShortcut(romId: number, enabled: boolean): Promise<GameShortcutResult> {
+    await _gameShortcutsLoaded();   // queues too, so before our own turn
+    return _queued(() => (enabled ? addGameShortcut(romId) : removeGameShortcut(romId)));
+  },
 };
 
 // Our session flag alone can outlive the game (a lifetime notification Steam

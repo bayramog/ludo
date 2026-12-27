@@ -279,7 +279,9 @@ export type LauncherHooks = {
    */
   // closeAfter: this shell was started only to run this game (a desktop
   // shortcut's --launch), so it may close once the game's saves are synced.
-  launchGame(romId: number, name: string, opts?: { closeAfter?: boolean }): void;
+  // Settles once the launch was handed over or given up. A game that isn't
+  // downloaded yet is downloaded first (#170), so that can take hours.
+  launchGame(romId: number, name: string, opts?: { closeAfter?: boolean }): void | Promise<void>;
 };
 
 /**
