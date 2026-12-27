@@ -8,7 +8,7 @@
 // surface subscribes to _dlListeners.
 
 import { createElement, useState, useEffect } from "react";
-import { t } from "./i18n";
+import { t, tMsg } from "./i18n";
 import { ToastCover } from "./kit";
 import { toaster } from "./toast";
 import { cancelDownloadRpc, downloadGame, getDownloads } from "./rpc";
@@ -389,9 +389,9 @@ export function useIsDownloading(romId: number): boolean {
 // is in flight, returning null when idle. Drives the cover download-ring and the
 // GameDetails button fill. Activates on either the local `active` flag or the
 // global registry, so progress is shared across the cover tile and details page.
-// `message` names the phase when it is not the game's own download -- an
-// add-on fetched with it, or a Switch file being decompressed -- and `detail`
-// says why, for the Downloads row. Both are absent for a plain download.
+// `message` names the step when it is not a plain download -- preparing, another
+// attempt after a dropped connection, an add-on fetched with the game, a file
+// being unpacked -- and `detail` says why, for the Downloads row.
 export interface DlProgress { percent: number; exact?: number; speed: number; eta: number; downloaded: number; total: number; state?: string; message?: string; detail?: string; }
 
 export function useDownloadProgress(romId: number, active: boolean): DlProgress | null {
@@ -403,16 +403,18 @@ export function useDownloadProgress(romId: number, active: boolean): DlProgress 
     const read = () => {
       const p = progressOf(romId);
       if (!p || typeof p.percent !== 'number') return;
+      const message = p.message ? tMsg(p.message_key, p.message_vars, p.message) : undefined;
+      const detail = p.detail ? tMsg(p.detail_key, p.detail_vars, p.detail) : undefined;
       const exact = typeof p.exact === 'number' ? p.exact : p.percent;
       setProg((prev) => {
         // Same snapshot for this game: keep the object so the view doesn't re-render.
-        if (prev && prev.exact === exact && prev.state === p.state && prev.message === (p.message || undefined)
+        if (prev && prev.exact === exact && prev.state === p.state && prev.message === message && prev.detail === detail
           && prev.speed === (p.speed || 0)) return prev;
         return {
           // Shown as a whole number, floored so it never reads 100% before it's done.
           percent: Math.floor(exact), exact,
           speed: p.speed || 0, eta: p.eta || 0, downloaded: p.downloaded || 0, total: p.total || 0,
-          state: p.state, message: p.message || undefined, detail: p.detail || undefined,
+          state: p.state, message, detail,
         };
       });
     };
