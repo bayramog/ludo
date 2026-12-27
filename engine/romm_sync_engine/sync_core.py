@@ -18877,9 +18877,12 @@ class AutoSyncManager:
         staged.parent.mkdir(parents=True, exist_ok=True)
         # No device_id: RomM would record this device as synced before the
         # restore below has worked. Confirmed afterwards instead.
-        if not self._stage_save(op, staged, None, session_id):
-            return False
         try:
+            if IS_WINDOWS:
+                from . import windows_cemu
+                identity = windows_cemu.mlc_identity(inst.mlc)
+            if not self._stage_save(op, staged, None, session_id):
+                return False
             if not _zipfile.is_zipfile(staged):
                 raise ValueError('not a zip')
             title_id = self._wiiu_title_id(rom_id)
@@ -18892,13 +18895,22 @@ class AutoSyncManager:
                 raise ValueError('no title id for it')
             pack_hash = RomMClient.compute_content_hash(staged)
             if IS_WINDOWS:
-                # A download can outlive the selected drive, profile or game
-                # session. Do not allocate an account in a new MLC on recheck.
-                if (self._wiiu_busy()
-                        or self._cemu_target(rom_id=rom_id, recheck=True) != target):
-                    raise ValueError('The Wii U save target changed during download')
+                # A drive letter can now point at a different console.
+                if windows_cemu.mlc_identity(inst.mlc) != identity:
+                    raise ValueError('The Wii U save drive changed during download')
+
+                def check_target():
+                    # Never allocate an account when rechecking the target.
+                    if (self._wiiu_busy()
+                            or self._cemu_target(rom_id=rom_id, recheck=True) != target):
+                        raise ValueError('The Wii U save target changed during restore')
+
+                check_target()
+            else:
+                check_target = None
             parts = cemu_saves.restore(staged, inst.mlc, title_id, pid,
-                                       cemu_saves.backup_dir_for(cache_dir()))
+                                       cemu_saves.backup_dir_for(cache_dir()),
+                                       before_replace=check_target)
         except (ValueError, OSError, _zipfile.BadZipFile) as e:
             self.log(f"⚠️ Save-sync: could not restore {file_name!r}: {e}")
             return False

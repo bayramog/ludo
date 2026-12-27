@@ -1,6 +1,7 @@
 """Windows Wii U save routing, using only temporary consoles and a fake RomM."""
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
@@ -218,6 +219,143 @@ class WindowsCemuSync(unittest.TestCase):
         self.assertTrue(self.manager._restore_standalone_save(self.op, 'device', None))
         self.files[drive / 'usr/save/00050000/10198f00/user/80000002/save.dat'] = b'restored'
         self.assert_files()
+
+    def test_replacing_mlc_at_same_path_during_download_is_not_confirmed(self):
+        # The same drive letter, configured path and account can belong
+        # to a different portable console by the time the download ends.
+        parked = self.root / 'disconnected'
+
+        def replace_drive(*args, **kw):
+            result = self.download(*args, **kw)
+            self.external.rename(parked)
+            self.files = {(parked / p.relative_to(self.external)
+                           if p.is_relative_to(self.external) else p): data
+                          for p, data in self.files.items()}
+            self.console(self.external, 'replacement')
+            return result
+
+        client = self.manager.romm_client
+        client.download_save_by_id.side_effect = replace_drive
+        self.assertFalse(self.manager._restore_standalone_save(self.op, 'device', None))
+        client.confirm_save_downloaded.assert_not_called()
+        self.assert_files()
+
+    def download_parts(self, save_id, kind, target, **kwargs):
+        self.download(save_id, kind, target, **kwargs)
+        with zipfile.ZipFile(target, 'a') as archive:
+            archive.writestr('10198f00/user/common/shared.dat', b'new')
+        return True
+
+    def test_restore_before_first_boot_creates_default_mlc(self):
+        write(self.xml, b'<content/>')
+        mlc = self.xml.parent / 'mlc01'
+        self.assertFalse(mlc.exists())
+        self.assertTrue(self.manager._restore_standalone_save(self.op, 'device', None))
+        self.files[mlc / 'usr/save/00050000/10198f00/user/80000001/save.dat'] = b'restored'
+        self.assert_files()
+        self.manager.romm_client.confirm_save_downloaded.assert_called_once()
+
+    def test_failed_backup_leaves_no_partial_snapshot(self):
+        copy = shutil.copytree
+        target = self.external / 'usr/save/00050000/10198f00/user'
+        common = write(target / 'common/shared.dat', b'old')
+        client = self.manager.romm_client
+        client.download_save_by_id.side_effect = self.download_parts
+
+        def full_disk(src, dest, *args, **kwargs):
+            copy(src, dest, *args, **kwargs)
+            raise OSError('backup disk full')
+
+        with patch.object(shutil, 'copytree', full_disk):
+            self.assertFalse(self.manager._restore_standalone_save(self.op, 'device', None))
+        client.confirm_save_downloaded.assert_not_called()
+        self.assert_files()
+        self.assertEqual(common.read_bytes(), b'old')
+        backups = cemu_saves.backup_dir_for(self.root / 'cache')
+        self.assertFalse(any(p.is_file() for p in backups.rglob('*')))
+
+    def test_cemu_starting_during_backup_defers_the_restore(self):
+        copy = shutil.copytree
+
+        def start_cemu(*args, **kwargs):
+            result = copy(*args, **kwargs)
+            emulator_saves.cemu_is_running.return_value = True
+            return result
+
+        with patch.object(shutil, 'copytree', start_cemu):
+            self.assertFalse(self.manager._restore_standalone_save(self.op, 'device', None))
+        self.assertTrue(emulator_saves.cemu_is_running.return_value)
+        self.manager.romm_client.confirm_save_downloaded.assert_not_called()
+        self.assert_files()
+
+    def test_locked_common_folder_rolls_back_account_and_common(self):
+        target = self.external / 'usr/save/00050000/10198f00/user'
+        common = write(target / 'common/shared.dat', b'old')
+        client = self.manager.romm_client
+        client.download_save_by_id.side_effect = self.download_parts
+        rename = Path.rename
+        blocked = []
+
+        def lock_common(src, dest):
+            if src.name == 'common' and dest == common.parent:
+                blocked.append(dest)
+                raise PermissionError('sharing violation')
+            return rename(src, dest)
+
+        with patch.object(Path, 'rename', lock_common):
+            self.assertFalse(self.manager._restore_standalone_save(self.op, 'device', None))
+        self.assertEqual(blocked, [common.parent])
+        client.confirm_save_downloaded.assert_not_called()
+        self.assert_files()
+        self.assertEqual(common.read_bytes(), b'old')
+        self.assertFalse(list(target.parent.glob('.ludo-*')))
+
+    def test_failed_rollback_keeps_original_and_recovers_other_parts(self):
+        target = self.external / 'usr/save/00050000/10198f00/user'
+        common = write(target / 'common/shared.dat', b'old')
+        client = self.manager.romm_client
+        client.download_save_by_id.side_effect = self.download_parts
+        rename = Path.rename
+
+        def locked(src, dest):
+            if dest == common.parent:
+                raise PermissionError('sharing violation')
+            return rename(src, dest)
+
+        self.manager.log = Mock()
+        with patch.object(Path, 'rename', locked):
+            self.assertFalse(self.manager._restore_standalone_save(self.op, 'device', None))
+        client.confirm_save_downloaded.assert_not_called()
+        work, = target.parent.glob('.ludo-*')
+        self.files[work / 'account/save.dat'] = b'restored'
+        self.assert_files()
+        self.assertEqual((work / 'old-common/shared.dat').read_bytes(), b'old')
+        self.assertIn(str(work), self.manager.log.call_args.args[0])
+
+    def test_partial_archive_read_keeps_both_old_parts_and_can_retry(self):
+        target = self.external / 'usr/save/00050000/10198f00/user'
+        common = write(target / 'common/shared.dat', b'old')
+        client = self.manager.romm_client
+        client.download_save_by_id.side_effect = self.download_parts
+        original = zipfile.ZipFile.read
+
+        def interrupted(archive, item, *args, **kw):
+            if getattr(item, 'filename', item).endswith('shared.dat'):
+                raise OSError('external drive full')
+            return original(archive, item, *args, **kw)
+
+        with patch.object(zipfile.ZipFile, 'read', interrupted):
+            self.assertFalse(self.manager._restore_standalone_save(self.op, 'device', None))
+        client.confirm_save_downloaded.assert_not_called()
+        self.assert_files()
+        self.assertEqual(common.read_bytes(), b'old')
+        self.assertTrue(self.manager._restore_standalone_save(self.op, 'device', None))
+        self.files[target / '80000002/save.dat'] = b'restored'
+        self.assert_files()
+        self.assertEqual(common.read_bytes(), b'new')
+        client.confirm_save_downloaded.assert_called_once()
+        backups = cemu_saves.backup_dir_for(self.root / 'cache')
+        self.assertEqual([p.read_bytes() for p in backups.rglob('shared.dat')], [b'old'])
 
     def test_change_during_download_is_not_confirmed(self):
         def change_account(*args, **kw):

@@ -5,8 +5,78 @@ Standalone Cemu (CemuApp::OnInit, ActiveSettings) owns settings.xml.
 account from RetroArch and never uses this XML file.
 """
 from pathlib import Path
+import shutil
+import tempfile
 
 from . import cemu_saves, switch_emulators, windows_emulators
+
+
+def mlc_identity(mlc):
+    """Identify the directory behind a drive letter, even before first boot."""
+    folder = Path(mlc)
+    while True:
+        try:
+            info = folder.stat()
+            return folder, info.st_dev, info.st_ino
+        except FileNotFoundError:
+            # The default MLC may not exist yet. Pin its closest existing
+            # parent instead, but never treat a missing drive as a new MLC.
+            if folder.parent == folder:
+                raise
+            folder = folder.parent
+
+
+def restore_parts(archive, parts, destinations, backup, before_replace):
+    """Stage a full pack on the save volume before replacing any live part."""
+    from . import folder_saves
+
+    title = destinations['meta'].parent
+    title.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix='.ludo-', dir=title))
+    undo = []
+    rollback_error = None
+    try:
+        for part, prefix in parts.items():
+            folder_saves._replace_with_root(archive, prefix, work / part, None)
+
+        # The cache may be on a different drive. Finish all copies before
+        # swapping directories and keep same-second retries separate.
+        if backup and any(destinations[p].exists() for p in parts):
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=backup.parent) as tmp:
+                pending = Path(tmp) / 'parts'
+                for part in parts:
+                    dest = destinations[part]
+                    if dest.exists():
+                        shutil.copytree(dest, pending / part / dest.name)
+                pending.rename(backup.with_name(backup.name + work.name))
+
+        # A game can start or the player can change during a slow backup.
+        if before_replace:
+            before_replace()
+        for part in sorted(parts):
+            dest = destinations[part]
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.exists():
+                old = work / ('old-' + part)
+                dest.rename(old)
+                undo.append((old, dest))
+            (work / part).rename(dest)
+            undo.append((dest, work / part))
+    except BaseException:
+        for src, dst in reversed(undo):
+            try:
+                src.rename(dst)
+            except OSError as exc:
+                # Try the other parts too, but keep any original we could
+                # not put back (for example, if Cemu still has it open).
+                rollback_error = exc
+        if rollback_error:
+            raise OSError(f'Wii U save rollback failed; kept files in {work}') from rollback_error
+        raise
+    finally:
+        if not rollback_error:
+            shutil.rmtree(work, ignore_errors=True)
 
 
 def _settings(path):

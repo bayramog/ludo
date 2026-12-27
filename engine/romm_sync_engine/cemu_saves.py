@@ -502,12 +502,12 @@ def _zip_components(names, pid):
     return found
 
 
-def restore(zip_path, mlc, title_id, pid, backup_dir=None):
+def restore(zip_path, mlc, title_id, pid, backup_dir=None, *, before_replace=None):
     """Replace this account's save for ``title_id`` with the pack's.
 
     Each part the pack carries replaces the local one; the others, and every
-    other account's folder, are left alone. Whatever is replaced is moved to
-    ``backup_dir`` first. Returns the parts restored.
+    other account's folder, are left alone. Whatever is replaced is backed
+    up in ``backup_dir`` first if supplied. Returns the parts restored.
     """
     from . import folder_saves
     u = unit(mlc, title_id, pid)
@@ -517,8 +517,12 @@ def restore(zip_path, mlc, title_id, pid, backup_dir=None):
         if 'account' not in parts and 'common' not in parts:
             raise ValueError(f'not a Wii U save: {sorted({n.split("/")[0] for n in names})}')
         backup = Path(backup_dir) / title_id.upper() / time.strftime('%Y%m%d-%H%M%S') if backup_dir else None
-        for part, prefix in sorted(parts.items()):
-            folder_saves._replace_with_root(z, prefix, u[part], backup / part if backup else None)
+        if IS_WINDOWS:
+            from . import windows_cemu
+            windows_cemu.restore_parts(z, parts, u, backup, before_replace)
+        else:
+            for part, prefix in sorted(parts.items()):
+                folder_saves._replace_with_root(z, prefix, u[part], backup / part if backup else None)
     return sorted(parts)
 
 
