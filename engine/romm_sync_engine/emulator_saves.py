@@ -21,6 +21,7 @@ does each belong to", and leaves every decision about syncing them to the
 caller. It writes nothing inside an emulator's directories.
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -31,7 +32,7 @@ import time
 import zipfile
 from pathlib import Path
 
-from . import ryujinx, switch_emulators, title_ids
+from . import ryujinx, switch_bios, switch_emulators, title_ids
 from .paths import machine_cache_dir
 
 log = logging.getLogger(__name__)
@@ -62,7 +63,7 @@ _DEVICE_SAVE_TITLES = frozenset((
 
 # Installed system firmware. Flat: a live install holds 229 .nca files here and
 # no subdirectories at all.
-_EDEN_FIRMWARE_DIR = ('nand', 'system', 'Contents', 'registered')
+_EDEN_FIRMWARE_DIR = ('system', 'Contents', 'registered')     # in its NAND
 
 # Key files that ride along in a firmware archive, written into Eden's keys/
 # directory rather than the firmware directory. Every Switch firmware
@@ -174,6 +175,10 @@ def ryujinx_active(extra_data_dir=None):
 def _switch_name():
     """The active Switch emulator's name, for messages."""
     return switch_emulators.name()
+
+
+def _switch_key(extra_data_dir=None):
+    return 'ryujinx' if ryujinx_active(extra_data_dir) else 'eden'
 
 
 def switch_data_dirs(extra_data_dir=None):
@@ -529,6 +534,14 @@ def _ryujinx_dir(parts, create):
     return target
 
 
+def _eden_registered(data_dir, extra_data_dir=None):
+    """The firmware folder of the Eden at ``data_dir``, existing or not. One
+    named by the caller has no known settings."""
+    from . import eden_config
+    nand = data_dir / 'nand' if extra_data_dir else eden_config.nand_root(data_dir)
+    return nand.joinpath(*_EDEN_FIRMWARE_DIR)
+
+
 def eden_firmware_dir(extra_data_dir=None, create=False):
     """Where Eden expects installed firmware, or None when Eden is absent.
 
@@ -537,7 +550,7 @@ def eden_firmware_dir(extra_data_dir=None, create=False):
     this directory, and nothing else.
     """
     for data_dir in eden_data_dirs(extra_data_dir):
-        target = data_dir.joinpath(*_EDEN_FIRMWARE_DIR)
+        target = _eden_registered(data_dir, extra_data_dir)
         if target.is_dir():
             return target
         if create:
@@ -599,12 +612,17 @@ def _firmware_marker_path():
 
 
 def read_firmware_marker():
-    """The last firmware set we installed: {'file_name','md5','nca_count'}, or {}."""
+    """The last firmware set we installed: {'file_name','md5','nca_count','path'},
+    or {}, also when it went to another folder than the emulator's of today."""
     try:
         with open(_firmware_marker_path()) as fh:
-            return json.load(fh) or {}
+            marker = json.load(fh) or {}
     except (OSError, ValueError):
         return {}
+    folder = switch_firmware_dir()
+    if marker.get('path') and folder and marker['path'] != str(folder):
+        return {}
+    return marker
 
 
 def write_firmware_marker(file_name, md5, nca_count):
@@ -615,7 +633,8 @@ def write_firmware_marker(file_name, md5, nca_count):
         tmp = path.with_suffix('.part')
         with open(tmp, 'w') as fh:
             json.dump({'file_name': file_name, 'md5': (md5 or '').lower(),
-                       'nca_count': nca_count}, fh)
+                       'nca_count': nca_count,
+                       'path': str(switch_firmware_dir() or '')}, fh)
         tmp.replace(path)
     except OSError as e:
         log.debug("could not write firmware marker: %s", e)
@@ -661,7 +680,11 @@ def write_keys_marker(file_name, md5, files=None):
         for name in legacy_files:
             owners.setdefault(name, legacy)
     files = list(files if files is not None else [key_file_name(file_name) or 'prod.keys'])
-    receipt = {'md5': (md5 or '').lower(), 'files': files}
+    # What each file is now: once it is another, it is the user's.
+    here = {name: found for name in files for d in switch_data_dirs()[:1]
+            if (found := _installed_key_file(d, name))}
+    receipt = {'md5': (md5 or '').lower(), 'files': files,
+               'installed': {name: _file_md5(found) for name, found in here.items()}}
     receipts[file_name] = receipt
     for name in files:
         owners[name] = receipt
@@ -683,6 +706,53 @@ def _keys_receipt(entry, marker):
                    'legacy': True}
     names = (receipt or {}).get('files') or [key_file_name(entry.get('file_name')) or 'prod.keys']
     return receipt, names
+
+
+def _file_md5(path):
+    return hashlib.md5(path.read_bytes()).hexdigest()
+
+
+def _key_file_is_ours(name, path):
+    """Did the key file at ``path`` come from RomM through Ludo?"""
+    marker = read_keys_marker()
+    if marker.get('file_name') and not marker.get('files'):
+        return name == (key_file_name(marker['file_name']) or 'prod.keys')
+    owner = marker.get('files', {}).get(name)
+    if owner is None:
+        return False
+    # Receipts from before this was written down don't say.
+    installed = (owner.get('installed') or {}).get(name)
+    return not installed or installed == _file_md5(path)
+
+
+def manual_key_files(extra_data_dir=None):
+    """{name: path} of the key files the user put in the emulator."""
+    found = {}
+    for name in _KEY_FILES:
+        # The first folder is the one keys are installed into.
+        path = next((p for d in switch_data_dirs(extra_data_dir)
+                     if (p := _installed_key_file(d, name, extra_data_dir))), None)
+        if path and not _key_file_is_ours(name, path):
+            found[name] = path
+    return found
+
+
+def better_keys(path):
+    """The names of the user's own key files that those in the upload at
+    ``path`` would improve on."""
+    path, manual = Path(path), manual_key_files()
+    found = {}
+    if zipfile.is_zipfile(path):
+        with zipfile.ZipFile(path) as archive:
+            for member in archive.infolist():
+                name = Path(member.filename).name.lower()
+                if name in manual and member.file_size <= KEYS_MAX_BYTES:
+                    found[name] = archive.read(member)
+    elif path.stat().st_size <= KEYS_MAX_BYTES:
+        found[key_file_name(path.name) or 'prod.keys'] = path.read_bytes()
+    return sorted(name for name, data in found.items()
+                  if name in manual and looks_like_keys(data, name)
+                  and switch_bios.is_better(data, manual[name].read_bytes()))
 
 
 def keys_completeness(entries, extra_data_dir=None):
@@ -722,6 +792,10 @@ def keys_are_current(entry, extra_data_dir=None):
     if not all(any(_installed_key_file(d, name, extra_data_dir) for d in dirs)
                for name in names):
         return False
+    manual = manual_key_files(extra_data_dir)
+    if all(name in manual for name in names):
+        # Theirs to manage (below), also when they replaced those from RomM.
+        return True
     if (receipt or {}).get('legacy') and _is_archive_name(entry.get('file_name')):
         # Receipts from before per-file tracking named the archive but not
         # what it held, so a title.keys it carried can be gone unnoticed.
@@ -786,6 +860,22 @@ def firmware_is_current(entry, extra_data_dir=None):
     return status['count'] == marker.get('nca_count')
 
 
+def firmware_is_newer(entry):
+    """Whether the server's firmware `entry` is a later version than the one
+    installed; None when either doesn't say, or when what was installed from
+    RomM is the same version but another file, uploaded again since, or no
+    longer whole."""
+    if not (firmware_status() or {}).get('count'):
+        return True
+    server = firmware_version_key(entry.get('file_name'))
+    installed = firmware_version_key(installed_firmware_version())
+    if not server[0] or not installed[0]:
+        return None
+    if server == installed and read_firmware_marker():
+        return None
+    return server > installed
+
+
 def install_firmware_zip(zip_path, extra_data_dir=None, dry_run=False):
     """Extract a firmware archive into Eden's registered/ directory.
 
@@ -819,75 +909,59 @@ def install_firmware_zip(zip_path, extra_data_dir=None, dry_run=False):
     if target is None:
         raise FileNotFoundError(
             f"no {_switch_name()} installation to install firmware into")
-    whole_set = ryujinx_active(extra_data_dir)
+    ryujinx_set = ryujinx_active(extra_data_dir)
 
     keys_target = None
-    installed = skipped = keys_installed = 0
+    keys_installed = 0
     with zipfile.ZipFile(zip_path) as archive:
         for member in archive.infolist():
-            if member.is_dir():
+            name = Path(member.filename).name.lower()
+            if member.is_dir() or name not in _KEY_FILES:
                 continue
-            name = Path(member.filename).name
-            lowered = name.lower()
-            is_key = lowered in _KEY_FILES
-            if whole_set and not is_key:
-                continue  # Ryujinx's firmware is swapped in as one set, below
-            if not is_key and not lowered.endswith('.nca'):
-                log.debug("skipping non-firmware member %s", member.filename)
+            data = archive.read(member) if member.file_size <= KEYS_MAX_BYTES else b''
+            if not looks_like_keys(data, name):
+                log.warning("%s is not key data; not installing", name)
                 continue
-
-            if is_key:
-                with archive.open(member) as probe:
-                    if (member.file_size > KEYS_MAX_BYTES
-                            or not looks_like_keys(probe.read(64 * 1024), lowered)):
-                        log.warning("%s is not key data; not installing", name)
-                        continue
-                # Resolved lazily: an archive with no keys must not create an
-                # empty keys/ directory as a side effect.
-                if keys_target is None:
-                    keys_target = switch_keys_dir(extra_data_dir,
-                                                  create=not dry_run)
-                    if keys_target is None:
-                        if dry_run:
-                            keys_installed += 1
-                            continue
-                        log.debug("no keys directory available; skipping %s", name)
-                        continue
-                # Size is not identity for a key file the way an NCA's hashed
-                # name is: a newer prod.keys can carry an added master key at
-                # the same length. Always rewrite -- it is 11 KB.
-                destination = keys_target / lowered
-            else:
-                destination = target / name
-                if (destination.is_file()
-                        and destination.stat().st_size == member.file_size):
-                    skipped += 1
+            # Resolved lazily: an archive with no keys must not create an
+            # empty keys/ directory as a side effect.
+            keys_target = keys_target or switch_keys_dir(extra_data_dir, create=not dry_run)
+            if keys_target is None:
+                keys_installed += int(dry_run)
+                continue
+            destination = keys_target / name
+            if destination.is_file():
+                # A set packed with older keys than those that are here.
+                if not switch_bios.is_better(data, destination.read_bytes()):
                     continue
-            if dry_run:
-                if is_key:
-                    keys_installed += 1
-                else:
-                    installed += 1
-                continue
+                if not dry_run:
+                    switch_bios.keep_keys(_switch_key(extra_data_dir), destination)
+            if not dry_run:
+                staging = destination.with_name(destination.name + '.part')
+                try:
+                    staging.write_bytes(data)
+                    staging.replace(destination)
+                except BaseException:
+                    staging.unlink(missing_ok=True)
+                    raise
+            keys_installed += 1
 
-            # Stage then rename: Eden reading registered/ while a half-written
-            # NCA sits there would see a corrupt firmware set.
-            staging = destination.with_name(destination.name + '.part')
-            try:
-                with archive.open(member) as source, open(staging, 'wb') as sink:
-                    shutil.copyfileobj(source, sink, 1024 * 1024)
-                staging.replace(destination)
-            except BaseException:
-                staging.unlink(missing_ok=True)
-                raise
-            if is_key:
-                keys_installed += 1
-            else:
-                installed += 1
-
-        if whole_set:
+        members = switch_bios.firmware_members(archive)
+        brings = {name: m.file_size for name, m in members.items()}
+        have = dict(ryujinx.firmware_entries(target) if ryujinx_set else
+                    [(p.name, p.stat().st_size) for p in target.iterdir()
+                     if p.is_file() and p.suffix.lower() == '.nca'])
+        same = sum(have.get(name) == size for name, size in brings.items())
+        if brings and have != brings and not dry_run:
+            if any(target.iterdir()):
+                switch_bios.keep_firmware(_switch_key(extra_data_dir), target)
+        if ryujinx_set:
             result = ryujinx.install_firmware(archive, target, dry_run)
             installed, skipped = result['installed'], result['skipped']
+        else:
+            installed, skipped = len(brings) - same, same
+            if brings and have != brings and not dry_run:
+                switch_bios.replace_firmware(archive, members, target,
+                                             lambda folder, name: folder / name)
 
     return {'installed': installed, 'skipped': skipped, 'target': target,
             'keys': keys_installed, 'keys_target': keys_target}
@@ -919,8 +993,8 @@ def firmware_version_from_name(name):
 
     A label, not a fact. "Firmware.22.5.0.zip" says 22.5.0 because someone
     typed it, and a renamed file says whatever the renamer chose. Good enough
-    to tell a person which set is which -- never good enough to gate an
-    install, which is why nothing here compares these to decide anything.
+    to tell a person which set is which, and not to offer one that calls itself
+    older (firmware_is_newer) -- never good enough to call an install done.
     """
     if not name:
         return None
@@ -959,7 +1033,7 @@ def detected_firmware_version(extra_data_dir=None):
         base = ryujinx.data_dir()
         return ryujinx.detected_firmware_version(base) if base else None
     for data_dir in eden_data_dirs(extra_data_dir):
-        registered = data_dir.joinpath(*_EDEN_FIRMWARE_DIR)
+        registered = _eden_registered(data_dir, extra_data_dir)
         try:
             fw_mtime = registered.stat().st_mtime
         except OSError:
@@ -981,10 +1055,15 @@ def detected_firmware_version(extra_data_dir=None):
 def installed_firmware_version():
     """The version label of the firmware set we last installed, or None.
 
-    Falls back to what Eden reports when there is no marker.
+    Falls back to what the emulator reports without a marker, or when the files
+    are no longer those it is about: put there by hand since.
     """
-    return (firmware_version_from_name(read_firmware_marker().get('file_name'))
-            or detected_firmware_version())
+    marker, count = read_firmware_marker(), (firmware_status() or {}).get('count')
+    if not count or marker.get('nca_count') == count:
+        named = firmware_version_from_name(marker.get('file_name'))
+        if named:
+            return named
+    return detected_firmware_version()
 
 
 def highest_master_key(path=None, extra_data_dir=None):
@@ -1044,7 +1123,7 @@ def identify_upload(path):
                 # NCAs first: a firmware zip may carry its keys too, and
                 # install_firmware_zip installs both. Calling that 'keys' left
                 # the firmware uninstalled and the prompt coming back.
-                if any(n.endswith('.nca') for n in names):
+                if switch_bios.firmware_members(archive):
                     return 'firmware'
                 for member in archive.infolist():
                     if member.is_dir():
@@ -1064,7 +1143,8 @@ def identify_upload(path):
 
 
 def install_keys_file(path, extra_data_dir=None, dry_run=False,
-                      installed_files=None, preserve_manual=False):
+                      installed_files=None, preserve_manual=False,
+                      replace_older=False):
     """Install a key file into Eden's keys/ directory. Returns the count.
 
     Accepts either a bare prod.keys or an archive containing one, because a
@@ -1076,6 +1156,10 @@ def install_keys_file(path, extra_data_dir=None, dry_run=False,
     prod.keys can gain a master key without changing length. So it is always
     rewritten rather than compared, and staged-then-renamed so Eden never
     reads a half-written key file.
+
+    ``preserve_manual`` leaves the user's own files alone, and with
+    ``replace_older`` only those that open as much as these. One of theirs that
+    is replaced is copied first (switch_bios).
     """
     path = Path(path)
     target = switch_keys_dir(extra_data_dir, create=not dry_run)
@@ -1087,18 +1171,18 @@ def install_keys_file(path, extra_data_dir=None, dry_run=False,
 
     def _write(name, read):
         destination = target / name.lower()
-        marker = read_keys_marker()
-        owned = name.lower() in marker.get('files', {})
-        if marker.get('file_name') and not marker.get('files'):
-            owned = name.lower() == (key_file_name(marker['file_name']) or 'prod.keys')
-        if preserve_manual and destination.is_file() and not owned:
+        data = read.read()
+        manual = destination.is_file() and not _key_file_is_ours(name.lower(), destination)
+        if preserve_manual and manual and not (
+                replace_older and switch_bios.is_better(data, destination.read_bytes())):
             return False
         if dry_run:
             return True
+        if manual:
+            switch_bios.keep_keys(_switch_key(extra_data_dir), destination)
         staging = destination.with_name(destination.name + '.part')
         try:
-            with open(staging, 'wb') as sink:
-                shutil.copyfileobj(read, sink, 1024 * 1024)
+            staging.write_bytes(data)
             staging.replace(destination)
         except BaseException:
             staging.unlink(missing_ok=True)
@@ -1228,6 +1312,22 @@ def ryujinx_is_running():
 def switch_is_running(extra_data_dir=None):
     """True when the active Switch emulator is running."""
     return ryujinx_is_running() if ryujinx_active(extra_data_dir) else eden_is_running()
+
+
+# Eden's relatives, by process name. An Eden that came from one can share its
+# NAND.
+_EDEN_RELATIVES = {'citron': 'Citron', 'yuzu': 'yuzu', 'sudachi': 'Sudachi', 'suyu': 'suyu'}
+
+
+def firmware_user_running():
+    """The name of a running emulator that has the firmware in use, or ''."""
+    if switch_is_running():
+        return _switch_name()
+    folder = switch_firmware_dir()
+    if ryujinx_active() or not folder or any(
+            folder == d.joinpath('nand', *_EDEN_FIRMWARE_DIR) for d in switch_data_dirs()):
+        return ''
+    return next((name for process, name in _EDEN_RELATIVES.items() if _pids_named(process)), '')
 
 
 def close_switch_emulator(timeout=10.0):

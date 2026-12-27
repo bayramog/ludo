@@ -10892,8 +10892,10 @@ class LudoBackend:
                 try:
                     copied = sync.carry_switch_saves()['copied']
                     sync.register_switch_extcontent_dir()
+                    if self._romm_client and self._romm_client.authenticated:
+                        sync.ensure_switch_keys()
                 except Exception as e:
-                    # Both are tried again: at the next sync and launch.
+                    # All are tried again: at the next sync and launch.
                     logging.warning(f"after changing the Switch emulator: {e}")
                 return {'success': True, 'status': 'ok', 'copied': copied}
             return await asyncio.to_thread(change)
@@ -13824,15 +13826,19 @@ class LudoBackend:
         server holds no firmware at all. Sets _server_firmware_failed so the
         caller can tell "asked, got nothing" from "couldn't ask".
         """
+        out, answered = self._fetch_server_firmware(force)
+        self._server_firmware_failed = not answered
+        return out
+
+    def _fetch_server_firmware(self, force: bool = False):
+        """(_server_firmware's answer, whether the server gave it)."""
         if not force and self._server_firmware_cache is not None:
-            self._server_firmware_failed = False
-            return self._server_firmware_cache
-        self._server_firmware_failed = True
-        out = {}
+            return self._server_firmware_cache, True
+        out, old = {}, (self._server_firmware_cache or {}, False)
         try:
             c = self._romm_client
             if not (c and c.authenticated):
-                return self._server_firmware_cache or {}
+                return old
             from urllib.parse import urljoin
             url = urljoin(c.base_url, '/api/platforms')
             r = None
@@ -13848,11 +13854,19 @@ class LudoBackend:
                     logging.debug(f"[BIOS] /api/platforms -> {r.status_code}")
                     # A real HTTP answer (401/404/500) won't change on a retry.
                     if r.status_code != 429 and r.status_code < 500:
-                        return self._server_firmware_cache or {}
+                        return old
                 time.sleep(1.0)
             if r is None or r.status_code != 200:
-                return self._server_firmware_cache or {}
-            for pl in (r.json() or []):
+                return old
+            platforms = r.json()
+            if not isinstance(platforms, list):
+                # A proxy's own page: not a RomM that lost all its firmware.
+                logging.warning("[BIOS] /api/platforms is not a list")
+                return old
+            bm = self._bios_manager()
+            if bm:
+                bm.remember_platforms(platforms)
+            for pl in platforms:
                 if not isinstance(pl, dict):
                     continue
                 fw = pl.get('firmware') or []
@@ -13872,10 +13886,9 @@ class LudoBackend:
                 }
         except Exception as e:
             logging.warning(f"[BIOS] could not read server firmware: {e}")
-            return self._server_firmware_cache or {}
+            return old
         self._server_firmware_cache = out
-        self._server_firmware_failed = False
-        return out
+        return out, True
 
     def _switch_gap(self, game: dict) -> dict:
         """{'firmware': bool, 'keys': bool} when this is a Switch game and Eden
@@ -14129,6 +14142,8 @@ class LudoBackend:
                     return False, True
                 if emulator_saves.firmware_is_current(entry):
                     return True, False
+                if emulator_saves.firmware_is_newer(entry) is False:
+                    return False, True
                 # No marker (installed by hand, or before Ludo kept one): trust
                 # the version Eden itself reports when it is this very release.
                 want = emulator_saves.firmware_version_from_name(f.get('file_name'))
@@ -14146,6 +14161,12 @@ class LudoBackend:
             rel, base = self._installed_bios_index()
             names = self._platform_slug_to_name or {}
             out = []
+            sync = self._bios_sync()
+            if sync and not self._server_firmware_failed:
+                # RomM deleted the last file of a platform: its row stays while
+                # there are files of it here to remove.
+                server = {**{slug: {'name': names.get(slug) or slug, 'files': []}
+                             for slug in sync.known_slugs()}, **server}
             for slug, entry in sorted(server.items(),
                                       key=lambda kv: (kv[1].get('name') or kv[0]).lower()):
                 pname = names.get(slug) or entry.get('name') or slug
@@ -14217,8 +14238,17 @@ class LudoBackend:
                 # install happens, not in whatever order the server listed.
                 label = ' + '.join(k for k in ('firmware', 'keys')
                                    if k in missing_kinds)
+                moved = 0
+                if sync and slug != 'switch':
+                    try:
+                        moved = len(sync.changes(server, slug, quick=True))
+                    except (OSError, ValueError) as e:
+                        logging.debug(f"[BIOS-SYNC] {slug}: {e}")
+                if not entry.get('files') and not moved:
+                    continue
                 out.append({'slug': slug, 'name': entry.get('name') or pname,
                             'platform_name': pname, 'core': core,
+                            'changed_count': moved,
                             'severity': severity, 'missing_count': missing,
                             'missing_label': label,
                             'files': files})
@@ -14235,6 +14265,95 @@ class LudoBackend:
         except Exception as e:
             logging.error(f"get_bios_status error: {e}", exc_info=True)
             return {'success': False, 'message': str(e), 'platforms': []}
+
+    def _bios_sync(self):
+        """The engine's comparison of the BIOS folder with RomM, or None."""
+        bm = self._bios_manager()
+        return bm.sync() if bm else None
+
+    # {(what, platform slug): its task}
+    _bios_tasks: dict = None
+
+    async def _bios_task(self, key, start, work, *args):
+        """Decky answers one call at a time, so none can wait for RomM or for a
+        download: ``start`` sets the work going, and it is asked for again
+        while the answer is {running}."""
+        tasks = self._bios_tasks = self._bios_tasks or {}
+        task = tasks.get(key)
+        if not task or (start and task.done()):
+            if not start:
+                return {'success': False}
+            task = tasks[key] = asyncio.create_task(asyncio.to_thread(work, *args))
+        await asyncio.wait({task}, timeout=0.3)
+        return task.result() if task.done() else {'success': True, 'running': True}
+
+    async def check_bios_sync(self, platform_slug: str, start: bool = True):
+        """What changed on RomM for this platform's BIOS files, asked anew.
+
+        {success, checked, changes: [{kind, name, old, size}]}, or {running}
+        (_bios_task). kind is one of bios_sync's; checked is False when RomM
+        could not be asked.
+        """
+        slug = (platform_slug or '').lower()
+        return await self._bios_task(('check', slug), start,
+                                     self._check_bios_sync_blocking, slug)
+
+    def _check_bios_sync_blocking(self, slug):
+        try:
+            server, answered = self._fetch_server_firmware(force=True)
+            if slug == 'switch':
+                # In the emulator's folders, and by an installer of their own:
+                # install_switch_firmware.
+                manager = self._auto_sync
+                if not answered or not manager:
+                    return {'success': True, 'checked': False, 'changes': []}
+                changes = manager.switch_bios_changes()
+                if changes:
+                    logging.info(f"[BIOS-SYNC] switch: {changes}")
+                return {'success': True, 'checked': True, 'changes': changes}
+            sync = self._bios_sync()
+            if not answered or not sync:
+                return {'success': True, 'checked': False, 'changes': []}
+            changes = sync.changes(server, slug)
+            if changes:
+                logging.info(f"[BIOS-SYNC] {slug}: "
+                             f"{[(c.kind, c.old, c.name) for c in changes]}")
+            return {'success': True, 'checked': True,
+                    'changes': [{'kind': c.kind, 'name': c.name, 'old': c.old,
+                                 'size': c.size} for c in changes]}
+        except Exception as e:
+            logging.error(f"check_bios_sync error: {e}", exc_info=True)
+            return {'success': False, 'checked': False, 'changes': []}
+
+    async def sync_bios(self, platform_slug: str, changes: list, start: bool = True):
+        """Do the ``changes`` that check_bios_sync gave, and no other.
+        {success, done: how many, failed: [names]}, or {running} (_bios_task)."""
+        slug = (platform_slug or '').lower()
+        agreed = {(c.get('kind'), c.get('old') or '', c.get('name')) for c in changes or []}
+        return await self._bios_task(('sync', slug), start,
+                                     self._sync_bios_blocking, slug, agreed)
+
+    def _sync_bios_blocking(self, slug, agreed):
+        try:
+            server, answered = self._fetch_server_firmware(force=True)
+            sync = self._bios_sync()
+            if not answered or not sync or slug == 'switch':
+                return {'success': False, 'done': 0, 'failed': []}
+            bm = self._bios_manager()
+            name = (server.get(slug) or {}).get('name') or slug
+            done, failed = sync.apply(
+                server, slug,
+                lambda file_name, to: bm.download_bios_from_romm(name, file_name, to=to),
+                only=agreed)
+            bm.scan_installed_bios()
+            if done:
+                _record_activity('sync', Msg('engine.activity.biosSynced',
+                                             'BIOS files synced with RomM'),
+                                 (self._platform_slug_to_name or {}).get(slug) or name)
+            return {'success': not failed, 'done': len(done), 'failed': failed}
+        except Exception as e:
+            logging.error(f"sync_bios error: {e}", exc_info=True)
+            return {'success': False, 'done': 0, 'failed': []}
 
     async def download_bios(self, platform_slug: str, file_name: str = ''):
         """Fetch one BIOS file, or every missing file for the platform when
@@ -14390,6 +14509,9 @@ class LudoBackend:
             state['installed'] = result.get('installed', 0)
             state['skipped'] = result.get('skipped', 0)
             state['keys'] = result.get('keys', 0)
+            if state['installed'] or state['keys']:
+                _record_activity('sync', Msg('engine.activity.biosSynced',
+                                             'BIOS files synced with RomM'), 'Nintendo Switch')
         except Exception as e:
             logging.error(f"switch firmware install failed: {e}", exc_info=True)
             state['status'], state['message'] = 'failed', str(e)

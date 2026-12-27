@@ -1,4 +1,4 @@
-import { getSwitchFirmwareProgress, installSwitchFirmware, switchPrereqForRom } from "./rpc";
+import { getSwitchFirmwareProgress, installSwitchFirmware, switchFirmwareStatus, switchPrereqForRom } from "./rpc";
 import { Focusable, ModalRoot, showModal, GamepadButton } from "@ludo/host";
 import { toaster } from "./toast";
 import { useEffect, useRef, useState } from "react";
@@ -91,25 +91,38 @@ export async function maybePromptSwitchFirmware(romId: number): Promise<void> {
       });
       return;
     }
-    const mb = info.size ? `${(info.size / 1048576).toFixed(0)} MB` : t('common.largeDownload');
-    const ok = await new Promise<boolean>((resolve) => {
-      showModal(
-        <SwitchFirmwareConfirm
-          fileName={info.file_name} size={mb} reason={info.reason}
-          keysOk={info.keys_ok} version={info.version}
-          installedVersion={info.installed_version}
-          onAnswer={resolve} />
-      );
-    });
-    if (!ok) return;
-    // Hand straight over to a progress panel. The install is ~340 MB and takes
-    // the better part of a minute; without this the confirm just vanished and
-    // the only sign anything happened arrived when it was already over.
-    const r = await new Promise<any>((resolve) => {
-      showModal(<SwitchFirmwareProgress onDone={resolve} />);
-    });
-    toaster.toast({ title: t('firmware.switchFirmware'), body: switchInstallSummary(r) });
+    await offerSwitchFirmware(info, true);
   } catch { /* never let this stop a download */ }
+}
+
+// The emulator just picked for the Switch has files of its own: what it lacks,
+// or has older than RomM, is offered the same way.
+export async function offerFirmwareForSwitchEmulator(): Promise<void> {
+  try {
+    const info = await switchFirmwareStatus();
+    if (info?.available) await offerSwitchFirmware(info);
+  } catch { /* the BIOS page still offers it */ }
+}
+
+async function offerSwitchFirmware(info: any, downloading = false): Promise<void> {
+  const mb = info.size ? `${(info.size / 1048576).toFixed(0)} MB` : t('common.largeDownload');
+  const ok = await new Promise<boolean>((resolve) => {
+    showModal(
+      <SwitchFirmwareConfirm
+        fileName={info.file_name} size={mb} reason={info.reason}
+        keysOk={info.keys_ok} version={info.version}
+        installedVersion={info.installed_version} downloading={downloading}
+        onAnswer={resolve} />
+    );
+  });
+  if (!ok) return;
+  // Hand straight over to a progress panel. The install is ~340 MB and takes
+  // the better part of a minute; without this the confirm just vanished and
+  // the only sign anything happened arrived when it was already over.
+  const r = await new Promise<any>((resolve) => {
+    showModal(<SwitchFirmwareProgress onDone={resolve} />);
+  });
+  toaster.toast({ title: t('firmware.switchFirmware'), body: switchInstallSummary(r) });
 }
 
 // Confirmation for the one transfer big enough to deserve one: ~340 MB into
@@ -125,10 +138,11 @@ export async function maybePromptSwitchFirmware(romId: number): Promise<void> {
 // keysOk warning below is the keys fact that changes what you'd do. Both are
 // still on the backend payload; this component just stopped rendering them.
 export function SwitchFirmwareConfirm({ fileName, size, reason, keysOk,
-                                 version, installedVersion, onAnswer, closeModal }: {
+                                 version, installedVersion, downloading, onAnswer, closeModal }: {
   fileName: string; size: string; reason?: string;
   keysOk?: boolean;
   version?: string | null; installedVersion?: string | null;
+  /** Asked before a game's download. */ downloading?: boolean;
   onAnswer: (ok: boolean) => void; closeModal?: () => void;
 }) {
   // Answer exactly once. Every dismissal route lands here, and a modal that
@@ -232,9 +246,12 @@ export function SwitchFirmwareConfirm({ fileName, size, reason, keysOk,
                 // gets replaced and stop, rather than reach for the file count to
                 // have a number to print.
                 : t('firmware.replacesCurrent')}
-            <div style={{ marginTop: '6px', color: V2.fgMuted }}>
-              {t('firmware.downloadContinues')}
-            </div>
+            {reason !== 'missing' && ` ${t('firmware.keepsCopy')}`}
+            {downloading && (
+              <div style={{ marginTop: '6px', color: V2.fgMuted }}>
+                {t('firmware.downloadContinues')}
+              </div>
+            )}
           </div>
 
           {/* Said BEFORE the download, not after it. Firmware without keys

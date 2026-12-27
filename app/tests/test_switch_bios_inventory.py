@@ -94,3 +94,17 @@ def test_manual_key_files_have_independent_inventory_presence(backend, tmp_path)
     assert platform["missing_count"] == 0
     assert platform["missing_label"] == ""
     assert emulator_saves.read_keys_marker() == {}
+
+
+def test_the_bios_page_asks_what_romm_has_newer(backend):
+    import asyncio
+    from types import SimpleNamespace
+    change = {"kind": "changed", "name": "prod.keys", "old": "", "size": 14}
+    backend._auto_sync = SimpleNamespace(switch_bios_changes=lambda: [change])
+    backend._fetch_server_firmware = lambda force=False: ({}, True)
+    answer = asyncio.run(backend.check_bios_sync("switch"))
+    assert answer == {"success": True, "checked": True, "changes": [change]}
+
+    backend._bios_tasks = None
+    backend._fetch_server_firmware = lambda force=False: ({}, False)
+    assert asyncio.run(backend.check_bios_sync("switch"))["checked"] is False
