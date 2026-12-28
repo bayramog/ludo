@@ -131,6 +131,39 @@ progress and reopen the second to check its original save. Restore the
 first game's earlier version and check again. Repeat with xemu running
 and with a disconnected drive. Neither case should confirm a download.
 
+### PlayStation Vita on Windows
+
+Open Vita3K once to initialize config.yml and a user. Choose Vita3K.exe
+and the standalone Vita3K option for PS Vita. An explicit core selection
+keeps the RetroArch save layout. The standalone uses the adjacent
+config.yml and its pref-path. An empty path defaults to
+%APPDATA%\Vita3K\Vita3K. A portable directory selects portable/config.yml
+and portable/fs. Relative paths start beside the executable. Any explicit
+data directory in Ludo must match the active Vita filesystem.
+
+With RetroBat, start the game in RetroBat first. Check its game-specific
+vita3k_pref_path or the configured saves/psvita/vita3k folder if Ludo
+reports a mismatch. Select a user in Vita3K before syncing. If using
+multiple Ludo profiles, set each profile's [Emulators] vita3k_user
+to its Vita3K user ID (for example 01). Never share a profile for testing.
+
+Provide your own firmware in Vita3K or place the PUP files in bios/vita3k.
+As on RetroDECK, Ludo distinguishes the main firmware (over 100 MiB)
+from fonts and checks vs0. It recognizes PSVUPDAT.PUP, PSP2UPDAT.PUP,
+PSP2UPDAT_FONT.PUP and font_fresh.pup.
+Choose a single base game (.vpk, .zip or a directory with eboot.bin and
+sce_sys/param.sfo). As on RetroDECK, automatic .pkg installation is
+unsupported. Updates and DLC cannot be launched as base games.
+RetroBat .m3u references and .psvita marker files require an installed
+game with matching metadata. A .psvita folder can be installed directly.
+
+For device acceptance, check the first install, close Vita3K and open
+the game again by title ID. Sync one game's progress in both directions,
+including a non-default user. Check the second user and a different game
+after each restore. Backups live under save_backups/psvita/<user>.
+Change users or start Vita3K during download and check that the restore
+is deferred. The packaged runtime runs test_windows_vita3k.py.
+
 ### RetroBat device checks
 
 The embedded runtime suite runs `test_windows_retrobat.py` with synthetic

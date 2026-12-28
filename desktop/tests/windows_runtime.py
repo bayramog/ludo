@@ -101,7 +101,7 @@ def check_saves(root):
               "test_windows_portable", "test_windows_switch_saves", "test_windows_switch",
               "test_windows_cemu", "test_windows_cemu_sync", "test_windows_pcsx2",
               "test_windows_retrobat", "test_windows_rpcs3", "test_windows_xenia",
-              "test_windows_xemu")
+              "test_windows_xemu", "test_windows_vita3k")
     for name in ("test_xbox_saves", "test_wii_saves", *suites):
         shutil.copy2(ROOT / f"engine/tests/{name}.py", tests)
     for name in suites:

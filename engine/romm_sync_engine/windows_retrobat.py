@@ -538,7 +538,7 @@ def storage(key, exe, rom=None):
             return _safe(portable, 'fs')
         value = _option(bat.home, 'psvita', rom, 'vita3k_pref_path')
         if value:
-            return _path(value, bat.home.parent)
+            return _path(value, Path(exe).parent)
     folder = _safe(bat.saves, _STORES[key])
     if key == 'ryujinx' and not folder.is_dir():
         if not (Path(exe).parent / 'portable').is_dir():

@@ -1403,8 +1403,8 @@ STANDALONE_EMULATORS = {
 # above, so detection and the build picker work unchanged.
 OPTIONAL_STANDALONE_EMULATORS = {**pcsx2_standalone.specs(), **rpcs3_standalone.specs()}
 if IS_WINDOWS:
-    from . import windows_xemu
-    OPTIONAL_STANDALONE_EMULATORS['xemu'] = windows_xemu.SPEC
+    from . import windows_vita3k, windows_xemu
+    OPTIONAL_STANDALONE_EMULATORS.update(xemu=windows_xemu.SPEC, vita3k=windows_vita3k.SPEC)
 
 
 def standalone_spec(key):
@@ -10322,12 +10322,16 @@ class RetroArchInterface:
         {key, name, executable, installed} — empty when the platform is served
         by libretro cores like everything else.
         """
-        if IS_WINDOWS and retrodeck_xemu.covers(platform_name, platform_slug):
-            from . import windows_xemu
+        if IS_WINDOWS and (retrodeck_xemu.covers(platform_name, platform_slug)
+                           or retrodeck_vita3k.covers(platform_name, platform_slug)):
+            from . import windows_vita3k, windows_xemu
+            key, adapter = (('vita3k', windows_vita3k)
+                            if retrodeck_vita3k.covers(platform_name, platform_slug)
+                            else ('xemu', windows_xemu))
             try:
-                return windows_xemu.status(self, rom)
+                return adapter.status(self, rom)
             except (OSError, ValueError) as exc:
-                return {'key': 'xemu', 'name': 'xemu', 'optional': True,
+                return {'key': key, 'name': adapter.SPEC['name'], 'optional': True,
                         'installed': False, 'executable': '', 'error': str(exc)}
         match = standalone_emulator_for_platform(platform_name, platform_slug)
         if not match:
@@ -10347,7 +10351,7 @@ class RetroArchInterface:
                 'installed': bool(exe)}
 
     def _standalone_for_launch(self, name, slug, rom):
-        if IS_WINDOWS and retrodeck_xemu.covers(name, slug):
+        if IS_WINDOWS and (retrodeck_xemu.covers(name, slug) or retrodeck_vita3k.covers(name, slug)):
             return self.standalone_emulator_status(name, slug, rom=rom)
         return self.standalone_emulator_status(name, slug)
 
@@ -10533,8 +10537,8 @@ class RetroArchInterface:
                     active = ((self._optional_standalone_pinned(key)
                                and standalone_usable(spec, exe))
                               or key == self._only_standalone(spec['platforms'][0])[0])
-                    if key == 'xemu' and IS_WINDOWS:
-                        own = self.standalone_emulator_status('Xbox', 'xbox')
+                    if key in ('xemu', 'vita3k') and IS_WINDOWS:
+                        own = self.standalone_emulator_status(spec['platforms'][0])
                         active = bool(own)
                         if active:
                             exe = own['executable']
@@ -10770,8 +10774,9 @@ class RetroArchInterface:
                 return None, 'The selected PS2 emulator is missing or lacks -gamecfg support.'
         if standalone:
             if not standalone['installed']:
-                if IS_WINDOWS and standalone['key'] == 'xemu':
-                    return None, standalone.get('error') or 'The selected xemu build is unavailable.'
+                if IS_WINDOWS and standalone['key'] in ('xemu', 'vita3k'):
+                    return None, (standalone.get('error') or
+                                  f"The selected {standalone['name']} build is unavailable.")
                 if IS_WINDOWS and standalone['key'] == 'rpcs3':
                     return None, 'The selected RPCS3 build is missing or lacks headless package support.'
                 return None, (f"{standalone['name']} is not installed — "
@@ -10808,6 +10813,14 @@ class RetroArchInterface:
                 return (None, err) if err else (
                     retrodeck_rpcs3.command(ps3_games.game_root(rom_path)), None)
             if key == 'vita3k':
+                if IS_WINDOWS:
+                    from . import windows_vita3k
+                    try:
+                        bios = getattr(getattr(self, 'bios_manager', None), 'system_dir', None)
+                        return windows_vita3k.launch(standalone['executable'], rom_path,
+                                                     self.settings, bios), None
+                    except (OSError, ValueError) as exc:
+                        return None, str(exc)
                 source = vita_games.game_source(rom_path)
                 if source is None:
                     return None, 'There is no PS Vita game in this folder'
@@ -11900,7 +11913,7 @@ class RetroArchInterface:
             # Launch RetroArch with debugging (don't capture output to see what happens)
             result = subprocess.Popen(cmd,
                                     cwd=(str(Path(cmd[0]).parent) if IS_WINDOWS
-                                         and standalone.get('key') == 'xemu' else None),
+                                         and standalone.get('key') in ('xemu', 'vita3k') else None),
                                     stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE,
                                     text=True,
@@ -15858,7 +15871,7 @@ class AutoSyncManager:
                 emulator_saves.cemu_is_running(), self._xemu_running(),
                 ps3_games.is_running(), emulator_saves.ryujinx_is_running(),
                 xenia.is_running(), bool(self._pcsx2_running()),
-                retrodeck_vita3k.is_running())
+                self._vita_running())
 
     def _pcsx2_running(self):
         """The running standalone PCSX2 or ARMSX2, by name, or ''. It holds
@@ -18410,6 +18423,12 @@ class AutoSyncManager:
 
     # ── PS Vita saves: Vita3K's savedata folder, through Sigil ───────────────
 
+    def _vita_running(self):
+        if IS_WINDOWS:
+            from . import windows_emulators
+            return bool(windows_emulators.pids('vita3k', getattr(self, 'settings', None)))
+        return retrodeck_vita3k.is_running()
+
     def _vita_standalone(self):
         """Do Vita games run on RetroDECK's own Vita3K here?"""
         return ('retrodeck' in (getattr(self.retroarch, 'retroarch_executable', None) or '').lower()
@@ -18422,15 +18441,9 @@ class AutoSyncManager:
         content, is named after the folder of the file that starts the game,
         which for an unpacked game is the title's own.
         """
-        if self._vita_standalone():
+        if not IS_WINDOWS and self._vita_standalone():
             return retrodeck_vita3k.data_dir()
-        if IS_WINDOWS:
-            from . import windows_retrobat
-            game = self._game_for_rom(rom_id) or {}
-            folder = windows_retrobat.reader(self.retroarch, 'vita3k', game.get('local_path'))
-            if folder and (folder / 'ux0').is_dir() and (
-                    vita_games.EMULATOR not in self.retroarch.get_available_cores()):
-                return folder
+        # Standalone Windows saves have a separate, profile-aware adapter.
         base = (self.retroarch.save_dirs or {}).get('saves')
         local = Path((self._game_for_rom(rom_id) or {}).get('local_path') or '')
         if (base and self.retroarch.get_save_subdir_mode('saves') == 'content'
@@ -18461,15 +18474,23 @@ class AutoSyncManager:
         """
         units = []
         if (not sigil_saves.available() or self.is_retroarch_running()
-                or retrodeck_vita3k.is_running()):
+                or self._vita_running()):
             return units
         for g in (self.get_games() or []):
             if not g.get('is_downloaded') or _platform_of(g) != 'psvita':
                 continue
             rom_id = g.get('rom_id')
             try:
+                if IS_WINDOWS:
+                    from . import windows_vita3k
+                    save = windows_vita3k.snapshot(self, rom_id)
+                    if save is not None:
+                        row = windows_vita3k.unit(self, rom_id, save)
+                        if row:
+                            units.append(row)
+                        continue
                 got = self._vita_collect(rom_id)
-            except (sigil_saves.SigilError, OSError) as e:
+            except (sigil_saves.SigilError, OSError, ValueError, _zipfile.BadZipFile) as e:
                 logging.warning(f"[Vita] could not read the save for rom {rom_id}: {e}")
                 continue
             if not got:
@@ -18482,8 +18503,15 @@ class AutoSyncManager:
             units.append(('psvita', rom_id, got[1].name.lower(), pack, [got[1]]))
         return units
 
-    def _restore_vita_save(self, rom_id, data, backups):
-        """Write a server save where the core will read it; what was restored."""
+    def _restore_vita_save(self, rom_id, data, backups, before=None):
+        """Keep standalone and core saves on their own drives."""
+        if IS_WINDOWS:
+            from . import windows_vita3k
+            current = windows_vita3k.snapshot(self, rom_id)
+            if current != before:
+                raise ValueError('Vita3K game, user or local save changed during download.')
+            if current is not None:
+                return windows_vita3k.restore(self, rom_id, data, backups, current)
         found, base = self._disc_game(rom_id, 'psvita'), self._vita_base(rom_id)
         if not found or not base:
             raise ValueError('the game is not here to identify it')
@@ -18853,6 +18881,14 @@ class AutoSyncManager:
             return [(src, own[part]) for part, src in found.items()
                     if src.is_dir() and not own[part].exists()]
         if platform == 'psvita':
+            if IS_WINDOWS:
+                # Never migrate user 00 from a core into a standalone account.
+                from . import windows_vita3k
+                try:
+                    if windows_vita3k.status(self.retroarch, (self._game_for_rom(rom_id) or {}).get('local_path')):
+                        return []
+                except (OSError, ValueError):
+                    return []
             found, base = self._disc_game(rom_id, 'psvita'), self._vita_base(rom_id)
             if not found or not base:
                 return []
@@ -18944,7 +18980,15 @@ class AutoSyncManager:
             self.log("ℹ️ Save-sync: RPCS3 is running; the save will restore "
                      "once it is closed.")
             return False
-        if platform == 'psvita' and retrodeck_vita3k.is_running():
+        vita_before = None
+        if platform == 'psvita' and IS_WINDOWS:
+            from . import windows_vita3k
+            try:
+                vita_before = windows_vita3k.snapshot(self, rom_id)
+            except (OSError, ValueError, _zipfile.BadZipFile) as exc:
+                self.log(f"Save-sync: Vita restore deferred: {exc}")
+                return False
+        elif platform == 'psvita' and retrodeck_vita3k.is_running():
             self.log("ℹ️ Save-sync: Vita3K is running; the save will restore "
                      "once it is closed.")
             return False
@@ -18965,7 +19009,7 @@ class AutoSyncManager:
         incoming.mkdir(parents=True, exist_ok=True)
         # A device ID makes the downloader acknowledge immediately. These
         # Windows restores can still be deferred after a successful download.
-        guarded = IS_WINDOWS and platform in ('ps3', 'xbox', 'xbox360')
+        guarded = IS_WINDOWS and platform in ('ps3', 'psvita', 'xbox', 'xbox360')
         if guarded:
             fd, path = tempfile.mkstemp(dir=incoming, suffix='.zip')
             os.close(fd)
@@ -18984,7 +19028,7 @@ class AutoSyncManager:
             if platform == 'ps3':
                 what = self._restore_ps3_save(rom_id, staged.read_bytes(), backups, ps3_before)
             elif platform == 'psvita':
-                what = self._restore_vita_save(rom_id, staged.read_bytes(), backups)
+                what = self._restore_vita_save(rom_id, staged.read_bytes(), backups, vita_before)
             elif platform == 'xbox360':
                 what = self._restore_xbox360_save(rom_id, staged, backups, xbox360_before)
             elif platform == 'xbox':
