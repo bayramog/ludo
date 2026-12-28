@@ -170,7 +170,7 @@ class WindowsXemu(unittest.TestCase):
                        f"bootrom_path = '{boot}'\nflashrom_path = '{flash}'\n")
         self.assertEqual(self.play()[0][0], str(exe))
         self.assertEqual(wx.snapshot(self.m, 7).machine.image, disk)
-        write(config, config.read_text().replace(str(disk), str(self.image)))
+        write(config, config.read_text(encoding='utf-8').replace(str(disk), str(self.image)))
         self.assertIsNone(self.play()[0])
         self.assertFalse(self.restore())
 

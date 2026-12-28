@@ -105,7 +105,9 @@ def check_saves(root):
     for name in ("test_xbox_saves", "test_wii_saves", *suites):
         shutil.copy2(ROOT / f"engine/tests/{name}.py", tests)
     for name in suites:
-        subprocess.run([PYTHON, "-B", tests / f"{name}.py"], cwd=root, check=True, timeout=60)
+        # The sparse FATX round trip flushes every write and restores twice.
+        timeout = 180 if name == "test_windows_xemu" else 60
+        subprocess.run([PYTHON, "-B", tests / f"{name}.py"], cwd=root, check=True, timeout=timeout)
 
     sys.path.append(str(tests))
     import test_xbox_saves as xbox
