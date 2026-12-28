@@ -793,6 +793,58 @@ def test_tile_guard():
             server.negotiate_sync = real
 
 
+class VersionServer(Server):
+    """The channel is keyed to ``file``, a file of one version of the game."""
+    file = 81
+
+    def list_channels(self, ids):
+        return [dict(c, rom_file_id=self.file) for c in super().list_channels([51])
+                if self.file in ids]
+
+    def push(self, manifest, save=None, **kw):
+        self.file = manifest['rom_file_id']
+        return super().push({**manifest, 'rom_file_id': 51}, save, **kw)
+
+    def rom_files(self, rom_id):
+        return {8: [{'id': 81, 'file_name': 'eboot.bin'}]}.get(rom_id)
+
+    def negotiate_sync(self, device_id, inv):
+        sid, ops = super().negotiate_sync(device_id, inv)
+        return sid, [dict(op, rom_id=8) for op in ops]
+
+
+class Version(Ps4):
+    """Only version 8 of the game (tile 7) is on the device."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.game['_sibling_files'] = [{'id': 8}]
+        self.game['_variant_downloads'] = {'8': {
+            'local_path': self.game['local_path'], 'file_name': 'Folder'}}
+
+
+def test_version_channel():
+    with tempfile.TemporaryDirectory() as td:
+        tmp, server = Path(td), VersionServer()
+        pushed(Version, tmp, server, Ps4.ONE)
+        check('a version saves to its own channel', (server.file, server.negotiated[0]), (81, [8]))
+        b = Version(tmp, 'b', server)
+        check('which another device reads', (counts(b.sync()), b.files()), ((0, 1, 0, 0), Ps4.ONE))
+        check('and is in sync with', counts(b.sync()), (0, 0, 0, 0))
+        b.wipe()
+        b.m.save_download_blocked = {7}
+        check('unless the game\'s saves were deleted here',
+              (counts(b.sync()), b.files()), ((0, 0, 0, 0), {}))
+        # Older Ludo filed it under the main version.
+        server.file = 51
+        c = Version(tmp, 'c', server)
+        check('a save older Ludo left on the main version still comes down',
+              (counts(c.sync()), c.files()), ((0, 1, 0, 0), Ps4.ONE))
+        server.put(Ps4.FOREIGN)
+        d = Version(tmp, 'd', server)
+        check('but not another edition\'s', (d.sync()['downloaded'], d.files()), (0, {}))
+
+
 def test_wii_whole_title():
     if Wii not in KINDS:
         return

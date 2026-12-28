@@ -105,3 +105,46 @@ assert version_languages(rows) == ['de', 'en', 'fr']
 assert version_regions(rows) == ['europe', 'japan', 'usa']
 assert version_languages([{'fs_name': 'G (Beta).sfc'}]) == [] and version_regions([{}]) == []
 print('ok versions')
+
+# A file beside a folder of the same game is a version of its own; one that is
+# also in the folder is a part of it.
+folder = dict(row(1, [2, 3], ''), fs_name='Game', files=[{'file_name': 'Game (Spain).nds'}])
+part = dict(row(2, [1, 3], 'nds'), fs_name='Game (Spain).nds')
+packed = dict(row(3, [1, 2], 'zip'), fs_name='Game.zip')
+g = group([folder, part, packed])[0]
+assert g['id'] == 1 and [s['id'] for s in g['sibling_roms']] == [3]
+assert [s['id'] for s in g['_sibling_files']] == [3]
+assert [s['id'] for s in g['_region_save_siblings']] == [2]
+# No file list: all are taken for parts, as before.
+g = group([row(1, [2, 3], ''), row(2, [1, 3], 'nds'), row(3, [1, 2], 'zip')])[0]
+assert g['id'] == 1 and not g['sibling_roms']
+print('ok folder and archive')
+
+# A version that is only packages leaves the tile to one that can be started,
+# even as a folder; on its own, or marked by the user, it keeps it.
+import copy  # noqa: E402
+
+
+def fresh(rows):   # grouping changes the rows
+    return group(copy.deepcopy(rows))
+
+
+def files(r, *names, **kw):
+    return dict(r, files=[{'file_name': n, **kw} for n in names])
+
+
+pkgs = files(row(1, [2], ''), 'Game.pkg', 'Update.pkg', 'readme.txt')
+game = files(row(2, [1], 'zip'), 'Game.zip')
+g = fresh([pkgs, game])[0]
+assert g['id'] == 2 and [s['id'] for s in g['sibling_roms']] == [1]
+assert fresh([dict(pkgs, rom_user={'is_main_sibling': True}), game])[0]['id'] == 1
+assert fresh([pkgs, dict(game, has_file_on_disk=False)])[0]['id'] == 1
+assert fresh([pkgs, files(row(2, [1], 'pkg'), 'b.pkg')])[0]['id'] == 1
+assert fresh([files(row(1, [2], ''), 'a.bin', category='dlc'), game])[0]['id'] == 2
+# A folder that also holds the game, and files with no extension, can start.
+assert fresh([files(row(1, [2], ''), 'eboot.bin', 'x.pkg'), game])[0]['id'] == 1
+assert fresh([files(row(1, [2], ''), '555307E5'), game])[0]['id'] == 1
+# Mega Drive and PICO-8 games.
+assert fresh([files(row(1, [2], 'md'), 'Game.md'), game])[0]['id'] == 1
+assert fresh([files(row(1, [2], 'png'), 'Game.p8.png'), game])[0]['id'] == 1
+print('ok packages')

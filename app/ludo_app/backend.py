@@ -207,6 +207,10 @@ groups_file = CONFIG_DIR / 'library_groups.json'
 # language chip and filter; a schema-4 snapshot has them on no row, and they
 # would trickle in with the incremental refresh like the flags of schema 2.
 SNAPSHOT_SCHEMA = 5
+# Bump when _group_sibling_roms would now choose another tile or keep other
+# versions. The next connect then groups the library again from groups_file,
+# without a fetch. 1: packages can't be the tile, archives beside a folder stay.
+GROUPING_RULES = 1
 
 
 def _seed_snapshot(server_url):
@@ -1163,6 +1167,8 @@ class LudoBackend:
     # rows that changed, so it builds no group and would otherwise leave a
     # changed version's old details in groups_file.
     _group_row_patches: dict = {}
+    # The library was grouped by older rules; see GROUPING_RULES.
+    _grouping_is_old = False
 
     # Per-platform server ROM counts as of the last time we walked each platform,
     # {platform_id: ungrouped count}. The reconciliation baseline: a platform
@@ -2100,6 +2106,7 @@ class LudoBackend:
             self._persist_group_rows(url)
             data = {
                 'schema': SNAPSHOT_SCHEMA,
+                'grouping': 0 if self._grouping_is_old else GROUPING_RULES,
                 'fetched_at': datetime.now(timezone.utc).isoformat(),
                 'server_url': url,
                 'games': self._slim_for_snapshot(self._available_games),
@@ -2265,6 +2272,7 @@ class LudoBackend:
             self._absorb_variant_entries(games)
             self._reconcile_downloads(games)
             self._available_games = games
+            self._grouping_is_old = data.get('grouping') != GROUPING_RULES
             self._romm_collections = data.get('collections') or None
             self._romm_smart_collections = data.get('smart_collections') or None
             self._romm_virtual_collections = data.get('virtual_collections') or None
@@ -2513,6 +2521,8 @@ class LudoBackend:
             # — behind it, save-sync stays dead for that whole stretch.
             self._ensure_device_registered()
             self._read_server_features()
+
+            self._apply_grouping_rules(self._romm_client)
 
             # Load game list — unless the server provably still holds exactly
             # what we hydrated from the snapshot.
@@ -3563,6 +3573,24 @@ class LudoBackend:
             logging.error(f"regroup_library error: {e}", exc_info=True)
             return {'success': False, 'needs_rebuild': True, 'message': str(e)}
 
+    def _apply_grouping_rules(self, client):
+        """Group a library saved under older rules again; see GROUPING_RULES."""
+        if not self._grouping_is_old:
+            return
+        try:
+            result = self._regroup_games(client)
+            if result is None:
+                return   # no version rows to do it from: a full refresh will
+            games, changed = result
+            self._grouping_is_old = False
+            if changed:
+                self._available_games = games
+                self._sweep_game_steam_shortcuts(games)
+            self._persist_snapshot()
+            logging.info(f"New grouping rules: {changed} tile(s) changed")
+        except Exception as e:
+            logging.warning(f"Could not apply the new grouping rules: {e}")
+
     def _regroup_games(self, client):
         """(new library list, tiles changed), or None when any grouped entry
         lacks _group_rows. Builds a new list; the live one is not touched."""
@@ -3600,10 +3628,14 @@ class LudoBackend:
                 out.append(g)
                 continue
             main = grouped[0]
-            if main.get('id') == g.get('rom_id'):
+            same_tile = main.get('id') == g.get('rom_id')
+            if same_tile and ({s.get('id') for s in main.get('sibling_roms') or []}
+                              == {s.get('id') for s in g.get('sibling_roms') or []}):
                 out.append(g)
                 continue
             entry = self._game_entry(main, download_dir, listing)
+            if same_tile and g.get('_variant_downloads'):
+                entry['_variant_downloads'] = g['_variant_downloads']
             # Device-side marks a fetch carries over the same way.
             if g.get('sync_disabled'):
                 entry['sync_disabled'] = True

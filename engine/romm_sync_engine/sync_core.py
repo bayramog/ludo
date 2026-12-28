@@ -3297,6 +3297,28 @@ _REGION_SHORTCODES = {
     'nz': ('New Zealand',), 'oce': ('Oceania',), 'pe': ('Peru',), 'pl': ('Poland',),
     'pt': ('Portugal',), 'sk': ('Slovakia',), 'tr': ('Turkey',),
 }
+# Files no emulator starts a game from: install packages and their licences,
+# patches, and what comes along with a dump.
+_NOT_A_GAME_FILE = frozenset((
+    'pkg', 'rap', 'rif', 'edat', 'ips', 'bps', 'ups', 'xdelta', 'ppf', 'txt',
+    'nfo', 'pdf', 'jpg', 'jpeg', 'png', 'sfv', 'md5', 'sha1', 'url'))
+_ADD_ON_CATEGORIES = frozenset(('dlc', 'update', 'patch', 'mod', 'manual', 'cheat'))
+
+
+def only_packages(rom):
+    """True when nothing RomM has for this version is a game to start: a folder
+    of .pkg files, say. False when its files are unknown."""
+    files = [f for f in (rom.get('files') or []) if isinstance(f, dict)]
+    names = [str(f.get('file_name') or f.get('fs_name') or '') for f in files]
+    if not files:
+        ext = str(rom.get('fs_extension') or '').lower().lstrip('.')
+        return ext in _NOT_A_GAME_FILE
+    return all(str(f.get('category') or 'game').lower() in _ADD_ON_CATEGORIES
+               or ('.' in n and n.rpartition('.')[2].lower() in _NOT_A_GAME_FILE
+                   and not n.lower().endswith('.p8.png'))
+               for f, n in zip(files, names))
+
+
 _PRERELEASE_TAGS = ('demo', 'beta', 'proto', 'sample', 'kiosk', 'preview')
 
 
@@ -5237,7 +5259,16 @@ class RomMClient:
             # within each side.
             def _no_file(rom):
                 return rom.get('has_file_on_disk') is False
-            candidates = sorted(candidates, key=_no_file)
+
+            # Nor can one that is only packages while another can be started,
+            # unless the user marked it.
+            def _behind(rom):
+                if _no_file(rom):
+                    return 2
+                marked = (rom.get('rom_user') or {}).get('is_main_sibling')
+                return 1 if not marked and only_packages(rom) else 0
+            candidates = sorted(candidates, key=_behind)
+            best = _behind(candidates[0])
 
             # Nothing chosen by the user or the group's shape: rank like RomM's
             # own gallery, so both show the same version. Switch keeps its
@@ -5250,14 +5281,14 @@ class RomMClient:
             if not (any(_switch_content_row(r) for r in candidates)
                     or any(not r.get('fs_extension')
                            or (r.get('rom_user') or {}).get('is_main_sibling')
-                           for r in candidates if not _no_file(r))):
+                           for r in candidates if _behind(r) == best and best < 2)):
                 ranks = self.region_ranks() if self else {}
                 lang = RomMClient.preferred_language()
                 def _release_key(rom):
                     name = (rom.get('fs_name') or '').lower()
                     regions = rom.get('regions') or []
                     region = str(regions[0]).lower() if regions else ''
-                    return (_no_file(rom),
+                    return (_behind(rom),
                             any(f'({t}' in name for t in _PRERELEASE_TAGS),
                             bool(lang) and not speaks(lang, rom.get('languages'),
                                                       regions, rom.get('fs_name')),
@@ -5269,7 +5300,8 @@ class RomMClient:
                 is_main = rom.get('rom_user', {}).get('is_main_sibling', False)
 
                 # Folder ROMs have no extension or empty extension
-                if (not fs_extension or is_main) and not _no_file(rom):
+                if ((not fs_extension or is_main)
+                        and _behind(rom) == best and best < 2):
                     if main_rom is None:
                         main_rom = rom
                     else:
@@ -5292,15 +5324,22 @@ class RomMClient:
             # only the parent folder serves a zip of everything. So if a folder
             # ROM exists in the group, drop the file-member siblings — the folder
             # itself is the single downloadable unit. Groups with no folder ROM
-            # (e.g. separate per-region .nsp/.chd ROMs) keep all their siblings.
-            has_folder = any(
-                not (r.get('fs_extension') or '') and not _no_file(r)
-                for r in group_roms
-            )
-            if has_folder:
+            # (e.g. separate per-region .nsp/.chd ROMs) keep all their siblings,
+            # and so does a file that is not in the folder: an archive of the
+            # same game beside it is a download of its own.
+            folders = [r for r in group_roms
+                       if not (r.get('fs_extension') or '') and not _no_file(r)]
+            if folders:
+                members = {str(f.get('file_name') or f.get('fs_name') or '').lower()
+                           for r in folders for f in (r.get('files') or [])
+                           if isinstance(f, dict)} - {''}
+                # Without every folder's file list there is no telling: as members.
+                listed = bool(members) and all(r.get('files') for r in folders)
                 drop_ids = {
                     r.get('id') for r in group_roms
                     if r is not main_rom and (r.get('fs_extension') or '')
+                    and (not listed or not r.get('fs_name')
+                         or str(r['fs_name']).lower() in members)
                 }
                 if drop_ids:
                     sibling_files = [s for s in sibling_files
@@ -6807,6 +6846,15 @@ class RomMClient:
         except Exception as e:
             logging.warning(f"Error downloading {save_type} for ROM {rom_id}: {e}")
             return False
+
+    def rom_files(self, rom_id):
+        """The file rows of one ROM, or None when the server can't say."""
+        try:
+            r = self.session.get(urljoin(self.base_url, f'/api/roms/{rom_id}'), timeout=10)
+            return (r.json().get('files') or []) if r.status_code == 200 else None
+        except Exception as e:
+            logging.debug(f"files of rom {rom_id} not read: {e}")
+            return None
 
     def confirm_save_downloaded(self, save_id, save_type, device_id, content_hash=None):
         """Confirm to the server that a save/state was successfully downloaded by this device
@@ -14989,11 +15037,20 @@ class AutoSyncManager(_SwitchAddOns):
             rom_id = int(rom_id)
         except (TypeError, ValueError):
             return
-        if rom_id not in self.save_download_blocked:
+        # A version downloaded again brings its game's saves back.
+        ids = {rom_id, (self._game_for_rom(rom_id) or {}).get('rom_id')}
+        if not ids & self.save_download_blocked:
             return
-        self.save_download_blocked.discard(rom_id)
+        self.save_download_blocked -= ids
         self._save_save_download_block()
         logging.info(f"save-sync: downloads re-enabled for rom {rom_id}")
+
+    def _save_downloads_blocked(self, rom_id):
+        """Were this game's saves deleted here? A block on the tile covers
+        every version of it."""
+        blocked = self.save_download_blocked
+        return bool(blocked) and (rom_id in blocked or (
+            (self._game_for_rom(rom_id) or {}).get('rom_id') in blocked))
 
     def _record_synced(self, path):
         """Record the current (size, mtime) of a file as its last-synced state.
@@ -17545,6 +17602,17 @@ class AutoSyncManager(_SwitchAddOns):
             op.get('save_id'), 'saves', staged,
             device_id=device_id, session_id=session_id)
 
+    def _confirm_restored(self, op, device_id, content_hash):
+        """Tell RomM this device has a server save, once it is in place.
+
+        Downloading with a device_id says so before the save is unpacked: if
+        that then fails, the server never offers it again and the next upload
+        from here replaces it.
+        """
+        if device_id and op.get('save_id'):
+            self.romm_client.confirm_save_downloaded(
+                op['save_id'], 'saves', device_id, content_hash=content_hash)
+
     def _restore_gci_save(self, op, device_id, session_id):
         """Put a GameCube save from the server into the game's card folder.
 
@@ -17558,8 +17626,10 @@ class AutoSyncManager(_SwitchAddOns):
         file_name = op.get('file_name') or 'save.gci'
         staged = cache_dir() / 'incoming_saves' / Path(file_name).name
         staged.parent.mkdir(parents=True, exist_ok=True)
-        if not self._stage_save(op, staged, device_id, session_id):
+        # No device_id: see _confirm_restored.
+        if not self._stage_save(op, staged, None, session_id):
             return False
+        server_hash = RomMClient.compute_content_hash(staged)
         try:
             members = gamecube_saves.incoming_members(staged)
             codes = {d[:4].decode('ascii', 'replace').upper() for _n, d in members}
@@ -17585,6 +17655,7 @@ class AutoSyncManager(_SwitchAddOns):
             staged.unlink(missing_ok=True)
         unit = self._pack_gci_unit(written, op.get('rom_id'))
         self._record_synced(str(unit))
+        self._confirm_restored(op, device_id, server_hash)
         self.log(f"✅ Restored {len(written)} GameCube save file(s) for {code}")
         return True
 
@@ -17651,7 +17722,7 @@ class AutoSyncManager(_SwitchAddOns):
         staged.parent.mkdir(parents=True, exist_ok=True)
         if not self.romm_client.download_save_by_id(
                 op.get('save_id'), 'saves', staged,
-                device_id=device_id, session_id=session_id):
+                device_id=None, session_id=session_id):  # see _confirm_restored
             return False
         try:
             ps2_memcard.Card.open(staged)
@@ -17665,6 +17736,7 @@ class AutoSyncManager(_SwitchAddOns):
             return False
         finally:
             staged.unlink(missing_ok=True)
+        self._confirm_restored(op, device_id, server_hash)
         self.log(f"✅ Restored memory card {card_path.name}")
         self._record_synced(str(card_path))
         restored = self._pack_ps2_card(card_path, op.get('rom_id'))
@@ -17742,10 +17814,11 @@ class AutoSyncManager(_SwitchAddOns):
         staged.parent.mkdir(parents=True, exist_ok=True)
         if not self.romm_client.download_save_by_id(
                 op.get('save_id'), 'saves', staged,
-                device_id=device_id, session_id=session_id):
+                device_id=None, session_id=session_id):  # see _confirm_restored
             return False
         try:
             data = staged.read_bytes()
+            server_hash = RomMClient.compute_content_hash(staged)
             ids = ps2_memcard.zip_save_ids(data)
             if len(ids) != 1:
                 self.log(f"⚠️ Save-sync: {file_name} holds "
@@ -17759,6 +17832,7 @@ class AutoSyncManager(_SwitchAddOns):
             return False
         finally:
             staged.unlink(missing_ok=True)
+        self._confirm_restored(op, device_id, server_hash)
         self.log(f"✅ Restored {', '.join(folders)} into {card_path.name}")
         self._record_synced(str(card_path))
         restored = self._pack_ps2_card(card_path, op.get('rom_id'))
@@ -17803,7 +17877,7 @@ class AutoSyncManager(_SwitchAddOns):
                 if serial not in newest or when > newest[serial][0]:
                     newest[serial] = (when, folders)
         for serial, (_when, folders) in sorted(newest.items()):
-            rom_id = self._rom_id_for_title_id(serial)
+            rom_id = self._rom_id_for_save(serial, 'psp')
             if rom_id:
                 units.append((rom_id, serial, folders))
         return units
@@ -17816,7 +17890,7 @@ class AutoSyncManager(_SwitchAddOns):
                  for rom_id, serial, folders in self._psp_units()]
         for sd_root in folder_saves.n3ds_sd_roots(roots):
             for tid, unit in folder_saves.n3ds_units(sd_root).items():
-                rom_id = self._rom_id_for_title_id(tid)
+                rom_id = self._rom_id_for_save(tid, '3ds')
                 if rom_id:
                     units.append(('3ds', rom_id, tid,
                                   lambda d, u=unit: folder_saves.n3ds_pack(u, d),
@@ -17846,7 +17920,7 @@ class AutoSyncManager(_SwitchAddOns):
     def _disc_game(self, rom_id, platform):
         """(Sigil game, disc path) for a downloaded game, or None. Read once
         per disc."""
-        game = self._game_for_rom(rom_id) or {}
+        game = self._version_for_rom(rom_id) or {}
         local = Path(game.get('local_path') or '')
         if platform == 'ps3':
             found = ps3_games.game_root(local) if local.exists() else None
@@ -17901,9 +17975,7 @@ class AutoSyncManager(_SwitchAddOns):
         units = []
         if not sigil_saves.available():
             return units
-        for g in (self.get_games() or []):
-            if not g.get('is_downloaded') or _platform_of(g) != 'wii':
-                continue
+        for g in self._versions_with_saves('wii'):
             rom_id = g.get('rom_id')
             try:
                 got = self._wii_collect(rom_id)
@@ -17995,8 +18067,7 @@ class AutoSyncManager(_SwitchAddOns):
         that follows the close picks the save up.
         """
         units = []
-        games = [g for g in (self.get_games() or [])
-                 if g.get('is_downloaded') and _platform_of(g) == 'xbox']
+        games = self._versions_with_saves('xbox')
         if not games or not sigil_saves.available():
             return units
         if self._xbox_running():
@@ -18135,15 +18206,15 @@ class AutoSyncManager(_SwitchAddOns):
 
     def _ps3_save_id(self, rom_id, saves):
         """ps3_games.save_id for a game that is here. '' too when another game
-        here has the same title: the save could be either's."""
+        here, or another edition of this one, has the same title: the save
+        could be either's."""
         game, disc = self._disc_game(rom_id, 'ps3')
         names = ps3_games.titles(disc)
         serial = ps3_games.save_id(game.title_id, names, saves)
         if serial and serial != game.title_id.upper():
-            tile = (self._game_for_rom(rom_id) or {}).get('rom_id')
-            for other in self.get_games() or []:
-                if (other.get('is_downloaded') and _platform_of(other) == 'ps3'
-                        and other.get('rom_id') != tile):
+            own = self._save_rom_id(rom_id)
+            for other in self._versions_with_saves('ps3'):
+                if other.get('rom_id') != own:
                     found = self._disc_game(other.get('rom_id'), 'ps3')
                     if found and names & ps3_games.titles(found[1]):
                         return ''
@@ -18167,8 +18238,7 @@ class AutoSyncManager(_SwitchAddOns):
         sync that follows the close picks the save up.
         """
         units = []
-        games = [g for g in (self.get_games() or [])
-                 if g.get('is_downloaded') and _platform_of(g) == 'ps3']
+        games = self._versions_with_saves('ps3')
         if not games or not sigil_saves.available():
             return units
         with ps3_link.LOCK:
@@ -18258,7 +18328,7 @@ class AutoSyncManager(_SwitchAddOns):
         if self._vita_standalone():
             return retrodeck_vita3k.data_dir()
         base = (self.retroarch.save_dirs or {}).get('saves')
-        local = Path((self._game_for_rom(rom_id) or {}).get('local_path') or '')
+        local = Path((self._version_for_rom(rom_id) or {}).get('local_path') or '')
         if (base and self.retroarch.get_save_subdir_mode('saves') == 'content'
                 and local.exists()):
             target = vita_games.resolve_rom(local)
@@ -18289,9 +18359,7 @@ class AutoSyncManager(_SwitchAddOns):
         if (not sigil_saves.available() or self.is_retroarch_running()
                 or retrodeck_vita3k.is_running()):
             return units
-        for g in (self.get_games() or []):
-            if not g.get('is_downloaded') or _platform_of(g) != 'psvita':
-                continue
+        for g in self._versions_with_saves('psvita'):
             rom_id = g.get('rom_id')
             try:
                 got = self._vita_collect(rom_id)
@@ -18336,7 +18404,7 @@ class AutoSyncManager(_SwitchAddOns):
 
     def _xbox360_title(self, rom_id):
         """The game's title id: from its file, else RomM's scan. Read once."""
-        game = self._game_for_rom(rom_id) or {}
+        game = self._version_for_rom(rom_id) or {}
         local = Path(game.get('local_path') or '')
         cache = self.__dict__.setdefault('_xbox360_titles', {})
         try:
@@ -18361,8 +18429,7 @@ class AutoSyncManager(_SwitchAddOns):
         the save up.
         """
         units = []
-        games = [g for g in (self.get_games() or [])
-                 if g.get('is_downloaded') and _platform_of(g) == 'xbox360']
+        games = self._versions_with_saves('xbox360')
         base = self._xenia_data_dir() if games else None
         if base is None or xenia.is_running():
             return units
@@ -18412,7 +18479,7 @@ class AutoSyncManager(_SwitchAddOns):
 
     def _ps4_title(self, rom_id):
         """The name of the game's save folder, from its own files, or None."""
-        local = (self._game_for_rom(rom_id) or {}).get('local_path')
+        local = (self._version_for_rom(rom_id) or {}).get('local_path')
         return shadps4.save_id(local) if local else None
 
     def _ps4_units(self):
@@ -18422,8 +18489,7 @@ class AutoSyncManager(_SwitchAddOns):
         the save up.
         """
         units = []
-        games = [g for g in (self.get_games() or [])
-                 if g.get('is_downloaded') and _platform_of(g) == 'ps4']
+        games = self._versions_with_saves('ps4')
         base = self._shadps4_data_dir() if games else None
         if base is None or self._ps4_busy():
             return units
@@ -18459,8 +18525,17 @@ class AutoSyncManager(_SwitchAddOns):
         return shadps4.packs(self._ps4_on_core())
 
     def _ps4_packed(self, rom_id, title):
-        """Where _pack_folder_unit keeps the zip packed last."""
-        return cache_dir() / 'folder_saves' / self._ps4_pack_kind() / str(rom_id) / f'{title}.zip'
+        """Where _pack_folder_unit keeps the zip packed last. The version
+        played before may have packed it, under its own id."""
+        base = cache_dir() / 'folder_saves' / self._ps4_pack_kind()
+        out = base / str(rom_id) / f'{title}.zip'
+        if not out.is_file():
+            last = [p for p in (base / str(i) / out.name for i in self._same_save_ids(rom_id))
+                    if p.is_file()]
+            if last:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(max(last, key=lambda p: p.stat().st_mtime), out)
+        return out
 
     def _restore_ps4_save(self, rom_id, staged, backups):
         """Write a server save into shadPS4's folder; what was restored."""
@@ -18544,7 +18619,7 @@ class AutoSyncManager(_SwitchAddOns):
 
     def _rom_save_id(self, rom_id, platform):
         """The game's own save id: RomM's scan of it, else Sigil reading the ROM."""
-        game = self._game_for_rom(rom_id) or {}
+        game = self._version_for_rom(rom_id) or {}
         data = game.get('romm_data') or {}
         for value in (data.get('save_target'), data.get('title_id')):
             if value:
@@ -18569,7 +18644,7 @@ class AutoSyncManager(_SwitchAddOns):
         if mode == 'core':
             return base / core_dir
         if mode == 'content':
-            game = self._game_for_rom(rom_id) or {}
+            game = self._version_for_rom(rom_id) or {}
             return base / (self._content_dir_for_game(game)
                            or platform_folder_name(game.get('platform_slug')) or core_dir)
         return base
@@ -18648,7 +18723,7 @@ class AutoSyncManager(_SwitchAddOns):
         if not base:
             return None
         cards = [base / name / 'sdmc' / 'Nintendo 3DS' for name in self._N3DS_CORE_DIRS]
-        core = str(self._core_for_game(self._game_for_rom(rom_id) or {}) or '').lower()
+        core = str(self._core_for_game(self._version_for_rom(rom_id) or {}) or '').lower()
         if 'azahar' in core:
             cards.reverse()
         return next((c for c in cards if c.is_dir()), cards[0])
@@ -18843,9 +18918,11 @@ class AutoSyncManager(_SwitchAddOns):
         file_name = Path(op.get('file_name') or 'save.zip').name
         staged = cache_dir() / 'incoming_saves' / file_name
         staged.parent.mkdir(parents=True, exist_ok=True)
-        if not self._stage_save(op, staged, device_id, session_id):
+        # No device_id: see _confirm_restored.
+        if not self._stage_save(op, staged, None, session_id):
             return False
         backups = cache_dir() / 'save_backups'
+        server_hash = RomMClient.compute_content_hash(staged)
         try:
             if not _zipfile.is_zipfile(staged):
                 raise ValueError('not a zip')
@@ -18869,6 +18946,11 @@ class AutoSyncManager(_SwitchAddOns):
                     restored = folder_saves.psp_restore(
                         staged, savedata, serial,
                         backups if i == 0 else backups / 'ppsspp-standalone')
+                mine = self._version_title(self._version_for_rom(rom_id) or {})
+                if mine and self._plain_id(serial) != mine and op.get('save_id'):
+                    # Another edition's save, kept beside this one's: not to be
+                    # taken for a newer copy of it.
+                    self.__dict__.setdefault('_foreign_saves', set()).add(op['save_id'])
                 what = (f"{len(restored)} PSP save folder(s) for {serial}"
                         + (f", in {len(targets)} emulators' folders" if len(targets) > 1 else ''))
             elif platform == 'wii':
@@ -18883,6 +18965,8 @@ class AutoSyncManager(_SwitchAddOns):
                                     str(base), game_ids=[game.title_id],
                                     overwrite_local=True)
                 what = f"the Wii save for {game.raw_serial or game.title_id}"
+            elif platform != '3ds':
+                raise ValueError(f'no game here for ROM {rom_id}')
             else:
                 tid = self._rom_save_id(rom_id, '3ds')
                 unit = self._n3ds_unit_for(rom_id, tid) if tid else None
@@ -18892,11 +18976,27 @@ class AutoSyncManager(_SwitchAddOns):
                 what = f"3DS {' + '.join(restored)} for {self._title_id_key(tid)}"
         except (ValueError, OSError, _zipfile.BadZipFile, sigil_saves.SigilError) as e:
             self.log(f"⚠️ Save-sync: could not restore {file_name!r}: {e}")
+            if op.get('save_id') and self._save_of_another_game(rom_id, platform, staged):
+                self.__dict__.setdefault('_foreign_saves', set()).add(op['save_id'])
             return False
         finally:
             staged.unlink(missing_ok=True)
+        self._confirm_restored(op, device_id, server_hash)
         self.log(f"✅ Restored {what}")
         return True
+
+    def _save_of_another_game(self, rom_id, platform, zipped):
+        """Is this server save not one the version here can use, such as one
+        of another region with its own title? Asked after a failed restore."""
+        try:
+            unit = unit_channels.UNITS[platform](self, self._version_for_rom(rom_id))
+            data = Path(zipped).read_bytes()
+            return bool(unit.refuses(data, unit.contents(data)))
+        except unit_channels.UnreadableSave:
+            return True
+        except Exception as e:
+            logging.debug(f"rom {rom_id}: could not tell whose save it is: {e}")
+            return False
 
     def _backup_wii_save(self, rom_id, backups):
         """Zip the Wii save a restore is about to replace into ``backups``."""
@@ -18914,6 +19014,7 @@ class AutoSyncManager(_SwitchAddOns):
 
     def _folder_unit_hash(self, rom_id):
         """The content hash of this game's PSP/3DS save as it would upload, or None."""
+        rom_id = self._save_rom_id(rom_id)
         for kind, rid, key, pack, _folders in self._folder_units():
             if rid == rom_id:
                 packed = self._pack_folder_unit(kind, rid, key, pack)
@@ -20203,7 +20304,7 @@ class AutoSyncManager(_SwitchAddOns):
 
         for entry in inventory:
             if entry.get('_channel_unit'):
-                game = games.get(entry['rom_id'])
+                game = games.get(entry['rom_id']) or self._version_for_rom(entry['rom_id'])
                 if not game:
                     continue
                 unit = unit_channels.UNITS[entry['_channel_unit']](self, game, entry)
@@ -20410,8 +20511,18 @@ class AutoSyncManager(_SwitchAddOns):
 
     def _unit_rom_file(self, game):
         """The file a packed save's channel is keyed to: the one Play boots."""
+        files = (game.get('romm_data') or {}).get('files')
+        if not files and game.get('_version_of'):
+            # The library keeps the files of a tile's main ROM only.
+            known = self.__dict__.setdefault('_version_files', {})
+            if game['rom_id'] not in known:
+                found = self.romm_client.rom_files(game['rom_id'])
+                if found is None:
+                    return None     # asked again next time
+                known[game['rom_id']] = found
+            files = known[game['rom_id']]
         return save_channels.rom_file_for_game(
-            (game.get('romm_data') or {}).get('files'),
+            files,
             _content_stems(game.get('local_path'))[1])
 
     @staticmethod
@@ -20659,7 +20770,7 @@ class AutoSyncManager(_SwitchAddOns):
         told: the fetch leaves a save it finds alone."""
         try:
             synced = Path(self._unit_channel_roms[rom_id]).read_bytes()
-            game = next(g for g in (self.get_games() or []) if g.get('rom_id') == rom_id)
+            game = self._version_for_rom(rom_id)
             unit = self._unit_without_save(
                 game, (self.retroarch.get_save_files() or {}).get('saves', []))
             return bool(unit and unit.occupied(unit.contents(synced)))
@@ -20690,21 +20801,33 @@ class AutoSyncManager(_SwitchAddOns):
         restore an older copy over. ``at_play`` includes a game whose save was
         deleted here on purpose: starting it asks for one again.
         """
-        wanted, handled = {}, set()
+        wanted, handled, older = {}, set(), {}
         saves = (self.retroarch.get_save_files() or {}).get('saves', [])
-        for game in (self.get_games() or []):
-            rom_id = game.get('rom_id')
-            if (rom_id in have or not game.get('is_downloaded')
-                    or (rom_ids is not None and rom_id not in rom_ids)
-                    or (not at_play and rom_id in self.save_download_blocked)
-                    # The version played here is another ROM of the tile, whose
-                    # save is filed under that one.
-                    or self._save_rom_id(rom_id) != rom_id):
+        for tile in (self.get_games() or []):
+            if not tile.get('is_downloaded'):
                 continue
-            unit = self._unit_without_save(game, saves)
-            rom_file = unit and unit.rom_file()
-            if rom_file:
-                wanted[int(rom_file['id'])] = unit
+            versions = [tile]
+            if _platform_of(tile) in self.TILE_SAVE_PLATFORMS:
+                # The one being started is the one played, though not yet noted.
+                versions = self._save_versions(
+                    tile, first=next(iter(rom_ids)) if at_play and rom_ids else None)
+            for game in versions:
+                rom_id = game.get('rom_id')
+                if (rom_id in have
+                        or (rom_ids is not None and rom_id not in rom_ids)
+                        or (not at_play and self._save_downloads_blocked(rom_id))):
+                    continue
+                unit = self._unit_without_save(game, saves)
+                rom_file = unit and unit.rom_file()
+                if rom_file:
+                    wanted[int(rom_file['id'])] = unit
+                if unit and game is versions[0] and game.get('_version_of'):
+                    # Older Ludo filed every version's save under the main ROM.
+                    main_file = self._unit_rom_file({**tile, 'local_path': None})
+                    if main_file:
+                        older[int(main_file['id'])] = unit
+        for file_id, unit in older.items():
+            wanted.setdefault(file_id, unit)
         sync = self._channel_sync(device_id) if wanted else None
         ids = list(wanted)
         for start in range(0, len(ids), 50):
@@ -20712,6 +20835,11 @@ class AutoSyncManager(_SwitchAddOns):
             listed = self._list_channels_by_file(sync.api, batch)
             for file_id in batch:
                 unit = wanted[file_id]
+                from_main = older.get(file_id) is unit
+                if from_main and unit.rom_id in handled:
+                    continue
+                if listed.get(file_id) is None and from_main:
+                    continue
                 if listed.get(file_id) is None:
                     # Unknown is not empty: leave this one alone this time.
                     handled.add(unit.rom_id)
@@ -20724,7 +20852,8 @@ class AutoSyncManager(_SwitchAddOns):
                 save = snapshot.get('save')
                 if not save:
                     continue
-                handled.add(unit.rom_id)
+                if not from_main:
+                    handled.add(unit.rom_id)
                 try:
                     if self.__dict__.get('_channel_saves_read', {}).get(save['id']) == {}:
                         continue  # holds no save, already looked at
@@ -20745,6 +20874,11 @@ class AutoSyncManager(_SwitchAddOns):
                         states)
                 except Exception as e:
                     out = save_channels.ChannelOutcome('failed', reason=str(e))
+                if from_main:
+                    # It may be another edition's: then it is not missing here.
+                    if out.kind not in ('downloaded', 'deferred'):
+                        continue
+                    handled.add(unit.rom_id)
                 self._count_unit_outcome(out, unit, summary)
         return handled
 
@@ -21052,7 +21186,7 @@ class AutoSyncManager(_SwitchAddOns):
             # A grouped game's other ROMs share its save folder: an older save
             # on one of them would land over the channel's.
             for r in {r for r, slot in channel_keys if slot == 'autosave'}:
-                channel_keys |= {(i, 'autosave') for i in self._tile_scope(r)}
+                channel_keys |= {(i, 'autosave') for i in self._same_save_ids(r)}
             inventory = [e for e in inventory
                          if (e['rom_id'], e['slot']) not in channel_keys]
         session_id, operations = self.romm_client.negotiate_sync(device_id, inventory)
@@ -21085,8 +21219,8 @@ class AutoSyncManager(_SwitchAddOns):
             if _games:
                 installed_roms = {g.get('rom_id') for g in _games
                                   if g.get('is_downloaded')}
-                # A grouped Wii U / Switch tile's save can be filed under any
-                # of its ROMs (_pick_tile_saves keeps one).
+                # A grouped tile's save can be filed under any of its ROMs
+                # (_pick_tile_saves keeps one).
                 for g in _games:
                     if g.get('is_downloaded') and _platform_of(g) in self.TILE_SAVE_PLATFORMS:
                         installed_roms.update(self._tile_rom_ids(g))
@@ -21227,7 +21361,7 @@ class AutoSyncManager(_SwitchAddOns):
                     # The user deleted this game's local saves. The server copy
                     # survives on purpose, but restoring it here unasked would
                     # undo the deletion on the very next sync.
-                    if rom_id in self.save_download_blocked:
+                    if self._save_downloads_blocked(rom_id):
                         summary['blocked'] = summary.get('blocked', 0) + 1
                         logging.info(f"[SYNC-OP] skipping download for rom {rom_id}: "
                                      f"saves were deleted locally")
@@ -22196,7 +22330,11 @@ class AutoSyncManager(_SwitchAddOns):
             games = self.get_games() or []
             found = next((g for g in games if g.get('rom_id') == rom_id), None)
             if found is None and rom_id:
-                key = (id(games), len(games))
+                # The sizes too: a download or a refresh adds versions to a
+                # tile in place.
+                key = (id(games), len(games), sum(
+                    len(g.get('_variant_downloads') or ()) + len(g.get('_sibling_files') or ())
+                    + len(g.get('sibling_roms') or ()) for g in games))
                 cached = getattr(self, '_tile_index', None)
                 if not cached or cached[0] != key:
                     index = {}
@@ -22214,7 +22352,9 @@ class AutoSyncManager(_SwitchAddOns):
     # folder is the title's either way. Argosy files a save under the ROM it
     # played and only reads saves on that ROM, so Ludo does the same when
     # writing and, when reading, takes the newest save on any ROM of the tile.
-    TILE_SAVE_PLATFORMS = ('wiiu', 'switch')
+    # Editions with titles of their own (two regions) each have their own save.
+    TILE_SAVE_PLATFORMS = ('wiiu', 'switch', 'psp', '3ds', 'wii', 'xbox', 'ps3',
+                           'psvita', 'xbox360', 'ps4')
 
     @staticmethod
     def _tile_rom_ids(game):
@@ -22233,18 +22373,24 @@ class AutoSyncManager(_SwitchAddOns):
                 out.append(i)
         return out
 
+    @staticmethod
+    def _variants_on_disk(game):
+        """{rom id: its row in _variant_downloads} of the ones still here."""
+        out = {}
+        for key, v in (game.get('_variant_downloads') or {}).items():
+            path = v.get('local_path') if isinstance(v, dict) else None
+            try:
+                if path and Path(path).exists():
+                    out[int(key)] = v
+            except (TypeError, ValueError, OSError):
+                continue
+        return out
+
     def _played_rom_id(self, game):
         """The ROM of ``game``'s tile whose file this device plays: the version
         last launched while it is still on disk, else the one at local_path."""
         main = game.get('rom_id')
-        on_disk = {}
-        for key, v in (game.get('_variant_downloads') or {}).items():
-            path = (v or {}).get('local_path') if isinstance(v, dict) else None
-            try:
-                if path and Path(path).exists():
-                    on_disk[int(key)] = path
-            except (TypeError, ValueError, OSError):
-                continue
+        on_disk = {i: v['local_path'] for i, v in self._variants_on_disk(game).items()}
         local = game.get('local_path')
         main_on_disk = bool(local) and local not in on_disk.values()
         try:
@@ -22258,16 +22404,140 @@ class AutoSyncManager(_SwitchAddOns):
         return next((vid for vid, path in on_disk.items() if path == local),
                     next(iter(on_disk)))
 
+    def _versions_here(self, game, first=None):
+        """Each version of ``game``'s tile on this device as a game of its own,
+        the one played (or ``first``) at the front."""
+        on_disk = self._variants_on_disk(game)
+        main, local = game.get('rom_id'), game.get('local_path')
+        here = {}
+        if local and local not in [v['local_path'] for v in on_disk.values()]:
+            here[main] = game
+        rows = {}
+        for key in ('sibling_roms', '_region_save_siblings', '_sibling_files'):
+            for row in (game.get(key) or []) if on_disk else ():
+                if isinstance(row, dict) and row.get('id'):
+                    rows[row['id']] = {**rows.get(row['id'], {}), **row}
+        for i, v in on_disk.items():
+            here.setdefault(i, {
+                **game, 'rom_id': i, 'local_path': v['local_path'], 'is_downloaded': True,
+                'file_name': v.get('file_name') or Path(v['local_path']).name,
+                'romm_data': rows.get(i) or {}, '_variant_downloads': {},
+                '_version_of': main})
+        front = first if first in here else self._played_rom_id(game)
+        return sorted(here.values(), key=lambda v: v['rom_id'] != front)
+
+    def _version_for_rom(self, rom_id):
+        """``rom_id`` as the version of its game it is, when that is on this
+        device; any other id of the tile is the version played here."""
+        game = self._game_for_rom(rom_id)
+        if not game or _platform_of(game) not in self.TILE_SAVE_PLATFORMS:
+            return game
+        here = self._versions_here(game)
+        return next((v for v in here if v['rom_id'] == rom_id), here[0] if here else game)
+
+    @staticmethod
+    def _plain_id(value):
+        return re.sub(r'[^0-9A-Z]', '', str(value or '').upper())
+
+    def _version_title(self, version):
+        """What names this version's save, or '' when that can't be told."""
+        platform, rom_id = _platform_of(version), version.get('rom_id')
+        try:
+            if platform in ('wii', 'xbox', 'ps3', 'psvita'):
+                found = self._disc_game(rom_id, platform)
+                return self._plain_id(found[0].title_id) if found else ''
+            if platform == 'xbox360':
+                return self._plain_id(self._xbox360_title(rom_id))
+            if platform == 'ps4':
+                return self._plain_id(self._ps4_title(rom_id))
+            if platform in ('psp', '3ds'):
+                path = Path(version.get('local_path') or '')
+                cache = self.__dict__.setdefault('_version_titles', {})
+                key = (rom_id, str(path), path.stat().st_mtime)
+                if key not in cache:
+                    found = self._rom_save_id(rom_id, platform)
+                    cache[key] = self._plain_id(
+                        self._title_id_key(found) if platform == '3ds' else str(found or '')[:9])
+                return cache[key]
+        except Exception as e:
+            logging.debug(f"rom {rom_id}: title not read: {e}")
+        return ''       # Wii U and Switch: one save per tile
+
+    def _save_versions(self, game, first=None):
+        """The versions of a tile on this device, one for each save it can
+        have: the one played, then those with another title."""
+        here = self._versions_here(game, first)
+        if len(here) < 2:
+            return here or [game]
+        titles = [self._version_title(v) for v in here]
+        return [v for i, (v, t) in enumerate(zip(here, titles))
+                if not i or (titles[0] and t and t not in titles[:i])]
+
+    def _versions_with_saves(self, platform):
+        """_save_versions of every downloaded game of a platform."""
+        return [v for g in (self.get_games() or [])
+                if g.get('is_downloaded') and _platform_of(g) == platform
+                for v in self._save_versions(g)]
+
+    def _save_owners(self, game):
+        """{each ROM id of the tile: the version here its save belongs to}."""
+        versions = self._save_versions(game)
+        ids = self._tile_rom_ids(game)
+        owner = versions[0].get('rom_id')
+        out = dict.fromkeys(ids, owner)
+        if len(versions) < 2:
+            return out
+        titles = {self._version_title(v): v['rom_id'] for v in versions}
+        for v in self._versions_here(game):
+            out[v['rom_id']] = titles.get(self._version_title(v), owner)
+        rows = [game.get('romm_data') or {}] + [
+            r for key in ('_sibling_files', '_region_save_siblings')
+            for r in (game.get(key) or []) if isinstance(r, dict)]
+        here = {v['rom_id'] for v in self._versions_here(game)}
+        for row, i in [(rows[0], game.get('rom_id'))] + [(r, r.get('id')) for r in rows[1:]]:
+            if i in here:
+                continue
+            for value in (row.get('save_target'), row.get('title_id')):
+                if self._plain_id(value) in titles:
+                    out[i] = titles[self._plain_id(value)]
+                    break
+        return out
+
     def _save_rom_id(self, rom_id):
-        """The ROM id a Wii U or Switch save from this device is filed under:
-        the version played here (see TILE_SAVE_PLATFORMS). Others unchanged."""
+        """The ROM id a save from this device is filed under: the version
+        played here (see TILE_SAVE_PLATFORMS). Others unchanged."""
         game = self._game_for_rom(rom_id)
         if not game or _platform_of(game) not in self.TILE_SAVE_PLATFORMS:
             return rom_id
-        return self._played_rom_id(game) or rom_id
+        return self._save_owners(game).get(rom_id) or rom_id
+
+    def _same_save_ids(self, rom_id):
+        """Every ROM id of the tile whose save is the same one as ``rom_id``'s."""
+        game = self._game_for_rom(rom_id)
+        if not game or _platform_of(game) not in self.TILE_SAVE_PLATFORMS:
+            return {rom_id}
+        owners = self._save_owners(game)
+        return {i for i, o in owners.items() if o == owners.get(rom_id)} | {rom_id}
+
+    def _rom_id_for_save(self, title_id, platform):
+        """The ROM id a PSP or 3DS save found here is filed under, or None."""
+        rom_id = self._rom_id_for_title_id(title_id)
+        game = self._game_for_rom(rom_id) if rom_id else None
+        if not game or _platform_of(game) != platform:
+            return rom_id
+        versions = self._save_versions(game)
+        if versions[0] is game and len(versions) == 1:
+            return game.get('rom_id')
+        titles = [self._version_title(v) for v in versions]
+        want = self._plain_id(title_id)
+        if want in titles:
+            return versions[titles.index(want)]['rom_id']
+        # Another edition's, no longer here: not the save of the one that is.
+        return rom_id if all(titles) else versions[0]['rom_id']
 
     def _tile_scope(self, rom_id):
-        """ROM ids a one-game sync covers: the whole tile for Wii U and Switch."""
+        """ROM ids a one-game sync covers: the whole tile where its versions
+        can share a save."""
         game = self._game_for_rom(rom_id)
         if game and _platform_of(game) in self.TILE_SAVE_PLATFORMS:
             return set(self._tile_rom_ids(game)) | {rom_id}
@@ -22284,7 +22554,7 @@ class AutoSyncManager(_SwitchAddOns):
             return None
 
     def _pick_tile_saves(self, operations, inventory):
-        """One save per grouped Wii U / Switch game.
+        """One save per grouped game, or per title where its versions differ.
 
         A tile's autosave can sit on several of its ROMs (another device
         played the other version), and every one of them unpacks into the
@@ -22301,21 +22571,30 @@ class AutoSyncManager(_SwitchAddOns):
             game = self._game_for_rom(op.get('rom_id'))
             if not game or _platform_of(game) not in self.TILE_SAVE_PLATFORMS:
                 continue
-            groups.setdefault(game.get('rom_id'), (game, []))[1].append(op)
+            groups.setdefault(game.get('rom_id'), (self._save_owners(game), []))[1].append(op)
+        split = []
+        for main, (owners, ops) in groups.items():
+            for owner in dict.fromkeys(owners.values()):
+                ids = {i for i, o in owners.items() if o == owner}
+                split.append((main, ids, [op for op in ops if op.get('rom_id') in ids]))
         drop = set()
-        for main, (game, ops) in groups.items():
-            ids = set(self._tile_rom_ids(game))
+        foreign = self.__dict__.get('_foreign_saves', ())
+        for main, ids, ops in split:
             local = next((e for e in inventory
                           if e.get('slot') == 'autosave' and e.get('rom_id') in ids), None)
             local_id = local.get('rom_id') if local else None
             others = [op for op in ops if op.get('rom_id') != local_id
                       and op.get('action') in ('download', 'conflict')]
+            if local:
+                # Tried, and it is not this version's save.
+                drop.update(id(op) for op in others if op.get('save_id') in foreign)
+                others = [op for op in others if id(op) not in drop]
             if not others:
                 continue
             best = max(others, key=lambda op: self._stamp(op.get('server_updated_at')) or 0)
             best_t = self._stamp(best.get('server_updated_at')) or 0
             own = [op for op in ops if op.get('rom_id') == local_id]
-            own_t = max([self._stamp(op.get('server_updated_at')) or 0 for op in own] + [0])
+            own_t = max([self._stamp(op.get('server_updated_at')) or 0 for op in own] + [-1])
             local_t = self._stamp(local.get('updated_at')) if local else None
             wins = (best_t > own_t
                     and (local is None
@@ -23232,8 +23511,12 @@ class AutoSyncManager(_SwitchAddOns):
                         current = any(
                             sync.get('device_id') == device_id and sync.get('is_current')
                             for sync in (latest_save.get('device_syncs') or []))
-                        if not current and latest_save.get('content_hash'):
-                            current = self._folder_unit_hash(rom_id) == latest_save.get('content_hash')
+                        if not current:
+                            here = self._folder_unit_hash(rom_id)
+                            # A save here filed under another version was already
+                            # weighed against this one by the sync before a start.
+                            current = bool(here) and (here == latest_save.get('content_hash')
+                                                      or self._save_rom_id(rom_id) != rom_id)
                         if current:
                             skipped_count += 1
                         else:
