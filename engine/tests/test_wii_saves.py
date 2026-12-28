@@ -101,6 +101,7 @@ def run_download(m, rom_id, server_zip):
         'authenticated': True,
         'negotiate_sync': staticmethod(lambda dev, inv: ('s1', ops)),
         'download_save_by_id': staticmethod(download),
+        'confirm_save_downloaded': staticmethod(lambda *a, **k: True),
         'complete_sync_session': staticmethod(lambda *a, **k: True),
     })()
     m.build_sync_inventory = lambda: []

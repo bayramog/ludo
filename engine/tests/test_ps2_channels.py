@@ -101,6 +101,9 @@ class Server:
         Path(target).write_bytes(self.legacy)
         return True
 
+    def confirm_save_downloaded(self, *a, **k):
+        return True
+
 
 class Device:
     """One Ludo install, with its own save folder and channel store."""

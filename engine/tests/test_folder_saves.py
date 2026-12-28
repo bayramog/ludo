@@ -21,6 +21,7 @@ which looks for save-file extensions. Asserted here:
     folders the core reads -- existing ones, or the ones it would create --
     replacing a 3DS component only when the zip carries it.
 """
+import shutil
 import sys
 import tempfile
 import zipfile
@@ -117,6 +118,7 @@ def run_download(m, rom_id, server_zip):
         'authenticated': True,
         'negotiate_sync': staticmethod(lambda dev, inv: ('s1', ops)),
         'download_save_by_id': staticmethod(download),
+        'confirm_save_downloaded': staticmethod(lambda *a, **k: True),
         'complete_sync_session': staticmethod(lambda *a, **k: True),
     })()
     m.build_sync_inventory = lambda: []
@@ -226,6 +228,20 @@ def main():
               (savedata / 'ULJM05500DATA' / 'DATA.BIN').read_bytes(), b'other game')
         check('PSP: installed game data is untouched',
               (savedata / 'ULUS10064GAMEDATA' / 'PARAM.SFO').exists(), True)
+
+        # The save of another region's edition goes beside this one's, and is
+        # not taken for a newer copy of it afterwards.
+        m = manager(saves)
+        run_download(m, 1, argosy_zip(tmp / 's_own.zip', newer))
+        check('PSP: this edition\'s own save stays in use', m.__dict__.get('_foreign_saves'), None)
+        eu = {'ULES00151DATA00/DATA.BIN': b'europe' * 50}
+        run_download(m, 1, argosy_zip(tmp / 's_eu.zip', eu))
+        check('PSP: another edition\'s save does not replace this one\'s',
+              ((savedata / 'ULES00151DATA00' / 'DATA.BIN').read_bytes(),
+               (savedata / 'ULUS10064DATA00' / 'DATA.BIN').read_bytes()),
+              (b'europe' * 50, b'newer' * 100))
+        check('PSP: and is ignored from then on', m.__dict__.get('_foreign_saves'), {5})
+        shutil.rmtree(savedata / 'ULES00151DATA00')
 
         only_data = {'data/00000001/main': b'newer zelda' * 50}
         summary = run_download(manager(saves), 2, argosy_zip(tmp / 's_3ds.zip', only_data))
