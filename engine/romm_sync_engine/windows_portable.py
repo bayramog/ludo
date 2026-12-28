@@ -9,7 +9,7 @@ import time
 # Background discovery probes only these locations and named install folders.
 # A user-selected tree can be much larger. Keep its work and RPC result bounded.
 COMMON_ROOTS = ('', 'Emulators', 'Games', 'Games/Emulators', 'Portable',
-                'PortableApps', 'RetroBat/emulators')
+                'PortableApps', 'RetroBat/emulators', 'RetroBat/system/emulators')
 _MAX_ENTRIES = 100_000
 _MAX_MATCHES = 128
 _MAX_SECONDS = 8

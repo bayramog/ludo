@@ -112,6 +112,9 @@ def install_for(executable, settings=None):
         raise ValueError('Reset the old Cemu folder or select the MLC in Ludo.')
     configured, pid = _settings(root / 'settings.xml')
     override = switch_emulators.setting('cemu_mlc_dir', settings)
+    if not override:
+        from . import windows_retrobat
+        override = windows_retrobat.storage('cemu', executable)
     mlc = None
     if override or configured:
         mlc = Path(override or configured)
@@ -191,13 +194,15 @@ def _core_option(ra, rom):
 
 def core_target(ra, rom, create):
     """Use the actual launch file. A folder title runs from code/*.rpx."""
-    base = (ra.save_dirs or {}).get('saves')
+    from . import windows_retrobat
+    layout = windows_retrobat.for_game(ra, {'platform_slug': 'wiiu'}, cemu_saves.CORE)
+    base = layout.saves if layout else (ra.save_dirs or {}).get('saves')
     if not base:
         return None
     base = Path(base)
     if not base.is_absolute() or not Path(base.anchor).is_dir():
         return None  # A new subdirectory is fine, a disconnected drive is not.
-    mode = ra.get_save_subdir_mode('saves')
+    mode = 'flat' if layout else ra.get_save_subdir_mode('saves')
     if mode == 'content':
         if not rom or not rom.parent.name:
             return None

@@ -92,6 +92,15 @@ def config_dir(executable):
 
 def dev_hdd0(executable):
     """The emulated hard drive the RPCS3 at ``executable`` uses, existing or not."""
+    if os.name == 'nt':
+        from . import windows_retrobat, switch_emulators
+        if not switch_emulators.setting('rpcs3_data_dir'):
+            expected = windows_retrobat.storage('rpcs3', executable)
+            if expected:
+                active = rpcs3_common.drive(config_dir(executable), 'dev_hdd0')
+                if active.resolve() != expected.resolve():
+                    raise ValueError('RPCS3 drive differs from RetroBat. Start the game in RetroBat first.')
+                return expected
     return rpcs3_common.drive(config_dir(executable), 'dev_hdd0')
 
 

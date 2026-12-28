@@ -137,6 +137,11 @@ def _setting(base, name):
 
 
 def content_dir(base):
+    if os.name == 'nt':
+        from . import windows_retrobat
+        folder = windows_retrobat.storage('xenia', Path(base) / 'xenia_canary.exe')
+        if folder:
+            return folder
     custom = _setting(base, 'content_root')
     return Path(custom) if custom else Path(base) / 'content'
 
@@ -172,9 +177,14 @@ def launch_args(base):
     """Sign the profile in when Xenia wouldn't: it only remembers who was
     after a clean exit, and without a profile a game can't save."""
     chosen = profile(base)
+    args = []
+    if os.name == 'nt':
+        from . import windows_retrobat
+        if windows_retrobat.installation(Path(base) / 'xenia_canary.exe'):
+            args.append(f'--content_root={content_dir(base)}')
     if not chosen or signed_in(base) == chosen:
-        return []
-    return [f'--logged_profile_slot_0_xuid={chosen}']
+        return args
+    return args + [f'--logged_profile_slot_0_xuid={chosen}']
 
 
 def save_folder(base, title):

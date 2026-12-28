@@ -14,6 +14,7 @@ from . import switch_emulators, windows_portable
 # Also recognise readers that don't yet have a native launch spec. Finding
 # one must not turn a save-only integration into a playable platform.
 READERS = {
+    'shadps4': ('shadPS4', ('shadPS4', 'shadPS4QtLauncher')),
     'xemu': ('xemu', ('xemu',)),
     'vita3k': ('Vita3K', ('Vita3K',)),
     'ppsspp': ('PPSSPP', ('PPSSPPWindows64', 'PPSSPPWindows', 'PPSSPP')),
@@ -178,8 +179,22 @@ def data_dir(key, exe, settings=None):
     roaming = _folder('APPDATA', home / 'AppData' / 'Roaming')
     if exe:
         beside = Path(exe).parent
-        if key == 'xenia' and (beside / 'portable.txt').is_file():
+        from . import windows_retrobat
+        if key == 'ryujinx':
+            portable = windows_retrobat.storage(key, exe)
+            if portable:
+                return portable
+        if key == 'eden' and windows_retrobat.installation(exe):
+            return beside / 'user'
+        if key == 'rpcs3' and windows_retrobat.installation(exe):
+            return beside / 'config'
+        if key in READERS and windows_retrobat.installation(exe):
             return beside
+        if key == 'xenia':
+            if (beside / 'portable.txt').is_file():
+                return beside
+            if windows_retrobat.installation(exe):
+                raise ValueError('Start Xenia in RetroBat first to initialize its portable profile.')
         if key in ('ryujinx', 'cemu', 'rpcs3') and (beside / 'portable').is_dir():
             return beside / 'portable'
         if key == 'eden' and (beside / 'user').is_dir():
@@ -231,7 +246,16 @@ def status(settings):
             from . import windows_pcsx2
             windows_pcsx2.status(rows[-1], settings)
             continue
-        rows[-1]['data_directory'] = str(data_dir(key, exe, settings))
+        try:
+            from . import windows_retrobat
+            rows[-1]['data_directory'] = str(data_dir(key, exe, settings))
+            if exe and not rows[-1]['custom_data_directory'] and key in (*READERS, 'rpcs3', 'xenia'):
+                folder = windows_retrobat.storage(key, exe)
+                if folder:
+                    rows[-1]['save_directory'] = str(folder)
+        except (OSError, ValueError):
+            rows[-1]['path_error'] = True
+            continue
         if key == 'cemu':
             from . import windows_cemu
             windows_cemu.status(rows[-1], settings)
@@ -244,6 +268,5 @@ def status(settings):
                 elif key == 'ryujinx' and windows_switch.ryujinx_root_matches(exe, data):
                     rows[-1]['save_directory'] = str(data.joinpath(*ryujinx.SAVE_ROOT))
             except (OSError, ValueError):
-                # Keep the build picker accessible if a save drive is offline.
-                pass
+                rows[-1]['path_error'] = True
     return rows

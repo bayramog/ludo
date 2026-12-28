@@ -568,10 +568,13 @@ def nand_dir(data_dir=None):
     return _storage_dir(data, 'nand_directory') or data / 'nand'
 
 
-def save_root(data_dir=None):
+def save_root(data_dir=None, *, rom=None):
     """SaveDir can be outside the NAND. Its user/save suffix is fixed."""
     data = _data_dir(data_dir)
     base = _storage_dir(data, 'save_directory') or nand_dir(data)
+    if switch_emulators.IS_WINDOWS:
+        from . import windows_retrobat
+        windows_retrobat.validate_eden(data, nand_dir(data), base, rom)
     return base / 'user' / 'save'
 
 

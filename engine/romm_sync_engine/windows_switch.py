@@ -13,6 +13,9 @@ def eden_root(executable):
         portable = Path(executable).parent / 'user'
         if portable.is_dir():
             return portable
+        from . import windows_retrobat
+        if windows_retrobat.installation(executable):
+            raise ValueError('Start Eden in RetroBat first to set up its portable user.')
     roaming = Path(os.environ.get('APPDATA') or Path.home() / 'AppData' / 'Roaming')
     return roaming / 'eden'
 
@@ -44,7 +47,7 @@ def ryujinx_root_matches(executable, path):
         return False
 
 
-def launch_args(key, executable, settings):
+def launch_args(key, executable, settings, rom=None):
     """Never let a missing pinned folder/account select a different player."""
     from . import eden_config, profiles, ryujinx
 
@@ -55,7 +58,7 @@ def launch_args(key, executable, settings):
         data = eden_root(executable)
         # Reject broken redirections before creating an account.
         eden_config.nand_dir(data)
-        eden_config.save_root(data)
+        eden_config.save_root(data, rom=rom)
         if not profiles.profiles_in_use():
             return []
         index = profiles.eden_launch_index(data)
@@ -63,6 +66,9 @@ def launch_args(key, executable, settings):
             raise ValueError('Select a valid Eden user for this profile before playing.')
         return ['-u', str(index)]
 
+    if not custom:
+        from . import windows_retrobat
+        custom = windows_retrobat.storage('ryujinx', executable)
     if not ryujinx_root_matches(executable, custom):
         raise ValueError('Select an available data folder for this Ryujinx build.')
     args = ['-r', str(custom)] if custom else []

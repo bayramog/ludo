@@ -9170,6 +9170,17 @@ class RetroArchInterface:
         value starting with ':' is relative to the content directory, neither of
         which is a path we can hand to a folder picker.
         """
+        if IS_WINDOWS and key in ('savefile_directory', 'savestate_directory', 'system_directory'):
+            from . import windows_retrobat
+            root = windows_retrobat.retroarch_root(self)
+            if root:
+                if key == 'system_directory':
+                    try:
+                        return str(windows_retrobat.paths(root).bios)
+                    except (ValueError, OSError):
+                        return ''
+                dirs = windows_retrobat.base_dirs(self)
+                return str(dirs.get('saves' if key == 'savefile_directory' else 'states', ''))
         own = self._profile_save_dirs()
         if own and key in ('savefile_directory', 'savestate_directory'):
             return str(own['saves' if key == 'savefile_directory' else 'states'])
@@ -10137,6 +10148,18 @@ class RetroArchInterface:
             print(f"✅ Using user core override for '{system_slug}': {override}")
             return override, available_cores[override]
 
+        if IS_WINDOWS:
+            from . import windows_retrobat
+            try:
+                preferred = windows_retrobat.preferred(
+                    self, platform_slug or system_slug, rom_path, available_cores)
+            except (OSError, ValueError):
+                # Discovery remains usable while disconnected. The launcher
+                # must resolve and validate the actual folders again.
+                preferred = None
+            if preferred:
+                return preferred, available_cores[preferred]
+
         # 2) Prefer the core RetroDECK/ES-DE itself would use for this system (its
         # configured default, or the user's per-system override) over our guesses.
         if system_slug:
@@ -10557,7 +10580,7 @@ class RetroArchInterface:
         args = [a.replace('{rom}', str(rom_path)) for a in spec['args']]
         if IS_WINDOWS and key in switch_emulators.KEYS:
             from . import windows_switch
-            args = windows_switch.launch_args(key, executable, self.settings) + args
+            args = windows_switch.launch_args(key, executable, self.settings, rom_path) + args
         elif key == 'eden':
             args = self._eden_user_args(executable) + args
         elif key == 'ryujinx':
@@ -10719,6 +10742,11 @@ class RetroArchInterface:
                 return (None, err) if err else (retrodeck_xemu.command(rom_path), None)
             if key == 'rpcs3' and standalone.get('optional'):
                 exe = standalone['executable']
+                if IS_WINDOWS:
+                    try:
+                        rpcs3_standalone.dev_hdd0(exe)
+                    except (OSError, ValueError) as exc:
+                        return None, str(exc)
                 err = rpcs3_standalone.prepare(
                     exe, getattr(self.bios_manager, 'system_dir', None),
                     env=self._host_subprocess_env())
@@ -10852,10 +10880,25 @@ class RetroArchInterface:
         # RetroArch has run once — so the FIRST session after an install always
         # went without them. --appendconfig layers a small file over the
         # config for this run, which needs no config to already exist.
+        launch = {}
+        if ps2_windows:
+            launch = {'ps2_card_dir': card.parent, 'ps2_game': (rom_path, core_name)}
+        elif IS_WINDOWS:
+            from . import windows_retrobat
+            if windows_retrobat.retroarch_root(self):
+                if entry_slot is not None:
+                    try:
+                        layout = windows_retrobat.for_game(
+                            self, {'platform_slug': platform_slug, 'local_path': rom_path}, core_name)
+                        if not layout or not layout.states_enabled:
+                            return None, 'This RetroBat core does not support resuming a state.'
+                    except (OSError, ValueError) as exc:
+                        return None, str(exc)
+                launch['retrobat_game'] = (platform_slug, rom_path, core_name)
         overlay = self._launch_overlay_config(
             None if is_retrodeck else core_path,
             load_auto_state=entry_slot == self.AUTO_STATE_SLOT,
-            **({'ps2_card_dir': card.parent, 'ps2_game': (rom_path, core_name)} if ps2_windows else {}))
+            **launch)
         if overlay:
             cmd.extend(['--appendconfig', overlay])
         elif IS_WINDOWS:
@@ -11381,6 +11424,12 @@ class RetroArchInterface:
         RetroArch passes the *effective* save path, so content-sorted setups
         (RetroDECK's default) put it in a per-game folder.
         """
+        if IS_WINDOWS:
+            from . import windows_retrobat
+            layout = windows_retrobat.for_game(
+                self, {'platform_slug': self._system_slug_from_path(rom_path) or 'dc'}, 'flycast')
+            if layout:
+                return layout.saves
         base = (self.save_dirs or {}).get('saves') or self.expected_save_dir()
         if not base:
             return None
@@ -11446,7 +11495,7 @@ class RetroArchInterface:
         return self._retroarch_cfg_value('savestate_auto_save').lower() == 'true'
 
     def _launch_overlay_config(self, core_path=None, load_auto_state=False, *,
-                               ps2_card_dir=None, ps2_game=None):
+                               ps2_card_dir=None, ps2_game=None, retrobat_game=None):
         """Write the per-launch config overlay and return its path, or ''.
 
         `load_auto_state` boots into the state saved on quit, for a launch
@@ -11491,11 +11540,20 @@ class RetroArchInterface:
                         raise ValueError('RetroBat PS2 save location changed during launch.')
                     system_dir = layout.system_dir(rom)
                     lines += [f'rgui_config_directory = "{cache_dir() / "retrobat"}"',
-                              'game_specific_options = "true"',
-                              'savefiles_in_content_dir = "false"',
-                              'savestates_in_content_dir = "false"',
-                              'sort_savestates_enable = "false"',
-                              'sort_savestates_by_content_enable = "false"']
+                              'game_specific_options = "true"']
+            elif IS_WINDOWS and retrobat_game:
+                from . import windows_retrobat
+                slug, rom, core = retrobat_game
+                layout = windows_retrobat.for_game(
+                    self, {'platform_slug': slug, 'local_path': rom}, core)
+                if not layout:
+                    raise ValueError('RetroBat installation changed during launch.')
+                system_dir = layout.system_dir(rom)
+            if layout:
+                lines += ['savefiles_in_content_dir = "false"',
+                          'savestates_in_content_dir = "false"',
+                          'sort_savestates_enable = "false"',
+                          'sort_savestates_by_content_enable = "false"']
             if system_dir:
                 lines.append(f'system_directory = "{system_dir}"')
             core_dir = self._core_dir_override(core_path)
@@ -11509,14 +11567,17 @@ class RetroArchInterface:
                 lines.append(f'input_menu_toggle_gamepad_combo = "{combo}"')
             # For this session only (OVERLAY_RESTORE_KEYS): a launch without
             # them leaves both as the user has them in RetroArch.
-            if self.save_state_on_quit is not None:
-                on = 'true' if self.save_state_on_quit else 'false'
-                lines.append(f'savestate_auto_save = "{on}"')
-            if load_auto_state:
-                lines.append('savestate_auto_load = "true"')
+            if layout and not layout.states_enabled:
+                lines += ['savestate_auto_load = "false"', 'savestate_auto_save = "false"']
+            else:
+                if self.save_state_on_quit is not None:
+                    on = 'true' if self.save_state_on_quit else 'false'
+                    lines.append(f'savestate_auto_save = "{on}"')
+                if load_auto_state:
+                    lines.append('savestate_auto_load = "true"')
             own = self._profile_save_dirs()
             if layout:
-                own = {'saves': layout.cards, 'states': layout.states}
+                own = {'saves': layout.saves, 'states': layout.states}
             elif not own and IS_WINDOWS:
                 # Use the very same destinations as the save watcher, even on
                 # first run. The overlay is restored after this session.
@@ -11532,14 +11593,14 @@ class RetroArchInterface:
                           f'savestate_directory = "{own["states"]}"']
             # ensure_content_save_sorting can't run without a retroarch.cfg, so
             # the first session gets the same two values here.
-            if ps2_card_dir is not None:
+            if layout or ps2_card_dir is not None:
                 lines += ['sort_savefiles_enable = "false"',
                           'sort_savefiles_by_content_enable = "false"']
             elif self._unconfigured_tree():
                 lines += ['sort_savefiles_enable = "false"',
                           'sort_savefiles_by_content_enable = "true"']
             overlay.write_text('\n'.join(lines) + '\n', encoding='utf-8')
-            self._remember_overlaid_settings(cfg_dir, lines, restore_sort=ps2_card_dir is not None)
+            self._remember_overlaid_settings(cfg_dir, lines, restore_sort=bool(layout or ps2_card_dir))
             return str(overlay)
         except Exception as e:
             print(f"⚠️  Could not write the launch config overlay: {e}")
@@ -12107,6 +12168,10 @@ class RetroArchInterface:
             'content' — subdirectory mirrors ROM directory name (sort_*_by_content_enable = true)
             'flat'    — no subdirectory
         """
+        if IS_WINDOWS:
+            from . import windows_retrobat
+            if windows_retrobat.retroarch_root(self):
+                return 'flat'  # The overlay supplies the effective directory.
         if save_type == 'saves':
             enable_key = 'sort_savefiles_enable'
             content_key = 'sort_savefiles_by_content_enable'
@@ -12246,6 +12311,11 @@ class RetroArchInterface:
 
     def find_retroarch_dirs(self):
         """Find RetroArch save directories with comprehensive installation support"""
+        if IS_WINDOWS:
+            from . import windows_retrobat
+            roots = windows_retrobat.base_dirs(self)
+            if roots is not None:
+                return roots
         own = self._profile_save_dirs()
         if own:
             for path in own.values():
@@ -12687,7 +12757,14 @@ class RetroArchInterface:
     def get_emulator_info_from_path(self, file_path):
         """Enhanced emulator detection that handles both folder structures"""
         file_path = Path(file_path)
-        
+        if IS_WINDOWS:
+            from . import windows_retrobat
+            if windows_retrobat.retroarch_root(self):
+                directory = file_path.parent.name
+                core = directory[9:] if directory.startswith('libretro.') else None
+                return {'directory_name': directory, 'retroarch_emulator': core,
+                        'romm_emulator': core, 'folder_structure': 'platform_slugs'}
+
         # DEBUG: Show detection info (use print instead of self.log)
         is_retrodeck = self.is_retrodeck_installation()
 
@@ -14089,12 +14166,15 @@ class RetroArchInterface:
         state_extensions = {'.state', '.state1', '.state2', '.state3', '.state4', '.state5', '.state6', '.state7', '.state8', '.state9'}
         
         retrobat = slots = None
+        roots = [(kind, path, None) for kind, path in self.save_dirs.items()]
         if IS_WINDOWS:
-            from . import windows_pcsx2
+            from . import windows_pcsx2, windows_retrobat
             retrobat = windows_pcsx2.retrobat_dirs(self)
-        roots = [(kind, path, False) for kind, path in self.save_dirs.items()]
-        roots += [(kind, path, True) for kind, path in (retrobat or {}).items()
-                  if self.save_dirs.get(kind) != path]
+            if windows_retrobat.retroarch_root(self):
+                roots = []
+            roots.extend((kind, path, system) for (kind, path), system in
+                         (windows_retrobat.monitor_roots(self) or {}).items()
+                         if (kind, path, None) not in roots)
         for save_type, directory, dedicated in roots:
             if directory.exists():
                 files = save_files.setdefault(save_type, [])
@@ -14116,8 +14196,16 @@ class RetroArchInterface:
                             and scan_dir == retrobat.get(save_type)):
                         continue
                     for file_path in scan_dir.glob('*'):
-                        if dedicated and save_type == 'saves' and file_path.suffix.lower() != '.ps2':
-                            continue
+                        if dedicated:
+                            ext = file_path.suffix.lower()
+                            if dedicated == 'ps2' and save_type == 'saves' and ext != '.ps2':
+                                continue
+                            if ext in ('.raw', '.mcd') or (ext == '.gci' and
+                                                         not gamecube_saves.in_card(file_path)):
+                                continue
+                            if (file_path.is_symlink() or not file_path.is_file()
+                                    or file_path.stat().st_nlink != 1):
+                                continue
                         if retrobat is not None and file_path.suffix.lower() == '.ps2':
                             if save_type != 'saves' or scan_dir != retrobat.get('saves'):
                                 continue
@@ -14141,7 +14229,10 @@ class RetroArchInterface:
                                 continue
                         if file_path.is_file():
                             # Determine emulator from directory structure
-                            if file_path.parent == directory:
+                            if dedicated and save_type == 'states' and directory.name.startswith('libretro.'):
+                                emulator_dir = directory.name
+                                retroarch_emulator = directory.name[9:]
+                            elif file_path.parent == directory:
                                 emulator_dir = None  # Root directory
                                 retroarch_emulator = None
                             else:
@@ -14194,11 +14285,15 @@ class RetroArchInterface:
         candidates = [f for f in local if f.get('name', '').startswith(base)]
         exact = [f for f in candidates if f.get('name') == tgt_name]
         layout = None
-        if IS_WINDOWS and _platform_of(game) == 'ps2':
+        if IS_WINDOWS:
             from . import windows_retrobat
-            layout = windows_retrobat.ps2(self)
+            layout = windows_retrobat.for_game(self, game)
         if layout:
-            dest_dir = layout.states if save_type == 'states' else layout.cards
+            if layout.core == 'mame' and save_type == 'saves':
+                return None, None
+            if save_type == 'states' and not layout.accepts_state(self, entry.get('emulator')):
+                return None, None
+            dest_dir = layout.states if save_type == 'states' else layout.saves
             local = [f for f in local if Path(f['path']).parent == dest_dir]
         elif exact:
             dest_dir = Path(exact[0]['path']).parent
@@ -14227,7 +14322,10 @@ class RetroArchInterface:
             stem = re.sub(r'\.state\d*$', '', stem)
             existing = {f.get('name') for f in local}
             tgt_name = next((f"{stem}.state{n}" for n in range(1, 10)
-                             if f"{stem}.state{n}" not in existing), f"{stem}.state1")
+                             if f"{stem}.state{n}" not in existing),
+                            None if layout else f"{stem}.state1")
+            if layout and (not tgt_name or (dest_dir / tgt_name).exists()):
+                return None, None
         return dest_dir, tgt_name
 
     def restore_save_version(self, romm_client, game, entry, save_type,
@@ -14261,8 +14359,14 @@ class RetroArchInterface:
                 return {'success': False, 'dest': None, 'tgt_name': None,
                         'error': 'Could not determine restore location (download the game first).'}
             dest = Path(dest_dir) / tgt_name
+            managed = False
+            if IS_WINDOWS:
+                from . import windows_retrobat
+                managed = windows_retrobat.managed(self, game)
+                if managed:
+                    dest = windows_retrobat.target(Path(dest_dir), tgt_name)
             save_id = entry.get('id')
-            if dest.exists() and not as_copy:
+            if dest.exists() and not as_copy and not managed:
                 backup = dest.with_suffix(dest.suffix + '.backup')
                 try:
                     if backup.exists():
@@ -14271,8 +14375,17 @@ class RetroArchInterface:
                     _log(f"💾 Backed up current {dest.name} → {backup.name}")
                 except Exception as e:
                     logging.warning(f"Restore backup failed for {dest}: {e}")
-            ok = romm_client.download_save_by_id(
-                save_id, save_type, dest, fallback_url=entry.get('download_path'))
+            if managed:
+                def current():
+                    directory, name = self.resolve_restore_dest(
+                        game, entry, save_type, as_copy, local_name, default_dir)
+                    return windows_retrobat.target(directory, name) if directory else None
+                ok = windows_retrobat.download(
+                    dest, current, lambda tmp: romm_client.download_save_by_id(
+                        save_id, save_type, tmp, fallback_url=entry.get('download_path')))
+            else:
+                ok = romm_client.download_save_by_id(
+                    save_id, save_type, dest, fallback_url=entry.get('download_path'))
             if not ok:
                 return {'success': False, 'dest': str(dest), 'tgt_name': tgt_name,
                         'error': f'Failed to restore {save_type} id={save_id}'}
@@ -15325,9 +15438,11 @@ class AutoSyncManager:
         """Start monitoring RetroArch save directories for file changes"""
         roots = list(self.retroarch.save_dirs.items())
         if IS_WINDOWS:
-            from . import windows_pcsx2
-            self._retrobat_dirs = windows_pcsx2.retrobat_dirs(self.retroarch)
-            roots.extend(item for item in (self._retrobat_dirs or {}).items() if item not in roots)
+            from . import windows_retrobat
+            self._retrobat_dirs = windows_retrobat.monitor_roots(self.retroarch)
+            if windows_retrobat.retroarch_root(self.retroarch):
+                roots = []
+            roots.extend(item for item in (self._retrobat_dirs or {}) if item not in roots)
         if not roots:
             self.log("⚠️ No RetroArch save directories found")
             return
@@ -15343,9 +15458,9 @@ class AutoSyncManager:
             try:
                 directory.mkdir(parents=True, exist_ok=True)
                 handler = SaveFileHandler(self.on_save_file_changed, save_type)
-                # An extra RetroBat root is flat. PCSX2's shared slots below
-                # it have no game owner and are never Ludo save candidates.
-                recursive = self.retroarch.save_dirs.get(save_type) == directory
+                # Never recurse into RetroBat's shared memory cards, NAND or HDDs.
+                recursive = (self.retroarch.save_dirs.get(save_type) == directory
+                             and not (IS_WINDOWS and windows_retrobat.retroarch_root(self.retroarch)))
                 self.observer.schedule(handler, str(directory), recursive=recursive)
                 self.log(f"📁 Monitoring {save_type}: {directory}")
             except Exception as e:
@@ -16461,6 +16576,9 @@ class AutoSyncManager:
             except Exception:
                 pass
             target = self._resolve_download_target(op, saves_dir)
+            if target is DEFER_DOWNLOAD:
+                summary['conflicts'].append(op)
+                return False
             if target is None:
                 # Standalone emulator: restored through its own path, which
                 # backs the local save up before replacing it — the guarantee
@@ -16471,9 +16589,7 @@ class AutoSyncManager:
                     return False
                 summary['conflicts'].append(op)
                 return False
-            if self.romm_client.download_save_by_id(
-                op.get('save_id'), 'saves', target,
-                device_id=device_id, session_id=session_id):
+            if self._download_negotiated(op, target, saves_dir, device_id, session_id):
                 summary['downloaded'] += 1
                 summary['_per_game'][rom_id]['down'] += 1
                 return self._record_synced(target)
@@ -16733,12 +16849,10 @@ class AutoSyncManager:
 
         Returns a short description of what it did, or '' for nothing.
         """
-        if IS_WINDOWS and _platform_of(game) == 'ps2':
-            from . import windows_pcsx2
-            # No migration from a generated last-console path, even if a
-            # same-named file is newer. Includes unavailable RetroBat roots.
-            if windows_pcsx2.retrobat_dirs(self.retroarch) is not None:
-                return ''
+        if IS_WINDOWS:
+            from . import windows_retrobat
+            if windows_retrobat.managed(self.retroarch, game):
+                return ''  # Never migrate from a different system's folder.
         # Flip sorting BEFORE deciding where the save belongs: this runs ahead
         # of build_launch_command, so reading the mode first would file the
         # save for the old layout and RetroArch would then read the new one.
@@ -16883,10 +16997,12 @@ class AutoSyncManager:
         also have to recognise the other names this game's existing states may
         carry, which is _state_stems_for_game.
         """
-        if IS_WINDOWS and _platform_of(game) == 'ps2':
+        if IS_WINDOWS:
             from . import windows_retrobat
-            layout = windows_retrobat.ps2(self.retroarch, core_name)
+            layout = windows_retrobat.for_game(self.retroarch, game, core_name)
             if layout:
+                if not layout.states_enabled:
+                    return None, None, ''
                 stems = self._state_stems_for_game(game)
                 return layout.states, layout.states, stems[0] if stems else ''
         base = (getattr(self.retroarch, 'save_dirs', {}) or {}).get('states')
@@ -16998,9 +17114,9 @@ class AutoSyncManager:
         Returns a short description of what it did, or '' for nothing.
         """
         try:
-            if IS_WINDOWS and _platform_of(game) == 'ps2':
-                from . import windows_pcsx2
-                if windows_pcsx2.retrobat_dirs(self.retroarch) is not None:
+            if IS_WINDOWS:
+                from . import windows_retrobat
+                if windows_retrobat.managed(self.retroarch, game):
                     return ''
             base, target_dir, _ = self.state_location_for_game(game, core_name)
             if not target_dir or not base.is_dir():
@@ -17075,8 +17191,8 @@ class AutoSyncManager:
             found = self.retroarch.find_retroarch_dirs() or {}
             changed = False
             if IS_WINDOWS:
-                from . import windows_pcsx2
-                roots = windows_pcsx2.retrobat_dirs(self.retroarch)
+                from . import windows_retrobat
+                roots = windows_retrobat.monitor_roots(self.retroarch)
                 changed = roots != getattr(self, '_retrobat_dirs', None)
             if not changed and (not found or found == before):
                 return False
@@ -17705,6 +17821,13 @@ class AutoSyncManager:
     _N3DS_CORE_DIRS = ('Citra', 'Azahar')
 
     def _folder_save_roots(self):
+        if IS_WINDOWS:
+            from . import windows_retrobat
+            roots = windows_retrobat.base_dirs(self.retroarch)
+            if roots is not None:
+                # Only PSP and 3DS use folder_saves' recursive directory search.
+                return [windows_retrobat._safe(roots['saves'], system)
+                        for system in ('psp', '3ds')] if roots else []
         base = (self.retroarch.save_dirs or {}).get('saves')
         return [Path(base)] if base else []
 
@@ -17870,6 +17993,13 @@ class AutoSyncManager:
         standalone xemu's, then hakuX-lr's folder."""
         system_dir = self._xbox_system_dir()
         images = [xbox_saves.core_hdd(system_dir)] if system_dir else []
+        if IS_WINDOWS:
+            from . import windows_retrobat
+            folder = windows_retrobat.reader(self.retroarch, 'xemu')
+            if folder:
+                disk = folder / 'xbox_hdd.qcow2'
+                if disk.is_file() and not disk.is_symlink():
+                    images.append(disk)
         # RetroDECK points both at one drive, and a path can reach it through a
         # link (/home on Bazzite), so compare the files, not the spelling.
         by_file = {}
@@ -18185,6 +18315,13 @@ class AutoSyncManager:
         """
         if self._vita_standalone():
             return retrodeck_vita3k.data_dir()
+        if IS_WINDOWS:
+            from . import windows_retrobat
+            game = self._game_for_rom(rom_id) or {}
+            folder = windows_retrobat.reader(self.retroarch, 'vita3k', game.get('local_path'))
+            if folder and (folder / 'ux0').is_dir() and (
+                    vita_games.EMULATOR not in self.retroarch.get_available_cores()):
+                return folder
         base = (self.retroarch.save_dirs or {}).get('saves')
         local = Path((self._game_for_rom(rom_id) or {}).get('local_path') or '')
         if (base and self.retroarch.get_save_subdir_mode('saves') == 'content'
@@ -18394,6 +18531,14 @@ class AutoSyncManager:
 
     def _folder_save_base(self, rom_id, core_dir, saves_dir=None):
         """The save directory RetroArch hands this game's core, as it sorts saves."""
+        if IS_WINDOWS:
+            from . import windows_retrobat
+            if windows_retrobat.retroarch_root(self.retroarch):
+                game = self._game_for_rom(rom_id)
+                if not game:
+                    return None
+                core = 'dolphin' if core_dir == self._DOLPHIN_CORE_DIR else core_dir
+                return windows_retrobat.for_game(self.retroarch, game, core.lower()).saves
         base = saves_dir or (self.retroarch.save_dirs or {}).get('saves')
         if not base:
             return None
@@ -18420,6 +18565,10 @@ class AutoSyncManager:
 
     def _psp_standalone_savedata_dirs(self):
         """Standalone PPSSPP's SAVEDATA folders that exist here."""
+        if IS_WINDOWS:
+            from . import windows_retrobat
+            folder = windows_retrobat.reader(self.retroarch, 'ppsspp')
+            return [folder] if folder and folder.is_dir() else []
         home = Path.home()
         return [home.joinpath(*p) for p in self._PPSSPP_STANDALONE_SAVEDATA
                 if home.joinpath(*p).is_dir()]
@@ -18527,6 +18676,10 @@ class AutoSyncManager:
         Only when the core's own directory has no save of the game, so nothing
         is ever replaced. Returns the folder it moved to, or None.
         """
+        if IS_WINDOWS:
+            from . import windows_retrobat
+            if windows_retrobat.retroarch_root(self.retroarch):
+                return None
         platform = _platform_of(game)
         if platform not in ('wii', 'wiiu', 'gamecube', 'psp', '3ds', 'psvita') or self.is_retroarch_running():
             return None
@@ -20613,7 +20766,13 @@ class AutoSyncManager:
             # Fetched before any state is written: a save that fails to
             # download after its states landed would leave states newer than
             # the held bank, read next sync as local play (a false conflict).
+            unchanged = None
+            if IS_WINDOWS:
+                from . import windows_retrobat
+                unchanged = windows_retrobat.channel_guard(self.retroarch, game, 'saves', path)
             data = sync.api.save_content(save['id'])
+            if unchanged and not unchanged():
+                return save_channels.ChannelOutcome('failed', reason='local target changed')
             if data is None:
                 return save_channels.ChannelOutcome('failed', reason='download failed')
         if states is not None and not self._write_channel_states(
@@ -20629,6 +20788,8 @@ class AutoSyncManager:
             sync.finish_download(rom_file_id, out.channel, out.snapshot)
             return save_channels.ChannelOutcome('downloaded', snapshot=out.snapshot,
                                                 channel=out.channel)
+        if unchanged and not unchanged():
+            return save_channels.ChannelOutcome('failed', reason='local target changed')
         if out.backup and path.exists():
             stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
             shutil.copy2(path, path.with_suffix(path.suffix + f".local-{stamp}"))
@@ -20748,7 +20909,13 @@ class AutoSyncManager:
                     self._write_state_png(sync, shot_path, png)
                 continue
             dest = local.path if local is not None else target_dir / f'{stem}{suffix}'
+            unchanged = None
+            if IS_WINDOWS:
+                from . import windows_retrobat
+                unchanged = windows_retrobat.channel_guard(self.retroarch, game, 'states', dest)
             data = sync.api.download(remote['download_path'])
+            if unchanged and not unchanged():
+                return False
             if data is None:
                 self.log(f"❌ Could not download state slot {slot} of {dest.name}")
                 return False
@@ -21079,10 +21246,7 @@ class AutoSyncManager:
                     ok = channels_on and self._download_through_channel(
                         op, target, device_id)
                     if not ok:
-                        ok = self.romm_client.download_save_by_id(
-                            op.get('save_id'), 'saves', target,
-                            device_id=device_id, session_id=session_id,
-                        )
+                        ok = self._download_negotiated(op, target, saves_dir, device_id, session_id)
                     if ok:
                         summary['downloaded'] += 1
                         _bump(rom_id, 'down')
@@ -21163,9 +21327,7 @@ class AutoSyncManager:
                             # conflict stands until the game is launched.
                             summary['deferred'] = summary.get('deferred', 0) + 1
                             continue
-                        if self.romm_client.download_save_by_id(
-                            op.get('save_id'), 'saves', target,
-                            device_id=device_id, session_id=session_id):
+                        if self._download_negotiated(op, target, saves_dir, device_id, session_id):
                             summary['downloaded'] += 1
                             _bump(rom_id, 'down')
                             if self._record_synced(target):
@@ -21482,6 +21644,16 @@ class AutoSyncManager:
         return any(name == key or name == spec['name'].lower()
                    for key, spec in STANDALONE_EMULATORS.items())
 
+    def _download_negotiated(self, op, target, saves_dir, device_id, session_id):
+        if IS_WINDOWS:
+            from . import windows_retrobat
+            if windows_retrobat.retroarch_root(self.retroarch):
+                return windows_retrobat.transfer(
+                    self.romm_client, target, lambda: self._resolve_download_target(op, saves_dir),
+                    'saves', op.get('save_id'), device_id, session_id=session_id)
+        return self.romm_client.download_save_by_id(
+            op.get('save_id'), 'saves', target, device_id=device_id, session_id=session_id)
+
     def _resolve_download_target(self, op, saves_dir):
         """Resolve the local RetroArch path for a server save download operation.
 
@@ -21532,18 +21704,26 @@ class AutoSyncManager:
             except Exception:
                 target_dir = None
         if target_dir is None:
+            if IS_WINDOWS:
+                from . import windows_retrobat
+                if windows_retrobat.retroarch_root(self.retroarch):
+                    return DEFER_DOWNLOAD
             target_dir = Path(saves_dir)
             if emulator:
                 mapped = self.retroarch.emulator_directory_map.get(emulator.lower())
                 if mapped:
                     target_dir = target_dir / mapped
-        target_dir.mkdir(parents=True, exist_ok=True)
         # A game's battery save is read under this device's name for the
         # game, not the uploader's; see _local_save_name.
         local_name = self._local_save_name(
             op.get('rom_id'), op.get('file_name', ''), op.get('slot'))
         if local_name is None:
             return DEFER_DOWNLOAD
+        if IS_WINDOWS:
+            from . import windows_retrobat
+            if windows_retrobat.retroarch_root(self.retroarch):
+                return windows_retrobat.target(target_dir, local_name)
+        target_dir.mkdir(parents=True, exist_ok=True)
         return target_dir / local_name
 
     def find_rom_id_for_save_file(self, file_path, include_orphans=False):
@@ -21561,6 +21741,15 @@ class AutoSyncManager:
                 return None
             if not include_orphans:
                 games = [g for g in games if not g.get('is_orphan')]
+
+            system = None
+            if IS_WINDOWS:
+                from . import windows_retrobat
+                system = windows_retrobat.owner(self.retroarch, file_path)
+                if system is not None:
+                    games = [g for g in games if windows_retrobat.matches(g, system)]
+                    if not games:
+                        return None
 
             # RetroArch auto-savestate "<content>.state.auto" is a two-part suffix;
             # file_path.stem only drops ".auto", leaving ".state" which would never
@@ -21580,7 +21769,7 @@ class AutoSyncManager:
             # TIER 0: the file we launched. Saves are named after it, and for an
             # extracted archive no server-side name will ever match it.
             alias_id = self._rom_id_for_launch_alias(save_basename, clean_basename)
-            if alias_id:
+            if alias_id and (not system or any(alias_id in self._tile_rom_ids(g) for g in games)):
                 return alias_id
 
             # TIER 0.5: the save states its own owner. Dolphin's .gci carries
@@ -21594,7 +21783,7 @@ class AutoSyncManager:
             title_id = title_ids.title_id_from_save(file_path)
             if title_id:
                 by_title = self._rom_id_for_title_id(title_id)
-                if by_title:
+                if by_title and (not system or any(by_title in self._tile_rom_ids(g) for g in games)):
                     return by_title
 
             # DEBUG: Log what we're trying to match
@@ -21776,7 +21965,7 @@ class AutoSyncManager:
             # "<folder>.srm" reuses the whole matcher above rather than adding a
             # naming rule per core.
             folder = file_path.parent.name
-            if folder and folder != save_basename:
+            if not system and folder and folder != save_basename:
                 by_folder = self.find_rom_id_for_save_file(
                     file_path.parent / f"{folder}.srm")
                 if by_folder:
@@ -22454,11 +22643,15 @@ class AutoSyncManager:
         `content_dir` is _content_dir_for_game(game), when the caller already
         has it. None when there is no save root or no core folder to use.
         """
-        if IS_WINDOWS and _platform_of(game) == 'ps2':
+        if IS_WINDOWS:
             from . import windows_retrobat
-            layout = windows_retrobat.ps2(self.retroarch, core_name)
+            layout = windows_retrobat.for_game(self.retroarch, game, core_name)
             if layout:
-                return layout.states if save_type == 'states' else layout.cards
+                if layout.core == 'mame' and save_type == 'saves':
+                    return None  # MAME's shared root is not a per-ROM battery save.
+                if save_type == 'states' and not layout.states_enabled:
+                    return None
+                return layout.states if save_type == 'states' else layout.saves
         base_dir = self.retroarch.save_dirs.get(save_type)
         if not base_dir:
             return None
@@ -22897,6 +23090,22 @@ class AutoSyncManager:
                     
                 return latest_file
 
+            managed = False
+            if IS_WINDOWS:
+                from . import windows_retrobat
+                managed = windows_retrobat.managed(self.retroarch, game)
+
+            def receive(kind, entry, dest, convert_file=None):
+                def current():
+                    directory = self._download_dir(kind, game, entry.get('emulator'),
+                                                   core_name, _content_dir)
+                    return windows_retrobat.target(directory, dest.name) if directory else None
+
+                return windows_retrobat.transfer(
+                    self.romm_client, dest, current, kind, entry.get('id'), device_id,
+                    rom_id=rom_id, fallback_url=entry.get('download_path'),
+                    original=entry.get('file_name'), convert=convert_file)
+
             _platform_slug = game.get('platform_slug', '')
             _rom_file_name = game.get('file_name', '')
             _content_dir = self._content_dir_for_game(game)
@@ -23106,6 +23315,8 @@ class AutoSyncManager:
                                                         game.get('local_path')))
                         retroarch_filename = final_path.name
 
+                    if managed and final_path:
+                        windows_retrobat.target(emulator_save_dir, retroarch_filename)
                     # Only skip download if the local file actually exists AND
                     # the API confirms this device has the current version.
                     # Never skip on "this device uploaded it": that misses a
@@ -23139,7 +23350,7 @@ class AutoSyncManager:
                             self.log(f"  ⏭️ {reason}")
                         else:
                             # Create backup if overwriting
-                            if final_path.exists():
+                            if final_path.exists() and not managed:
                                 conflicts_detected += 1
                                 backup_path = final_path.with_suffix(final_path.suffix + '.backup')
                                 if backup_path.exists():
@@ -23164,6 +23375,16 @@ class AutoSyncManager:
                                      'slot': RomMClient.get_slot_info(final_path)[0]},
                                     final_path, device_id,
                                     game=None if game.get('_matched_variant_rom_id') else game))
+                            if managed and not took:
+                                def into_core(src, dst):
+                                    return save_convert.convert_into_core(
+                                        src, dst, _platform_of(game), target_core,
+                                        game.get('local_path'), self.log)
+
+                                took = receive('saves', latest_save, final_path,
+                                               into_core if convert else None)
+                                if not took:
+                                    continue
                             if took or self.romm_client.download_save(rom_id, 'saves', temp_path, device_id):
                                 try:
                                     converted = not took and convert and save_convert.convert_into_core(
@@ -23197,9 +23418,13 @@ class AutoSyncManager:
                 if not slot_states:
                     user_states = rom_details.get('user_states', [])
                     if user_states:
+                        layout = (windows_retrobat.for_game(self.retroarch, game, core_name)
+                                  if managed else None)
                         slot_groups = {}
                         for state in user_states:
                             if not isinstance(state, dict):
+                                continue
+                            if layout and not layout.accepts_state(self.retroarch, state.get('emulator')):
                                 continue
                             slot = state.get('slot')
                             if not slot and state.get('file_name'):
@@ -23239,7 +23464,8 @@ class AutoSyncManager:
                             retroarch_filename = self.retroarch.convert_to_retroarch_filename(
                                 original_filename, 'states', emulator_state_dir, slot=state_slot
                             )
-                            final_path = emulator_state_dir / retroarch_filename
+                            final_path = (windows_retrobat.target(emulator_state_dir, retroarch_filename)
+                                          if managed else emulator_state_dir / retroarch_filename)
                             self.log(f"  [DEBUG] state final_path={final_path}")
 
                     # Skip logic — only skip if API confirms this device has current version.
@@ -23279,7 +23505,7 @@ class AutoSyncManager:
                             self.log(f"  ⏭️ {reason}")
                         else:
                             # Create backup if overwriting
-                            if final_path.exists():
+                            if final_path.exists() and not managed:
                                 conflicts_detected += 1
                                 backup_path = final_path.with_suffix(final_path.suffix + '.backup')
                                 if backup_path.exists():
@@ -23293,7 +23519,13 @@ class AutoSyncManager:
                             device_id = self.settings.get('Device', 'device_id', '') or None
 
                             fallback_url = latest_state.get('download_path')
-                            if self.romm_client.download_save_by_id(state_id, 'states', temp_path, device_id, fallback_url=fallback_url):
+                            if managed:
+                                ready = receive('states', latest_state, final_path)
+                                temp_path = final_path
+                            else:
+                                ready = self.romm_client.download_save_by_id(
+                                    state_id, 'states', temp_path, device_id, fallback_url=fallback_url)
+                            if ready:
                                 try:
                                     if temp_path != final_path:
                                         temp_path.rename(final_path)

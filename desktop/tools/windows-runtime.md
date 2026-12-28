@@ -30,6 +30,32 @@ restores two saves on a disposable sparse NTFS image. It requires no ROMs,
 accounts or running RomM server. A hosted Windows runner has build tools installed,
 so a clean Windows 11 installation remains a separate release check.
 
+## RetroBat save paths
+
+Select the RetroArch executable under `RetroBat/emulators` or
+`RetroBat/system/emulators`. The installation must contain `retrobat.exe`.
+Ludo resolves the saves and BIOS roots from `emulationstation/emulatorLauncher.cfg`
+at launch and sync time. A disconnected configured drive stops the affected
+operation. Reconnect the drive before retrying.
+
+Ludo uses the system and game settings from `es_settings.cfg`, installed cores
+and the state directories in `es_savestates.cfg`. A pinned Ludo core takes
+priority. For example, a Game Boy save can live in `saves/gb` and its state
+in `saves/gb/libretro.mgba`. A GBA game with the same name keeps a separate
+copy in `saves/gba`. The last game to rewrite `retroarch.cfg` cannot choose
+the next game's destination.
+
+Cemu, Ryujinx, Eden, PCSX2, ARMSX2, RPCS3 and Xenia keep their own storage
+rules. Use RetroBat once to initialize portable profiles and check any reported
+folder mismatch before syncing. PPSSPP, xemu and Vita3K use existing save
+readers. shadPS4 has path discovery only. Ludo never treats an entire disk
+image, shared memory card or NAND as a single game's save.
+
+The embedded runtime suite runs `test_windows_retrobat.py` with synthetic
+folders. For device acceptance, use a disposable profile and two same-named
+games on different systems. Alternate launches, change the selected core,
+restore a state, and check that only the expected game's files change.
+
 ## Refresh dependencies
 
 * Use the same Sigil revision, submodules and header as `scripts/build_sigil.sh`.
