@@ -62,3 +62,13 @@ async def test_a_standalone_emulator_asks_for_no_core_files(b):
     gap = {'core': 'PCSX2', 'missing_bios': ['ps2.bin'], 'platform_slug': 'ps2'}
     assert await b._close_bios_gap(GAME, 'PlayStation 2', gap) == (gap, [])
     b._retroarch.add_core_system_files.assert_not_called()
+
+
+def test_the_index_names_files_and_folders_but_no_core_data(b, tmp_path):
+    for name in ('pcsx2/bios/PS2.bin', 'rpcs3/dev_hdd0/game/EBOOT.BIN'):
+        path = tmp_path / 'bios' / name
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b'x')
+    rel, base = b._installed_bios_index()
+    assert rel == {'pcsx2', 'pcsx2/bios', 'pcsx2/bios/ps2.bin', 'rpcs3', 'rpcs3/dev_hdd0'}
+    assert base == {'pcsx2', 'bios', 'ps2.bin', 'rpcs3', 'dev_hdd0'}

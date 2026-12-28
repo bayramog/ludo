@@ -111,6 +111,7 @@ try:
         qr_matrix,
         romm_io_cancellation,
     )
+    from romm_sync_engine.bios_manager import system_entries
     from romm_sync_engine import ps3_games, ps3_link
     from .ps3_add_ons import Ps3AddOns
     from .emulator_updates import WHY, EmulatorUpdates
@@ -14097,12 +14098,10 @@ class LudoBackend:
         if not sysdir:
             return rel, base
         try:
-            for p in sysdir.rglob('*'):
-                try:
-                    rel.add(p.relative_to(sysdir).as_posix().lower())
-                    base.add(p.name.lower())
-                except (OSError, ValueError):
-                    continue
+            root = str(sysdir)
+            for path, _is_dir in system_entries(root):
+                rel.add(os.path.relpath(path, root).lower())
+                base.add(os.path.basename(path).lower())
         except OSError as e:
             logging.debug(f"could not index the BIOS dir: {e}")
         return rel, base
