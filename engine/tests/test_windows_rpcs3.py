@@ -185,6 +185,22 @@ class WindowsRPCS3(unittest.TestCase):
         self.assertIsNone(self.play(game)[0])
         self.assertIsNone(self.play(write(self.root / 'raw.pkg'))[0])
 
+    def test_romm_never_confirms_a_deferred_ps3_restore(self):
+        client = self.m.romm_client = Mock()
+
+        def fetch(save_id, kind, dest, **kwargs):
+            self.assertIsNone(kwargs['device_id'])
+            dest.write_bytes(unit(GAME + '-A/DATA'))
+            write(self.local, b'played again')
+            return True
+
+        client.download_save_by_id.side_effect = fetch
+        op = {'rom_id': 7, 'save_id': 51, 'file_name': 'autosave.zip'}
+        self.assertFalse(self.m._restore_folder_save(op, 'device', 'session'))
+        client.download_save_by_id.assert_called_once()
+        client.confirm_save_downloaded.assert_not_called()
+        self.assertEqual(self.local.read_bytes(), b'played again')
+
     def test_late_start_changed_user_disk_and_progress_defer(self):
         def during(action):
             def fetch(op, staged, *args):

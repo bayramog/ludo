@@ -10588,6 +10588,9 @@ class RetroArchInterface:
         if spec.get('resolve_rom') == 'wiiu':
             rom_path, grant_root = resolve_wiiu_rom(rom_path)
         elif spec.get('resolve_rom') == 'xbox360':
+            if IS_WINDOWS:
+                from . import windows_xenia
+                return windows_xenia.launch(executable, rom_path, self.settings)
             rom_path = Path(xenia.resolve_rom(rom_path) or rom_path).absolute()
             grant_root = rom_path.parent
         args = [a.replace('{rom}', str(rom_path)) for a in spec['args']]
@@ -10802,7 +10805,7 @@ class RetroArchInterface:
                         rom_path, key, STANDALONE_EMULATORS[key],
                         standalone['executable']), None
                 except (OSError, ValueError) as exc:
-                    if not IS_WINDOWS or (key != 'cemu' and key not in switch_emulators.KEYS):
+                    if not IS_WINDOWS or (key not in ('cemu', 'xenia') and key not in switch_emulators.KEYS):
                         raise
                     return None, str(exc)
 
@@ -18474,6 +18477,9 @@ class AutoSyncManager:
         units = []
         games = [g for g in (self.get_games() or [])
                  if g.get('is_downloaded') and _platform_of(g) == 'xbox360']
+        if IS_WINDOWS:
+            from . import windows_xenia
+            return windows_xenia.units(self, games)
         base = self._xenia_data_dir() if games else None
         if base is None or xenia.is_running():
             return units
@@ -18486,8 +18492,11 @@ class AutoSyncManager:
                               lambda d, s=saves, t=title: xenia.pack(s, t, d), [saves]))
         return units
 
-    def _restore_xbox360_save(self, rom_id, staged, backups):
+    def _restore_xbox360_save(self, rom_id, staged, backups, before=None):
         """Write a server save into Xenia's folder; what was restored."""
+        if IS_WINDOWS:
+            from . import windows_xenia
+            return windows_xenia.restore(self, rom_id, staged, backups, before)
         title = self._xbox360_title(rom_id)
         if not title:
             raise ValueError('no title id for it')
@@ -18871,25 +18880,45 @@ class AutoSyncManager:
             self.log("ℹ️ Save-sync: Vita3K is running; the save will restore "
                      "once it is closed.")
             return False
-        if platform == 'xbox360' and xenia.is_running():
+        xbox360_before = None
+        if platform == 'xbox360' and IS_WINDOWS:
+            from . import windows_xenia
+            try:
+                xbox360_before = windows_xenia.snapshot(self, rom_id)
+            except (OSError, ValueError) as exc:
+                self.log(f"Save-sync: Xbox 360 restore deferred: {exc}")
+                return False
+        elif platform == 'xbox360' and xenia.is_running():
             self.log("ℹ️ Save-sync: Xenia is running; the save will restore "
                      "once it is closed.")
             return False
         file_name = Path(op.get('file_name') or 'save.zip').name
-        staged = cache_dir() / 'incoming_saves' / file_name
-        staged.parent.mkdir(parents=True, exist_ok=True)
-        if not self._stage_save(op, staged, device_id, session_id):
-            return False
+        incoming = cache_dir() / 'incoming_saves'
+        incoming.mkdir(parents=True, exist_ok=True)
+        # A device ID makes the downloader acknowledge immediately. These
+        # Windows restores can still be deferred after a successful download.
+        guarded = IS_WINDOWS and platform in ('ps3', 'xbox360')
+        if guarded:
+            fd, path = tempfile.mkstemp(dir=incoming, suffix='.zip')
+            os.close(fd)
+            staged = Path(path)
+        else:
+            staged = incoming / file_name
         backups = cache_dir() / 'save_backups'
         try:
+            if not self._stage_save(op, staged, None if guarded else device_id, session_id):
+                return False
             if not _zipfile.is_zipfile(staged):
                 raise ValueError('not a zip')
+            confirm = guarded and device_id and op.get('save_id') and op.get('_data') is None
+            if confirm:
+                pack_hash = RomMClient.compute_content_hash(staged)
             if platform == 'ps3':
                 what = self._restore_ps3_save(rom_id, staged.read_bytes(), backups, ps3_before)
             elif platform == 'psvita':
                 what = self._restore_vita_save(rom_id, staged.read_bytes(), backups)
             elif platform == 'xbox360':
-                what = self._restore_xbox360_save(rom_id, staged, backups)
+                what = self._restore_xbox360_save(rom_id, staged, backups, xbox360_before)
             elif platform == 'xbox':
                 what = self._restore_xbox_save(rom_id, staged.read_bytes(), backups)
             elif platform == 'psp':
@@ -18928,6 +18957,9 @@ class AutoSyncManager:
             return False
         finally:
             staged.unlink(missing_ok=True)
+        if confirm:
+            self.romm_client.confirm_save_downloaded(
+                op['save_id'], 'saves', device_id, content_hash=pack_hash)
         self.log(f"✅ Restored {what}")
         return True
 

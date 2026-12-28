@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import stat
 
+from .windows_emulators import checked
 from . import (folder_saves, profiles, ps3_games, rpcs3_common, sigil_saves,
                switch_emulators, windows_retrobat)
 
@@ -111,22 +112,6 @@ def _vfs(root):
 
     return drive('dev_hdd0'), drive('dev_flash')
 
-
-def checked(root, *parts):
-    """Reject junctions, symlinks and shared files below a resolved drive."""
-    path = root
-    for part in parts:
-        path = path / part
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            continue
-        if (stat.S_ISLNK(info.st_mode)
-                or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-                or (not stat.S_ISDIR(info.st_mode) and
-                    (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1))):
-            raise ValueError(f'Unsafe RPCS3 path: {path}')
-    return path
 
 
 def _player(root, drive, settings):

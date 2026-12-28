@@ -75,6 +75,33 @@ the selected user, a moved drive, offline USB, and a RomM restore while
 RPCS3 is open and after closing it. Verify a second profile and a different
 title remain untouched.
 
+### Xbox 360 on Windows
+
+Select a Xenia Canary executable. Current Windows Canary defaults to the
+executable directory. Ludo also recognizes an existing Documents/Xenia
+installation when there is no local configuration, content or portable
+marker. An explicit data directory selects the folder containing
+`xenia-canary.config.toml`. The Storage section's `storage_root` must be
+absolute when set. A relative `content_root` is based on that storage root.
+Ludo passes absolute paths to the selected build and leaves the TOML intact.
+
+For RetroBat, start the game there once to initialize portable storage.
+Ludo checks the generated content root against the configured RetroBat
+saves directory and uses the game's player-one setting when present.
+Otherwise the first signed-in slot wins. A single existing account can
+sign in automatically. When several accounts are present, choose one in
+Canary. For multiple Ludo profiles, set each profile's `[Emulators]`
+`xenia_xuid` to its existing 16-digit hexadecimal account ID.
+
+Use a disposable player and an owned Xbox 360 game for device acceptance.
+Check the disc, extracted default.xex and supported game package paths.
+Make progress, close Canary, then restore from RomM on a second Windows
+installation using the same account. Reopen the save there, advance and
+repeat in reverse. Check the displayed save name and progress, plus the
+other account, other game and shared DLC. During a second download,
+start Canary or disconnect the drive and verify no restore is confirmed.
+The runtime runs `test_windows_xenia.py` with synthetic saves and packages.
+
 ### RetroBat device checks
 
 The embedded runtime suite runs `test_windows_retrobat.py` with synthetic

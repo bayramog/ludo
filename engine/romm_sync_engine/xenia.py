@@ -138,10 +138,8 @@ def _setting(base, name):
 
 def content_dir(base):
     if os.name == 'nt':
-        from . import windows_retrobat
-        folder = windows_retrobat.storage('xenia', Path(base) / 'xenia_canary.exe')
-        if folder:
-            return folder
+        from . import windows_xenia
+        return windows_xenia.content_dir(Path(base))
     custom = _setting(base, 'content_root')
     return Path(custom) if custom else Path(base) / 'content'
 
@@ -167,7 +165,10 @@ def signed_in(base):
 
 
 def profile(base):
-    """The profile games are played with here, or None before one is made."""
+    """The player for this installation, if known."""
+    if os.name == 'nt':
+        from . import windows_xenia
+        return windows_xenia.player(Path(base)) or None
     known = profiles(base)
     chosen = signed_in(base)
     return chosen if chosen in known else (known[0] if known else None)
@@ -247,7 +248,7 @@ def pack(saves, title, destination):
     return out
 
 
-def _read(zip_path, title):
+def _read(zip_path, title, *, profile=None):
     """({path below 00000001: bytes}, {save: header}) from a server zip.
 
     Argosy's shape and Ludo's, Sigil's ("<title id>/00000001/..."), and Xenia's
@@ -257,12 +258,19 @@ def _read(zip_path, title):
     with zipfile.ZipFile(zip_path) as z:
         if z.comment.startswith(_COMMENT):
             try:
-                kept = zlib.decompress(z.comment[len(_COMMENT):])
-            except zlib.error:
+                decoder = zlib.decompressobj()
+                kept = decoder.decompress(z.comment[len(_COMMENT):], 8 << 20)
+                if not decoder.eof or len(kept) % _HEADER_SIZE:
+                    raise zlib.error('incomplete Xbox 360 header comment')
+            except zlib.error as exc:
+                if profile:
+                    raise ValueError('Damaged Xbox 360 header metadata.') from exc
                 kept = b''
             for i in range(0, len(kept) - _HEADER_SIZE + 1, _HEADER_SIZE):
                 raw = kept[i:i + _HEADER_SIZE]
                 name = raw[0x108:0x132].rstrip(b'\0').decode('utf-8', 'replace')
+                if profile and name in headers:
+                    raise ValueError('Duplicate Xbox 360 header.')
                 headers[name] = raw
         owner = None
         for info in z.infolist():
@@ -273,9 +281,11 @@ def _read(zip_path, title):
                 raise ValueError(f'{info.filename}: not a path in a save')
             if parts[0] == 'content':
                 parts = parts[1:]
-            if parts and _XUID.match(parts[0]):
+            if parts and _XUID.fullmatch(parts[0].upper()):
                 if parts[0] == _SHARED or len(parts) < 3 or parts[1].upper() != title:
                     continue
+                if profile and parts[0].upper() != profile.upper():
+                    raise ValueError('Xbox 360 save belongs to another player.')
                 owner = owner or parts[0]
                 if parts[0] != owner:
                     continue
@@ -285,9 +295,15 @@ def _read(zip_path, title):
                     raise ValueError(f'the save is for another game ({parts[0]})')
                 parts = parts[1:]
             if len(parts) > 1 and parts[0] == SAVES:
-                files['/'.join(parts[1:])] = z.read(info)
+                rel = '/'.join(parts[1:])
+                if profile and rel in files:
+                    raise ValueError('Duplicate Xbox 360 save file.')
+                files[rel] = z.read(info)
             elif parts[:2] == ['Headers', SAVES] and len(parts) == 3:
-                headers[parts[2].removesuffix('.header')] = z.read(info)
+                name = parts[2].removesuffix('.header')
+                if profile and (name in headers or name == parts[2]):
+                    raise ValueError('Duplicate or invalid Xbox 360 header.')
+                headers[name] = z.read(info)
     if not files:
         raise ValueError('no Xbox 360 save in it')
     return files, headers
@@ -337,5 +353,8 @@ def restore(zip_path, saves, title, backup_dir=None):
 
 def is_running():
     """Is Xenia running?"""
+    if os.name == 'nt':
+        from . import windows_emulators
+        return bool(windows_emulators.pids('xenia'))
     from . import emulator_saves
     return bool(emulator_saves._pids_named('xenia'))

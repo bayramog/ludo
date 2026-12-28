@@ -5,6 +5,7 @@ Never start a binary to identify it, search the working directory or walk
 arbitrary trees during automatic discovery. Deeper searches are opt-in.
 """
 import os
+import stat
 from functools import lru_cache
 from itertools import islice
 from pathlib import Path
@@ -26,6 +27,23 @@ def specs():
     return {**STANDALONE_EMULATORS, **OPTIONAL_STANDALONE_EMULATORS,
             **{key: {'name': name, 'binaries': binaries}
                for key, (name, binaries) in READERS.items()}}
+
+
+def checked(root, *parts):
+    """Reject junctions, symlinks and shared files below a resolved drive."""
+    path = root
+    for part in parts:
+        path = path / part
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if (stat.S_ISLNK(info.st_mode)
+                or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or (not stat.S_ISDIR(info.st_mode) and
+                    (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1))):
+            raise ValueError(f'Unsafe emulator path: {path}')
+    return path
 
 
 def validate_executable(value):
@@ -157,7 +175,7 @@ def executable(key, spec, settings=None, *, automatic=False):
         except (OSError, ValueError):
             # A detached portable console may have its own user and saves.
             # Keep the pin until the drive returns or the user chooses again.
-            if key in ('cemu', 'pcsx2', 'armsx2', 'rpcs3') or key in switch_emulators.KEYS:
+            if key in ('cemu', 'pcsx2', 'armsx2', 'rpcs3', 'xenia') or key in switch_emulators.KEYS:
                 return ''
     first = ''
     for exe in candidates(key, spec):
@@ -172,6 +190,9 @@ def data_dir(key, exe, settings=None):
     if exe and key in ('pcsx2', 'armsx2'):
         from . import windows_pcsx2
         return windows_pcsx2.data_root(exe, key, settings)[0]
+    if exe and key == 'xenia':
+        from . import windows_xenia
+        return windows_xenia.config_dir(Path(exe), settings)
     if exe and key == 'rpcs3':
         from . import windows_rpcs3
         return windows_rpcs3.root_dir(exe, settings)
@@ -192,11 +213,7 @@ def data_dir(key, exe, settings=None):
 
         if key in READERS and windows_retrobat.installation(exe):
             return beside
-        if key == 'xenia':
-            if (beside / 'portable.txt').is_file():
-                return beside
-            if windows_retrobat.installation(exe):
-                raise ValueError('Start Xenia in RetroBat first to initialize its portable profile.')
+
         if key in ('ryujinx', 'cemu') and (beside / 'portable').is_dir():
             return beside / 'portable'
         if key == 'eden' and (beside / 'user').is_dir():
@@ -225,6 +242,8 @@ def pids(key, settings=None):
         selected = switch_emulators.setting(f'{key}_path', settings)
         spec = specs()[key]
     names = {f'{stem}.exe'.casefold() for stem in spec['binaries']}
+    if key == 'xenia':
+        names.update({'xenia.exe', 'xenia_canary_mousehook.exe', 'xenia_canary_netplay.exe'})
     pinned = PureWindowsPath(selected) if selected else None
     result = []
     for proc in psutil.process_iter(['pid', 'name', 'exe']):
@@ -232,7 +251,7 @@ def pids(key, settings=None):
         name = (info['name'] or '').casefold()
         path = info['exe']
         if (name in names or (pinned and path and PureWindowsPath(path) == pinned)
-                or (key == 'rpcs3' and pinned and not path and name == pinned.name.casefold())):
+                or (key in ('rpcs3', 'xenia') and pinned and not path and name == pinned.name.casefold())):
             result.append(info['pid'])
     return result
 
@@ -249,7 +268,7 @@ def status(settings):
             from . import windows_pcsx2
             windows_pcsx2.status(rows[-1], settings)
             continue
-        if key == 'rpcs3' and not exe:
+        if key in ('rpcs3', 'xenia') and not exe:
             if rows[-1]['custom_path']:
                 rows[-1]['path_error'] = True
             continue
@@ -261,7 +280,12 @@ def status(settings):
                 inst = windows_rpcs3.installation(exe, settings)
                 rows[-1].update(save_directory=str(inst.drive), user=inst.user,
                                 firmware_directory=str(inst.flash))
-            elif exe and not rows[-1]['custom_data_directory'] and key in (*READERS, 'xenia'):
+            elif exe and key == 'xenia':
+                from . import windows_xenia
+                inst = windows_xenia.installation(exe, settings)
+                rows[-1].update(save_directory=str(inst.content), user=inst.profile,
+                                storage_directory=str(inst.storage))
+            elif exe and not rows[-1]['custom_data_directory'] and key in READERS:
                 folder = windows_retrobat.storage(key, exe)
                 if folder:
                     rows[-1]['save_directory'] = str(folder)
