@@ -117,6 +117,15 @@ def main():
     assert all(Path(p).resolve().is_relative_to(PYTHON.parent) for p in sys.path), sys.path
     with tempfile.TemporaryDirectory(prefix="Ludo İzmir 東京 ") as tmp:
         root = Path(tmp)
+        # Preserve a second runner-owned temp volume before isolating the
+        # embedded backend. Local runs can opt in with the same variable.
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            for candidate in (Path(os.environ.get("RUNNER_TEMP", "")),
+                              Path(os.environ.get("LOCALAPPDATA", "")) / "Temp"):
+                if (candidate.is_absolute() and candidate.is_dir()
+                        and candidate.resolve().drive.lower() != root.resolve().drive.lower()):
+                    os.environ["LUDO_PS2_TEST_SECOND_TEMP"] = str(candidate)
+                    break
         os.environ["PATH"] = str(Path(os.environ["SystemRoot"]) / "System32")
         # Windows treats Ludo and ludo as the same path. Keep the library
         # (under USERPROFILE) separate from the backend's local machine state.

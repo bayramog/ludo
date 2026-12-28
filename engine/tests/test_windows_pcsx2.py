@@ -298,6 +298,144 @@ class WindowsPCSX2(unittest.TestCase):
         m.romm_client.confirm_save_downloaded.assert_not_called()
         self.assertFalse(self.card.exists())
 
+    def test_change_after_download_check_does_not_replace_new_progress(self):
+        from romm_sync_engine import windows_pcsx2 as win
+        self.card.parent.mkdir(parents=True)
+        ps2_memcard.restore_zip(str(self.card), save_zip(), 'SCUS-97490')
+        m = self.manager(save_zip(b'remote'))
+        op = {'rom_id': 7, 'save_id': 8, 'file_name': 'Game.zip'}
+        replace = win.replace_card
+
+        def save_just_before_staging(*args, **kwargs):
+            ps2_memcard.restore_zip(str(self.card), save_zip(b'new local'), 'SCUS-97490')
+            return replace(*args, **kwargs)
+
+        with patch.object(win, 'replace_card', save_just_before_staging):
+            self.assertFalse(m._restore_ps2_save(op, 'device', None))
+        self.assertEqual(ps2_memcard.save_contents(self.card.read_bytes()),
+                         ps2_memcard.save_contents(save_zip(b'new local')))
+        m.romm_client.confirm_save_downloaded.assert_not_called()
+        m._record_synced.assert_not_called()
+
+    def test_locked_card_preserves_previous_backup(self):
+        self.card.parent.mkdir(parents=True)
+        ps2_memcard.restore_zip(str(self.card), save_zip(), 'SCUS-97490')
+        old = self.card.read_bytes()
+        backup = write(Path(str(self.card) + '.backup'), b'previous backup')
+        m = self.manager(save_zip(b'remote'))
+        op = {'rom_id': 7, 'save_id': 8, 'file_name': 'Game.zip'}
+        replace = os.replace
+
+        def locked(src, dest):
+            if Path(dest) == self.card:
+                raise PermissionError('locked')
+            return replace(src, dest)
+
+        with patch.object(os, 'replace', locked):
+            self.assertFalse(m._restore_ps2_save(op, 'device', None))
+        self.assertEqual(self.card.read_bytes(), old)
+        self.assertEqual(backup.read_bytes(), b'previous backup')
+        m.romm_client.confirm_save_downloaded.assert_not_called()
+        m._record_synced.assert_not_called()
+
+    def test_locked_backup_keeps_both_previous_copies(self):
+        self.card.parent.mkdir(parents=True)
+        ps2_memcard.restore_zip(str(self.card), save_zip(), 'SCUS-97490')
+        old = self.card.read_bytes()
+        backup = write(Path(str(self.card) + '.backup'), b'previous backup')
+        m = self.manager(save_zip(b'remote'))
+        op = {'rom_id': 7, 'save_id': 8, 'file_name': 'Game.zip'}
+        replace = os.replace
+
+        def locked(src, dest):
+            if Path(dest) == backup:
+                raise PermissionError('locked')
+            return replace(src, dest)
+
+        with patch.object(os, 'replace', locked):
+            self.assertTrue(m._restore_ps2_save(op, 'device', None))
+        self.assertEqual(backup.read_bytes(), b'previous backup')
+        recovery, = self.card.parent.glob('.ludo-*.backup')
+        self.assertEqual(recovery.read_bytes(), old)
+        self.assertIn(str(recovery), m.log.call_args.args[0])
+        self.assertEqual(ps2_memcard.save_contents(self.card.read_bytes()),
+                         ps2_memcard.save_contents(save_zip(b'remote')))
+        m.romm_client.confirm_save_downloaded.assert_called_once()
+
+    def check_separate_saves(self, other):
+        from romm_sync_engine import windows_pcsx2 as win
+        self.saves = other / 'Saves 東京'
+        self.card = self.saves / 'ps2/Game.ps2'
+        self.ra.save_dirs['saves'] = self.saves
+        states = self.saves / 'States'
+        sentinel = write(states / 'Game.00.p2s', b'preserve')
+        self.ini.write_text(self.ini.read_text().replace('Savestates = State',
+                            f'Savestates = {states}'), encoding='utf-8')
+        original = self.ini.read_bytes()
+        _, folders, _, _ = win.configuration(self.exe, 'pcsx2', self.settings)
+        self.assertEqual(folders['Savestates'], states)
+        cmd, error = self.play()
+        self.assertIsNone(error)
+        cfg = Path(cmd[cmd.index('-gamecfg') + 1]).read_text(encoding='utf-8')
+        slot = next(v for _, k, v, _ in pcsx2._ini_lines(cfg) if k == 'slot1_filename')
+        self.assertFalse(Path(slot).is_absolute())
+        mounted = folders['MemoryCards'] / slot
+        self.assertTrue(mounted.samefile(self.card))
+        if self.card.drive != self.root.drive:
+            self.assertTrue(mounted.parent.name.startswith('.ludo-'))
+        m = self.manager(save_zip(b'remote'))
+        op = {'rom_id': 7, 'save_id': 8, 'file_name': 'Game.zip'}
+        self.assertTrue(m._restore_ps2_save(op, 'device', None))
+        m.romm_client.confirm_save_downloaded.assert_called_once()
+        self.assertTrue(mounted.samefile(self.card))
+        self.assertEqual(ps2_memcard.save_contents(mounted.read_bytes()),
+                         ps2_memcard.save_contents(save_zip(b'remote')))
+        self.assertEqual(self.ra._pcee2_card_home(self.rom, 'pcsx2'), self.card)
+        self.assertEqual(self.ini.read_bytes(), original)
+        self.assertEqual(sentinel.read_bytes(), b'preserve')
+        self.assertEqual(self.shared.read_bytes(), b'family')
+
+    def test_nested_states_and_separate_portable_saves(self):
+        self.check_separate_saves(self.root / 'Other Folder')
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows volumes')
+    def test_card_restore_across_windows_volumes(self):
+        # Explicit test root only. Never probe drives or write to a drive root.
+        second = os.environ.get('LUDO_PS2_TEST_SECOND_TEMP')
+        if not second:
+            self.skipTest('No second Windows temp volume available')
+        with tempfile.TemporaryDirectory(dir=second) as tmp:
+            other = Path(tmp).resolve()
+            self.assertNotEqual(self.root.resolve().drive.lower(), other.drive.lower())
+            self.assertNotEqual(self.root.stat().st_dev, other.stat().st_dev)
+            self.check_separate_saves(other)
+            print(f'PS2 card restore verified across volumes {self.root.drive} and {other.drive}')
+
+    def test_retrobat_last_system_cannot_receive_ps2_progress(self):
+        base = self.root / 'RetroBat'
+        write(base / 'retrobat.exe')
+        ra = base / 'emulators/retroarch'
+        self.ra.retroarch_executable = str(write(ra / 'retroarch.exe'))
+        wrong = base / 'saves/gba'
+        cfg = write(ra / 'retroarch.cfg',
+                    (f'savefile_directory = "{wrong}"\n'
+                     'game_specific_options = "false"\n').encode('utf-8'))
+        previous = cfg.read_bytes()
+        self.ra.save_dirs['saves'] = wrong
+        cmd, error = self.play()
+        self.assertIsNone(cmd)
+        self.assertIn('RetroBat', error)
+        m = self.manager(save_zip())
+        op = {'rom_id': 7, 'save_id': 8, 'file_name': 'Game.zip'}
+        self.assertFalse(m._restore_ps2_save(op, 'device', None))
+        m.romm_client.download_save_by_id.assert_not_called()
+        self.assertFalse(wrong.exists())
+        self.assertEqual(cfg.read_bytes(), previous)
+        # A dedicated folder overrides the last platform's generated value.
+        self.ra.save_dirs['saves'] = self.saves
+        self.assertIsNone(self.play()[1])
+        self.assertEqual(cfg.read_bytes(), previous)
+
     def test_restore_zip_then_raw_card_and_retry_locked_replace(self):
         op = {'rom_id': 7, 'save_id': 8, 'file_name': 'a.zip'}
         m = self.manager(save_zip())

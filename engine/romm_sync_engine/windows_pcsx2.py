@@ -99,9 +99,28 @@ def check_card(card, memory=None, text=''):
     return card
 
 
+def check_retrobat_folder(ra, card):
+    """RetroBat rewrites retroarch.cfg for the last system it launched."""
+    executable = getattr(ra, 'retroarch_executable', None)
+    if not executable:
+        return
+    emulators = Path(executable).parent.parent
+    root = emulators.parent
+    if emulators.name.casefold() != 'emulators' or not (root / 'retrobat.exe').is_file():
+        return
+    configured = ra.get_retroarch_config_setting('savefile_directory', '')
+    if not configured:
+        return
+    folder = Path(configured)
+    if (folder.parent == root / 'saves' and folder.name.casefold() != 'ps2'
+            and folder in card.parents):
+        raise ValueError('RetroBat has selected another system. Choose a separate PS2 save folder.')
+
+
 def managed_card(ra, card):
     """Check active standalone slots for core launches and restores too."""
     settings = getattr(ra, 'settings', None)
+    check_retrobat_folder(ra, card)
     check_card(card)
     for key, spec in pcsx2.specs().items():
         exe = windows_emulators.executable(key, spec, settings)
@@ -187,6 +206,7 @@ def launcher(ra, rom, executable, platform_name, slug, key, regions=None):
     card = ra._pcee2_card_home(rom, core)
     if not card:
         raise ValueError('Choose a PS2 save folder.')
+    check_retrobat_folder(ra, card)
     memory = folders['MemoryCards']
     check_card(card, memory, text)
     bios = folders['Bios']
@@ -300,31 +320,50 @@ def private_image(path):
     return serial
 
 
-def replace_card(manager, target, populate, suffix='.backup'):
+def replace_card(manager, target, populate, suffix='.backup', *, expected=None):
     """Prepare and validate in the destination volume, then replace once."""
     managed_card(manager.retroarch, target)
     if manager._ps2_card_in_use():
         raise ValueError('The PS2 card is in use.')
-    target.parent.mkdir(parents=True, exist_ok=True)
     before = snapshot(target)
+    if expected is not None and before != expected:
+        raise ValueError('The PS2 card changed before staging.')
+    if before[0] not in (target, target.parent):
+        target.parent.mkdir(parents=True, exist_ok=True)
+        before = snapshot(target)
+        if before[0] != target.parent:
+            raise ValueError('The PS2 card appeared before staging.')
     with tempfile.TemporaryDirectory(prefix='.ludo-', dir=target.parent) as temp:
         staged = Path(temp) / target.name
-        backup = Path(temp) / 'original'
-        original = None
-        if target.is_file():
-            original = private_image(target)
-            shutil.copy2(target, backup)
-            shutil.copyfile(backup, staged)
-        populate(staged)
-        incoming = private_image(staged)
-        if original and (not incoming or not ps2_memcard.folder_matches(incoming, original)):
-            raise ValueError('This memory card belongs to another game.')
-        managed_card(manager.retroarch, target)
-        if manager._ps2_card_in_use() or snapshot(target) != before:
-            raise ValueError('The PS2 card changed or is now in use.')
-        if backup.exists():
-            os.replace(backup, str(target) + suffix)
-        os.replace(staged, target)
+        # Keep the prior backup intact until Windows accepts the card swap.
+        # A locked backup must not discard the last local copy on cleanup.
+        backup = None
+        try:
+            original = None
+            if before[0] == target:
+                original = private_image(target)
+                with tempfile.NamedTemporaryFile(dir=target.parent, prefix='.ludo-',
+                                                 suffix=suffix, delete=False) as f:
+                    backup = Path(f.name)
+                shutil.copy2(target, backup)
+                shutil.copyfile(backup, staged)
+            populate(staged)
+            incoming = private_image(staged)
+            if original and (not incoming or not ps2_memcard.folder_matches(incoming, original)):
+                raise ValueError('This memory card belongs to another game.')
+            managed_card(manager.retroarch, target)
+            if manager._ps2_card_in_use() or snapshot(target) != before:
+                raise ValueError('The PS2 card changed or is now in use.')
+            os.replace(staged, target)
+        except Exception:
+            if backup is not None:
+                backup.unlink(missing_ok=True)
+            raise
+        if backup is not None:
+            try:
+                os.replace(backup, str(target) + suffix)
+            except OSError as exc:
+                manager.log(f'PS2 card restored. Local backup kept at {backup}: {exc}')
 
 
 def restore(manager, op, target, device_id, session_id, *, whole):
@@ -342,14 +381,17 @@ def restore(manager, op, target, device_id, session_id, *, whole):
         if current != target or manager._ps2_card_in_use() or snapshot(target) != before:
             raise ValueError('The PS2 card changed during download.')
         if whole:
-            replace_card(manager, target, lambda staged: shutil.copyfile(incoming, staged))
+            replace_card(manager, target, lambda staged: shutil.copyfile(incoming, staged),
+                         expected=before)
         else:
             data = incoming.read_bytes()
             ids = ps2_memcard.zip_save_ids(data)
             if len(ids) != 1:
                 raise ValueError('Expected a single PS2 game save.')
             serial = ids.pop()
-            replace_card(manager, target, lambda staged: ps2_memcard.restore_zip(str(staged), data, serial))
+            replace_card(manager, target,
+                         lambda staged: ps2_memcard.restore_zip(str(staged), data, serial),
+                         expected=before)
         if device_id:
             manager.romm_client.confirm_save_downloaded(
                 op.get('save_id'), 'saves', device_id, content_hash=digest)
