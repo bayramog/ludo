@@ -146,7 +146,8 @@ def _members(archive):
     for item in archive.infolist():
         name = item.filename.rstrip('/')
         parts = name.split('/')
-        if (any(not p or p.endswith((' ', '.')) or _RESERVED.fullmatch(p.split('.')[0])
+        if (item.orig_filename != item.filename
+                or any(not p or p.endswith((' ', '.')) or _RESERVED.fullmatch(p.split('.')[0])
                 for p in parts) or any(c in name for c in '\\:<>|?*"')
                 or name.casefold() in seen or stat.S_ISLNK(item.external_attr >> 16)
                 or item.flag_bits & 1):

@@ -308,9 +308,15 @@ class VitaWindows(unittest.TestCase):
 
     def test_foreign_and_malformed_archives_are_rejected(self):
         for extra in (OTHER + '/SYS.bin', GAME + '/../escape', GAME + '/a:ads',
-                      GAME + '/dir\\x', GAME + '/NUL', GAME + '/sys.BIN'):
-            with patch.object(sigil, 'restore') as restore:
-                self.assertFalse(self.restore(archive({GAME + '/SYS.bin': b'new', extra: b'x'})))
+                      GAME + '/dir!x', GAME + '/NUL', GAME + '/sys.BIN'):
+            # Windows normalizes backslashes when writing a ZipInfo. Put one
+            # in both raw headers only after the archive has been serialized.
+            data = archive({GAME + '/SYS.bin': b'new', extra: b'x'})
+            if extra.endswith('/dir!x'):
+                self.assertEqual(data.count(b'/dir!x'), 2)
+                data = data.replace(b'/dir!x', b'/dir\\x')
+            with self.subTest(extra=extra), patch.object(sigil, 'restore') as restore:
+                self.assertFalse(self.restore(data))
                 restore.assert_not_called()
         self.assertEqual(self.save.read_bytes(), b'old')
 
