@@ -3,7 +3,7 @@ import { applyAppImageUpdate, getPlayTime, setMostPlayedHome, checkForUpdate, cl
 import { cachedRegionOrder, loadRegionOrder } from "../regionOrder";
 import { LOCALES, detectedLocale, getLocaleSetting, t, tLanguage, tMsg } from "../i18n";
 import { EMOJI_FONT } from "../tiles";
-import { GameActionButton, UpdateActionBtn, V2Button, V2Segment, V2SettingsRow, V2SettingsSection, V2Switch, _gameLabel, V2CardRow, RSwitchTrack} from "../kit";
+import { GameActionButton, spokenPct, UpdateActionBtn, V2Button, V2Segment, V2SettingsRow, V2SettingsSection, V2Switch, _gameLabel, V2CardRow, RSwitchTrack} from "../kit";
 import { V2, fmtAgo, fmtBytes, fmtPlayTime } from "../theme";
 import { FaGlobe, FaBell, FaLanguage, FaBookmark, FaBug, FaCameraRetro, FaCheck, FaCheckCircle, FaChevronDown, FaChevronLeft, FaChevronRight, FaClock, FaCloudUploadAlt, FaDownload, FaExternalLinkAlt, FaGithub, FaHistory, FaLayerGroup, FaMicrochip, FaPlay, FaRedo, FaRegWindowMaximize, FaStopwatch, FaSync, FaTimes, FaTimesCircle, FaTrash, FaUndo, FaWifi, FaExclamationTriangle, FaSave, FaUser} from "react-icons/fa";
 import { Focusable, Navigation, host } from "@ludo/host";
@@ -1551,6 +1551,7 @@ export function SettingsPage() {
                 : updateInfo?.restartRequired ? t('updates.restartToFinish')
                   : updateInfo?.available ? t('updates.installVersion', { version: updateInfo.latest })
                     : t('updates.checkForUpdates')}
+            spoken={updating ? (updatePhase ?? `${t('port.installing')}${installPct != null ? ` ${spokenPct(installPct)}%` : ''}`) : undefined}
             icon={updateInfo?.restartRequired ? <FaSync size={13} />
               : updateInfo?.available && !updating ? <FaDownload size={13} />
                 : <FaSync size={13} />}

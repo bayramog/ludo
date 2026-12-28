@@ -528,14 +528,20 @@ export function useHoldPress(onHold: (() => void) | undefined, onTap: () => void
   };
 }
 
+// A percentage in steps of 25. A screen reader reads a focused control again each
+// time its name changes, so a name can't carry the live number.
+export const spokenPct = (pct: number) => Math.floor(pct / 25) * 25;
+
 // `danger` is a filled-danger pill for the delete-confirm step. Pill radius
 // throughout; controller focus paints a brand ring + slight scale.
-export function GameActionButton({ icon, label, name, onClick, variant = 'surface', accent, disabled, progress, progressColor,
+export function GameActionButton({ icon, label, name, spoken, onClick, variant = 'surface', accent, disabled, progress, progressColor,
   onOptionsButton, optionsHint, focusRef, onFocused, onBlurred, onHold, okHint, collapse, expand, height = 44, startFocused }:
   {
     icon: any; label?: string; onClick: () => void;
     // What an icon-only button does, for screen readers (else okHint is used).
     name?: string;
+    // Said instead of a label that counts up.
+    spoken?: string;
     variant?: 'emphasized' | 'surface' | 'danger'; accent?: 'danger'; disabled?: boolean;
     progress?: number | null; progressColor?: string; onOptionsButton?: () => void; optionsHint?: boolean;
     focusRef?: React.MutableRefObject<any>;
@@ -636,7 +642,7 @@ export function GameActionButton({ icon, label, name, onClick, variant = 'surfac
   const ring = variant === 'danger' ? V2.dangerRing : dangerSurface ? V2.danger : V2.brand;
   const glow = active ? { boxShadow: `0 0 0 2px ${ring}` } : {};
   return (
-    <Focusable noFocusRing ref={focusRef} aria-label={label || name || okHint}
+    <Focusable noFocusRing ref={focusRef} aria-label={spoken || label || name || okHint}
       onActivate={(e: any) => { if (!hold.onActivate(e)) { if (!disabled) onClick(); } }}
       onClick={() => !disabled && onClick()}
       onButtonDown={hold.onButtonDown} onButtonUp={hold.onButtonUp}
@@ -967,13 +973,13 @@ export function RowActionPill({ label, active, busy }: { label: string; active?:
   );
 }
 
-export function V2SettingsRow({ icon, title, subtitle, onClick, right, danger, disabled, bareIcon }:
-  { icon?: any; title: any; subtitle?: any; onClick?: () => void; right?: any; danger?: boolean; disabled?: boolean; bareIcon?: boolean }) {
+export function V2SettingsRow({ icon, title, subtitle, spoken, onClick, right, danger, disabled, bareIcon }:
+  { icon?: any; title: any; subtitle?: any; spoken?: string; onClick?: () => void; right?: any; danger?: boolean; disabled?: boolean; bareIcon?: boolean }) {
   const { active, highlightHandlers } = useRowHighlight();
   const interactive = !!onClick && !disabled;
   const accent = danger ? V2.danger : V2.brand;
   return (
-    <Focusable noFocusRing {...rowA11y(right, !!onClick)}
+    <Focusable noFocusRing {...rowA11y(right, !!onClick)} {...(spoken ? { 'aria-label': spoken } : {})}
       onActivate={interactive ? onClick : undefined}
       onClick={interactive ? onClick : undefined}
       {...highlightHandlers}
@@ -1148,12 +1154,12 @@ export function V2Segment({ name, options, value, onChange, disabled }:
 // UpdateActionBtn — full-width fixed-height action button whose background
 // fills left→right with the brand color during install (progress lives IN the
 // button, so nothing below it shifts).
-export function UpdateActionBtn({ label, icon, onClick, disabled, primary, progress, busy }:
-  { label: string; icon: any; onClick: () => void; disabled?: boolean; primary?: boolean; progress?: number | null; busy?: boolean }) {
+export function UpdateActionBtn({ label, spoken, icon, onClick, disabled, primary, progress, busy }:
+  { label: string; spoken?: string; icon: any; onClick: () => void; disabled?: boolean; primary?: boolean; progress?: number | null; busy?: boolean }) {
   const [focused, setFocused] = useState(false);
   const filling = progress != null;
   return (
-    <Focusable noFocusRing
+    <Focusable noFocusRing aria-label={spoken || label}
       onActivate={() => !disabled && onClick()}
       onClick={() => !disabled && onClick()}
       onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
@@ -1294,8 +1300,8 @@ export function Shimmer({ style }: { style?: any }) {
 // The same row, but flat: no card of its own, so several can live inside ONE
 // surface separated by hairlines (see FoldersSection). Highlight is drawn inset
 // instead of as a border, which keeps the card's outline unbroken.
-export function V2CardRow({ icon, title, subtitle, onClick, right, danger, disabled, bareIcon, divider, first, last, focusable, autoFocus, focusRef }:
-  { icon?: any; title: any; subtitle?: any; onClick?: () => void; right?: any;
+export function V2CardRow({ icon, title, subtitle, spoken, onClick, right, danger, disabled, bareIcon, divider, first, last, focusable, autoFocus, focusRef }:
+  { icon?: any; title: any; subtitle?: any; spoken?: string; onClick?: () => void; right?: any;
     danger?: boolean; divider?: boolean; first?: boolean; last?: boolean;
     // Greyed out, and still reachable: the pad can read what isn't available.
     disabled?: boolean;
@@ -1320,7 +1326,7 @@ export function V2CardRow({ icon, title, subtitle, onClick, right, danger, disab
   // On what the row holds: a shell takes a dimmed Focusable out of the way.
   const opacity = disabled ? 0.5 : 1;
   return (
-    <Focusable noFocusRing autoFocus={autoFocus} {...rowA11y(right, interactive)} aria-disabled={disabled || undefined} ref={focusRef}
+    <Focusable noFocusRing autoFocus={autoFocus} {...rowA11y(right, interactive)} {...(spoken ? { 'aria-label': spoken } : {})} aria-disabled={disabled || undefined} ref={focusRef}
       onActivate={interactive ? onClick : reachable ? () => {} : undefined}
       onClick={interactive ? onClick : undefined}
       {...highlightHandlers}

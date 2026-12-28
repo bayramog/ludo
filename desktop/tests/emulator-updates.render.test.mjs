@@ -297,6 +297,8 @@ describe("Emulator updates", { skip: SKIP }, () => {
     await answer(r, "emulator_install_state", () => state);
     await row(r, "For PlayStation 3 games").click();
     await row(r, "Installing… 42%").click();
+    assert.equal(await r.page.locator('[aria-label*="Installing… 25%"]').count(), 1,
+      "a screen reader hears it in quarters, not every percent");
     await r.page.getByText("Update all (3)").click();
     await r.settle(300);
     assert.deepEqual([calls, picks], [["rpcs3"], []], "one download at a time");

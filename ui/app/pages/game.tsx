@@ -9,7 +9,7 @@ import { peekDetail, storeDetail } from "../detailcache";
 import { deleteGame, downloadGame, getGameDetail, refreshGameMetadata, getLocalDiscs, getRaEarned, getSaveHistory, getSaveScreenshot, restoreSaveVersion, getLocalSiblings, getRegionOrder, getDefaultVersion, setDefaultVersion, getSwitchAddOns, setSwitchAddOnEnabled, setSwitchDlc, setSwitchUpdate, fetchSwitchAddOn, getGamePlayTime } from "../rpc";
 import { _libRefreshListeners, _switchModsChangedListeners } from "../events";
 import { _forceGamepadFocus, _gpFocusEl, playSteamSound, useAutoFocus } from "../shell";
-import { Bumper, GameActionButton, PlatformIcon, V2Button, V2CardRow, V2SettingsRow, V2Switch, MODAL_SCRIM_INSET, SectionHeading, ToastCover, useRommImage, useArmedPress} from "../kit";
+import { Bumper, GameActionButton, spokenPct, PlatformIcon, V2Button, V2CardRow, V2SettingsRow, V2Switch, MODAL_SCRIM_INSET, SectionHeading, ToastCover, useRommImage, useArmedPress} from "../kit";
 import { _dlSucceeded, _setDlActive, awaitDownload, cancelDownload, claimDownloadStart, downloadBusy, joinDownload, releaseDownloadStart, useDownloadProgress, useIsDownloading, downloadOne} from "../downloads";
 import { maybePromptSwitchFirmware } from "../firmware";
 import { libBack, libNavigate } from "../nav";
@@ -2394,6 +2394,7 @@ function GamePage() {
                 }}
                 okHint={downloading ? undefined : t('tile.download')}
                 progress={downloading ? (dlProg?.exact ?? dlPct ?? 0) : undefined}
+                spoken={downloading ? (extracting ? t('game.extracting') : t('game.downloading')) : undefined}
                 label={downloading
                   ? (extracting ? `${dlProg?.message || t('game.extracting')}${dlPct != null ? ` ${padPct(dlPct)}%` : ''}`
                      // Only a live download's message: a failed one's ("Not
@@ -2497,12 +2498,14 @@ function GamePage() {
             {playRequest && ctaDownload && (
               <span style={{ fontSize: '13px', fontWeight: 600, color: V2.fg2 }}>{t('game.startsWhenDownloaded')}</span>
             )}
-            {/* The same for a screen reader, in steps rather than every percent. */}
+            {/* The download for a screen reader, in steps rather than every percent. */}
             <span role="status" style={{ position: 'absolute', width: '1px', height: '1px', overflow: 'hidden', clipPath: 'inset(50%)', whiteSpace: 'nowrap' }}>
               {busy === 'launch' ? t('game.launching')
-                : !playRequest || !downloading ? ''
-                : dlPct != null && dlPct >= 25 ? t('game.percentDownloaded', { percent: Math.floor(dlPct / 25) * 25 })
-                : `${t('game.downloading')} ${t('game.startsWhenDownloaded')}`}
+                : !downloading ? ''
+                : extracting ? t('game.extracting')
+                : dlPct != null && dlPct >= 25 ? t('game.percentDownloaded', { percent: spokenPct(dlPct) })
+                : playRequest ? `${t('game.downloading')} ${t('game.startsWhenDownloaded')}`
+                : t('game.downloading')}
             </span>
             {/* Live transfer readout — speed · ETA, shown beside the button only
                 while a download is in flight (kept off the cover tiles by design). */}

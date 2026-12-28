@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { t, tMsg } from "../i18n";
 import { _forceGamepadFocus } from "../shell";
 import { downloadCore, getCoreMappings, getDownloadableCores, setCoreOverride } from "../rpc";
-import { GameActionButton, PlatformIcon, RowActionPill, UserMenuRow, V2CardRow, V2SearchField, V2SettingsRow, V2SettingsSection, MODAL_SCRIM_INSET} from "../kit";
+import { GameActionButton, spokenPct, PlatformIcon, RowActionPill, UserMenuRow, V2CardRow, V2SearchField, V2SettingsRow, V2SettingsSection, MODAL_SCRIM_INSET} from "../kit";
 import { FaCheck, FaChevronLeft, FaChevronRight, FaDownload, FaLayerGroup, FaPuzzlePiece, FaUndo, FaGamepad, FaSync} from "react-icons/fa";
 import { Focusable, ModalRoot, showModal } from "@ludo/host";
 import { toaster } from "../toast";
@@ -231,6 +231,8 @@ function NoEmulatorSection({ status }: { status: EmuStatus }) {
           : install.error
             ? install.error
             : advice.text}
+        spoken={install.active && install.pct != null
+          ? `${t('cores.installingRetroArch', { name: advice.name })} ${spokenPct(install.pct)}%` : undefined}
         onClick={install.active || !canInstall ? undefined : startEmulatorInstall}
         right={install.active
           ? <FaSync size={15} style={{ animation: 'spin 1s linear infinite', color: V2.fgMuted }} />

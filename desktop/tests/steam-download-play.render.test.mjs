@@ -98,6 +98,25 @@ describe("starting a game from Steam before it is downloaded", { skip: SKIP }, (
     assert.equal(t.be.asked.filter((a) => a === "download_game").length, 1, "downloaded once");
   }));
 
+  test("the button isn't renamed by every percent, and a plain download is spoken too", () => ludo({}, async (t) => {
+    await t.r.activateText("Platforms");
+    await t.r.activateText("Test Platform");
+    await t.r.activateText(NAME, { key: "Shift+Enter" });
+    await t.button("Download").focus();
+    await t.r.page.keyboard.press("Enter");
+    await t.until("the download starts", () => downloading(t.be));
+    await t.until("it is spoken", async () => (await t.spoken()).includes("Downloading"));
+    for (const pct of [30, 41]) {
+      t.be.progress = { ...t.be.progress, percent: pct, exact: pct };
+      await t.until(`the button shows ${pct}%`, async () => (await t.button(`${pct}%`).count()) > 0);
+      assert.equal(await t.button("Downloading").getAttribute("aria-label"), "Downloading…");
+      assert.match(await t.spoken(), /25% downloaded/);
+    }
+    t.be.progress = { ...t.be.progress, state: "extracting", percent: 60, exact: 60 };
+    await t.until("unpacking is spoken as such", async () => /^Extracting…$/.test((await t.spoken()).replaceAll("|", "")));
+    t.finish();
+  }));
+
   test("a downloaded game starts straight away", () => ludo({ launch: 42, here: true }, async (t) => {
     await t.until("the game starts", () => t.be.launched === 1);
     assert.ok(!t.be.asked.includes("download_game"));

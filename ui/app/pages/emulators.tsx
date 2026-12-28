@@ -8,7 +8,7 @@ import { toaster } from "../toast";
 import { V2, fmtBytes } from "../theme";
 import { V2_FOCUS_STYLE, v2Page } from "../focus";
 import { libBack, libNavigate } from "../nav";
-import { GameActionButton, MODAL_SCRIM_INSET, RowActionPill, UserMenuRow, V2CardRow, V2SettingsSection } from "../kit";
+import { GameActionButton, spokenPct, MODAL_SCRIM_INSET, RowActionPill, UserMenuRow, V2CardRow, V2SettingsSection } from "../kit";
 import { _forceGamepadFocus } from "../shell";
 import { EmuStandalone, activeSwitchEmulator, emulatorAdvice, loadEmulatorStatus, resumeInstall, startStandaloneInstall, switchEmulators, useAnyInstall, useEmulatorStatus } from "../emulator";
 import { WithGear, reloadEmulatorSettings, useEmulatorSettings } from "../emulatorSettings";
@@ -236,6 +236,8 @@ function AvailableSection({ emulators, updating }: { emulators: EmuStandalone[];
               subtitle={now ? (install.pct == null ? t('emuUpdates.preparing')
                 : t('emulators.installingPercent', { percent: install.pct }))
                 : error || t('emulators.forGames', { platform: e.installable })}
+              spoken={now && install.pct != null
+                ? `${e.name} ${t('emulators.installingPercent', { percent: spokenPct(install.pct) })}` : undefined}
               onClick={idle ? async () => setRefused(await startStandaloneInstall(e.key)) : undefined}
               right={idle ? <RowActionPill label={t('port.install')} /> : undefined} />
           );
