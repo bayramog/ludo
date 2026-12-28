@@ -648,12 +648,29 @@ class Ps4Unit(_FolderUnit):
     """A PS4 game's saves, from the savedata folder of shadPS4 or its core."""
 
     kind = 'ps4'
+    _before = None
+
+    def before_download(self):
+        from . import windows_shadps4
+        try:
+            self._before = windows_shadps4.snapshot(self.m, self.rom_id)
+            return ''
+        except (OSError, ValueError) as exc:
+            return str(exc)
 
     def _units(self):
         return self.m._ps4_units()
 
     def _saves(self):
         """(save id, shadPS4's folder for its saves), None for what is unknown."""
+        from .sync_core import IS_WINDOWS
+        if IS_WINDOWS:
+            from . import windows_shadps4
+            try:
+                here = windows_shadps4.snapshot(self.m, self.rom_id)
+                return here.title, here.folder
+            except ValueError as exc:
+                raise OSError(str(exc)) from exc
         title, base = self.m._ps4_title(self.rom_id), self.m._shadps4_data_dir()
         return title, shadps4.save_folder(base, title) if title and base else None
 
@@ -661,7 +678,14 @@ class Ps4Unit(_FolderUnit):
         return [lambda: shadps4.has_save(self._saves()[1])]
 
     def stamp(self):
-        if self.m._ps4_on_core():
+        from .sync_core import IS_WINDOWS
+        if IS_WINDOWS:
+            ra = self.m.retroarch
+            core = not ra.standalone_emulator_status(
+                'PlayStation 4', 'ps4', rom=self.game.get('local_path'))
+        else:
+            core = self.m._ps4_on_core()
+        if core:
             return 'retroarch', self.m.retroarch.core_library_id(shadps4.CORE) or shadps4.CORE
         return shadps4.EMULATOR, None
 
@@ -681,6 +705,18 @@ class Ps4Unit(_FolderUnit):
             raise UnreadableSave(f'not a PS4 save: {e}') from e
 
     def waits(self, names):
+        from .sync_core import IS_WINDOWS
+        if IS_WINDOWS:
+            from . import windows_shadps4
+            try:
+                here = windows_shadps4.snapshot(self.m, self.rom_id)
+                if self._before is not None and self._before != here:
+                    return 'the PS4 user or local progress changed during download'
+                if shadps4.half_written(here.folder):
+                    return 'the local PS4 save is incomplete'
+                return ''
+            except (ValueError, OSError) as exc:
+                return str(exc)
         if not self.m._ps4_title(self.rom_id):
             return 'the game does not say which one it is'
         base = self.m._shadps4_data_dir()

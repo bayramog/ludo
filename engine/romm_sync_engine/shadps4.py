@@ -482,7 +482,7 @@ def read(source, title):
     return files, folders
 
 
-def restore(source, saves, title, backup_dir):
+def restore(source, saves, title, backup_dir, *, guard=None):
     """Put a server zip in place of the game's saves; how many saves it holds.
 
     Everything here goes to ``backup_dir`` first. The new saves are written
@@ -506,7 +506,9 @@ def restore(source, saves, title, backup_dir):
             shutil.rmtree(kept, ignore_errors=True)
             raise
     part, old = _part(saves), _aside(saves)
-    if part.exists():
+    if guard:
+        part.mkdir(parents=True, exist_ok=False)
+    elif part.exists():
         shutil.rmtree(part)
     try:
         for name in folders:
@@ -514,7 +516,9 @@ def restore(source, saves, title, backup_dir):
         for name, data in files.items():
             (part / name).parent.mkdir(parents=True, exist_ok=True)
             (part / name).write_bytes(data)
-        if is_running():        # started while the save was on its way
+        if guard:
+            guard()
+        elif is_running():      # started while the save was on its way
             raise OSError('shadPS4 is running')
         if _exists(saves):
             os.rename(saves, old)
@@ -524,7 +528,7 @@ def restore(source, saves, title, backup_dir):
             if _exists(old):
                 os.rename(old, saves)
             raise
-    except OSError:
+    except (OSError, ValueError):
         shutil.rmtree(part, ignore_errors=True)
         raise
     shutil.rmtree(old, ignore_errors=True)

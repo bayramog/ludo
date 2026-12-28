@@ -48,7 +48,7 @@ the next game's destination.
 Cemu, Ryujinx, Eden, PCSX2, ARMSX2, RPCS3 and Xenia keep their own storage
 rules. Use RetroBat once to initialize portable profiles and check any reported
 folder mismatch before syncing. PPSSPP, xemu and Vita3K use existing save
-readers. shadPS4 has path discovery only. Ludo never treats an entire disk
+readers. Ludo never treats an entire disk
 image, shared memory card or NAND as a single game's save.
 
 ### PlayStation 3 on Windows
@@ -163,6 +163,35 @@ including a non-default user. Check the second user and a different game
 after each restore. Backups live under save_backups/psvita/<user>.
 Change users or start Vita3K during download and check that the restore
 is deferred. The packaged runtime runs test_windows_vita3k.py.
+
+### PlayStation 4 on Windows
+
+Choose the standalone shadPS4 executable or the shadPS4 RetroArch core.
+Start an extracted game (eboot.bin) or a single-entry .m3u pointing to it.
+Standalone also accepts .zar archives. Extract .pkg files outside Ludo.
+Keep the game's -UPDATE (or -patch) and -mods folders beside it. Ludo
+reads the same metadata priority as shadPS4 when determining the save ID.
+
+For a standalone install, Ludo starts the backend with its own folder as
+the working directory. For a build in launcher/versions it uses the
+QtLauncher root. RetroBat version selection uses launcher/versions.json.
+Select a version explicitly if the launcher catalog is ambiguous.
+A user folder there takes precedence over %APPDATA%\shadPS4. The core
+has a separate shadPS4 directory under the RetroArch system folder.
+
+Check General.home_dir in config.json and player 1 in users.json. When
+using RetroBat, first initialize the selected build via RetroBat. Its
+home directory must match the configured saves/ps4/shadps4/home.
+If the profile still uses config.toml, migrate it with the emulator before
+syncing. Ludo leaves the old profile untouched. For multiple Ludo profiles,
+set each profile's [Emulators] shadps4_user to the matching numeric user ID.
+
+Use test_windows_shadps4.py for the embedded backend. On a test device
+create two players and saves for two games. Restore one save, confirm
+the other three remain unchanged, and verify the old save under
+save_backups/ps4/<user>. Change the active user during download and
+confirm the server receives no acknowledgement. A corrupted marker,
+a pending directory swap or encrypted console data must block the restore.
 
 ### RetroBat device checks
 

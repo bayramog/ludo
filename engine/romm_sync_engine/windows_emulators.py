@@ -15,7 +15,6 @@ from . import switch_emulators, windows_portable
 # Also recognise readers that don't yet have a native launch spec. Finding
 # one must not turn a save-only integration into a playable platform.
 READERS = {
-    'shadps4': ('shadPS4', ('shadPS4', 'shadPS4QtLauncher')),
     'ppsspp': ('PPSSPP', ('PPSSPPWindows64', 'PPSSPPWindows', 'PPSSPP')),
 }
 
@@ -173,7 +172,7 @@ def executable(key, spec, settings=None, *, automatic=False):
         except (OSError, ValueError):
             # A detached portable console may have its own user and saves.
             # Keep the pin until the drive returns or the user chooses again.
-            if key in ('cemu', 'pcsx2', 'armsx2', 'rpcs3', 'xenia', 'xemu', 'vita3k') or key in switch_emulators.KEYS:
+            if key in ('cemu', 'pcsx2', 'armsx2', 'rpcs3', 'xenia', 'xemu', 'vita3k', 'shadps4') or key in switch_emulators.KEYS:
                 return ''
     first = ''
     for exe in candidates(key, spec):
@@ -188,6 +187,9 @@ def data_dir(key, exe, settings=None):
     if exe and key in ('pcsx2', 'armsx2'):
         from . import windows_pcsx2
         return windows_pcsx2.data_root(exe, key, settings)[0]
+    if exe and key == 'shadps4':
+        from . import windows_shadps4
+        return windows_shadps4.installation(exe, settings).root
     if exe and key == 'vita3k':
         from . import windows_vita3k
         return windows_vita3k.installation(exe, settings).root
@@ -254,8 +256,10 @@ def pids(key, settings=None):
         info = proc.info
         name = (info['name'] or '').casefold()
         path = info['exe']
+        if key == 'shadps4' and name == 'shadps4qtlauncher.exe':
+            continue
         if (name in names or (pinned and path and PureWindowsPath(path) == pinned)
-                or (key in ('rpcs3', 'xenia', 'xemu', 'vita3k') and pinned and not path and name == pinned.name.casefold())):
+                or (key in ('rpcs3', 'xenia', 'xemu', 'vita3k', 'shadps4') and pinned and not path and name == pinned.name.casefold())):
             result.append(info['pid'])
     return result
 
@@ -272,7 +276,7 @@ def status(settings):
             from . import windows_pcsx2
             windows_pcsx2.status(rows[-1], settings)
             continue
-        if key in ('rpcs3', 'xenia', 'xemu', 'vita3k') and not exe:
+        if key in ('rpcs3', 'xenia', 'xemu', 'vita3k', 'shadps4') and not exe:
             if rows[-1]['custom_path']:
                 rows[-1]['path_error'] = True
             continue
@@ -284,6 +288,10 @@ def status(settings):
                 inst = windows_rpcs3.installation(exe, settings)
                 rows[-1].update(save_directory=str(inst.drive), user=inst.user,
                                 firmware_directory=str(inst.flash))
+            elif exe and key == 'shadps4':
+                from . import windows_shadps4
+                inst = windows_shadps4.installation(exe, settings)
+                rows[-1].update(user=inst.user, save_directory=str(inst.saves))
             elif exe and key == 'vita3k':
                 from . import windows_vita3k
                 inst = windows_vita3k.installation(exe, settings)

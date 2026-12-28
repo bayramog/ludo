@@ -1399,9 +1399,7 @@ STANDALONE_EMULATORS = {
         'name': 'shadPS4',
         'platforms': ('ps4', 'playstation 4', 'playstation-4', 'playstation4', 'playstation_4'),
         'flatpak_id': shadps4.APP_ID,
-        # The flatpak only: another build's save folder depends on where it
-        # was started from.
-        'binaries': (),
+        'binaries': ('shadPS4', 'shadPS4QtLauncher') if IS_WINDOWS else (),
         'args': ('--fullscreen', 'true', '-g', '{rom}'),
         'resolve_rom': 'ps4',
         # It logs without end.
@@ -10348,6 +10346,14 @@ class RetroArchInterface:
         {key, name, executable, installed} — empty when the platform is served
         by libretro cores like everything else.
         """
+        if IS_WINDOWS and (standalone_emulator_for_platform(platform_name, platform_slug)
+                           or ('',))[0] == shadps4.KEY:
+            from . import windows_shadps4
+            try:
+                return windows_shadps4.status(self, rom)
+            except (OSError, ValueError) as exc:
+                return {'key': shadps4.KEY, 'name': 'shadPS4', 'installed': False,
+                        'executable': '', 'error': str(exc)}
         if IS_WINDOWS and (retrodeck_xemu.covers(platform_name, platform_slug)
                            or retrodeck_vita3k.covers(platform_name, platform_slug)):
             from . import windows_vita3k, windows_xemu
@@ -10377,7 +10383,8 @@ class RetroArchInterface:
                 'installed': bool(exe)}
 
     def _standalone_for_launch(self, name, slug, rom):
-        if IS_WINDOWS and (retrodeck_xemu.covers(name, slug) or retrodeck_vita3k.covers(name, slug)):
+        if IS_WINDOWS and (retrodeck_xemu.covers(name, slug) or retrodeck_vita3k.covers(name, slug)
+                           or (standalone_emulator_for_platform(name, slug) or ('',))[0] == shadps4.KEY):
             return self.standalone_emulator_status(name, slug, rom=rom)
         return self.standalone_emulator_status(name, slug)
 
@@ -10833,19 +10840,31 @@ class RetroArchInterface:
                 return None, ps3_games.PKG_MESSAGE
         if (standalone_emulator_for_platform(platform_name, platform_slug)
                 or ('',))[0] == shadps4.KEY:
-            rom_path = shadps4.resolve_rom(rom_path)
+            ps4_choice = self._standalone_for_launch(platform_name, platform_slug, rom_path)
+            if IS_WINDOWS:
+                from . import windows_shadps4
+                try:
+                    rom_path = windows_shadps4.content(rom_path)
+                except (OSError, ValueError) as exc:
+                    return None, str(exc)
+            else:
+                rom_path = shadps4.resolve_rom(rom_path)
             if rom_path is None:
                 return None, 'There is no PS4 game in this folder'
             if rom_path.suffix.lower() == '.pkg':
                 return None, shadps4.PKG_MESSAGE
-        standalone = self._standalone_for_launch(platform_name, platform_slug, rom_path)
+            standalone = ps4_choice
+            if IS_WINDOWS and not standalone:
+                core_name = shadps4.CORE
+        else:
+            standalone = self._standalone_for_launch(platform_name, platform_slug, rom_path)
         if IS_WINDOWS and pcsx2_standalone.covers(platform_name, platform_slug):
             pin = self.get_core_override(platform_slug) if platform_slug else ''
             if pin in ('standalone:pcsx2', 'standalone:armsx2') and not standalone:
                 return None, 'The selected PS2 emulator is missing or lacks -gamecfg support.'
         if standalone:
             if not standalone['installed']:
-                if IS_WINDOWS and standalone['key'] in ('xemu', 'vita3k'):
+                if IS_WINDOWS and standalone['key'] in ('xemu', 'vita3k', shadps4.KEY):
                     return None, (standalone.get('error') or
                                   f"The selected {standalone['name']} build is unavailable.")
                 if IS_WINDOWS and standalone['key'] == 'rpcs3':
@@ -10853,6 +10872,12 @@ class RetroArchInterface:
                 return None, (f"{standalone['name']} is not installed — "
                               f"{platform_name} needs it, no core can run it")
             key = standalone['key']
+            if IS_WINDOWS and key == shadps4.KEY:
+                from . import windows_shadps4
+                try:
+                    return windows_shadps4.launch(self, rom_path, standalone['executable']), None
+                except (OSError, ValueError) as exc:
+                    return None, str(exc)
             if key == 'xemu':
                 if IS_WINDOWS:
                     from . import windows_xemu
@@ -10972,8 +10997,15 @@ class RetroArchInterface:
         if core_name == shadps4.CORE:
             if Path(rom_path).suffix.lower() == '.zar':
                 return None, shadps4.ZAR_MESSAGE
-            self._prepare_shadps4(shadps4.core_data_dir(
-                getattr(getattr(self, 'bios_manager', None), 'system_dir', None)), rom_path, on_core=True)
+            if IS_WINDOWS:
+                from . import windows_shadps4
+                try:
+                    windows_shadps4.launch(self, Path(rom_path))
+                except (OSError, ValueError) as exc:
+                    return None, str(exc)
+            else:
+                self._prepare_shadps4(shadps4.core_data_dir(
+                    getattr(getattr(self, 'bios_manager', None), 'system_dir', None)), rom_path, on_core=True)
         if core_name == xbox_saves.HAKUX_CORE:
             err = self._hakux_blocker()
             if err:
@@ -11990,9 +12022,15 @@ class RetroArchInterface:
             quiet = ((standalone_spec((standalone or {}).get('key')) or {}).get('quiet')
                      or shadps4.endless_log(cmd))
             output = subprocess.DEVNULL if quiet else subprocess.PIPE
+            cwd = None
+            if IS_WINDOWS and standalone:
+                if standalone.get('key') == shadps4.KEY:
+                    from . import windows_shadps4
+                    cwd = str(windows_shadps4.working_directory(cmd[0]))
+                elif standalone.get('key') in ('xemu', 'vita3k'):
+                    cwd = str(Path(cmd[0]).parent)
             result = subprocess.Popen(cmd,
-                                    cwd=(str(Path(cmd[0]).parent) if IS_WINDOWS
-                                         and standalone.get('key') in ('xemu', 'vita3k') else None),
+                                    cwd=cwd,
                                     stdout=output,
                                     stderr=output,
                                     text=True,
@@ -15960,7 +15998,7 @@ class AutoSyncManager:
                 emulator_saves.cemu_is_running(), self._xemu_running(),
                 ps3_games.is_running(), emulator_saves.ryujinx_is_running(),
                 xenia.is_running(), bool(self._pcsx2_running()),
-                self._vita_running(), shadps4.is_running())
+                self._vita_running(), self._shadps4_running())
 
     def _pcsx2_running(self):
         """The running standalone PCSX2 or ARMSX2, by name, or ''. It holds
@@ -18005,7 +18043,12 @@ class AutoSyncManager:
     def _pack_folder_unit(self, kind, rom_id, key, pack):
         """``pack(destination)`` into our cache, rewritten only when it changes."""
         if kind == 'ps4':
-            kind = self._ps4_pack_kind()
+            if IS_WINDOWS:
+                from . import windows_shadps4
+                inst = windows_shadps4.snapshot(self, rom_id).inst
+                kind = f'{shadps4.packs(inst.core)}/{inst.user}'
+            else:
+                kind = self._ps4_pack_kind()
         out = cache_dir() / 'folder_saves' / kind / str(rom_id) / f"{key.replace('/', '_')}.zip"
         fresh = pack(out.with_suffix('.zip.part'))
         if fresh is None:
@@ -18704,15 +18747,27 @@ class AutoSyncManager:
         ra = getattr(self, 'retroarch', None)
         return bool(ra) and ra.ps4_on_core()
 
+    def _shadps4_running(self):
+        if IS_WINDOWS:
+            from . import windows_emulators
+            return bool(windows_emulators.pids(shadps4.KEY, getattr(self, 'settings', None)))
+        return shadps4.is_running()
+
     def _ps4_busy(self):
         """The program that has PS4 saves open, or None."""
-        if self._ps4_on_core() and self.is_retroarch_running():
+        if (IS_WINDOWS or self._ps4_on_core()) and self.is_retroarch_running():
             return 'RetroArch'
-        return 'shadPS4' if shadps4.is_running() else None
+        return 'shadPS4' if self._shadps4_running() else None
 
     def _ps4_title(self, rom_id):
         """The name of the game's save folder, from its own files, or None."""
         local = (self._game_for_rom(rom_id) or {}).get('local_path')
+        if IS_WINDOWS and local:
+            from . import windows_shadps4
+            try:
+                local = windows_shadps4.content(local)
+            except (OSError, ValueError):
+                return None
         return shadps4.save_id(local) if local else None
 
     def _ps4_units(self):
@@ -18724,6 +18779,9 @@ class AutoSyncManager:
         units = []
         games = [g for g in (self.get_games() or [])
                  if g.get('is_downloaded') and _platform_of(g) == 'ps4']
+        if IS_WINDOWS:
+            from . import windows_shadps4
+            return list(windows_shadps4.units(self, games))
         base = self._shadps4_data_dir() if games else None
         if base is None or self._ps4_busy():
             return units
@@ -19192,7 +19250,7 @@ class AutoSyncManager:
             self.log("ℹ️ Save-sync: Xenia is running; the save will restore "
                      "once it is closed.")
             return False
-        busy = self._ps4_busy() if platform == 'ps4' else None
+        busy = self._ps4_busy() if platform == 'ps4' and not IS_WINDOWS else None
         if busy:
             self.log(f"ℹ️ Save-sync: {busy} is running; the save will restore "
                      "once it is closed.")
@@ -19200,12 +19258,19 @@ class AutoSyncManager:
         if platform == 'ps4' and str(op.get('emulator') or '').lower() == shadps4.CONSOLE:
             logging.debug(f"rom {rom_id}: a real PS4's save, left on the server")
             return False
+        if platform == 'ps4' and IS_WINDOWS:
+            from . import windows_shadps4
+            try:
+                ps4_before = windows_shadps4.snapshot(self, rom_id)
+            except (OSError, ValueError) as exc:
+                self.log(f"Save-sync: PS4 restore deferred: {exc}")
+                return False
         file_name = Path(op.get('file_name') or 'save.zip').name
         incoming = cache_dir() / 'incoming_saves'
         incoming.mkdir(parents=True, exist_ok=True)
         # A device ID makes the downloader acknowledge immediately. These
         # Windows restores can still be deferred after a successful download.
-        guarded = IS_WINDOWS and platform in ('ps3', 'psvita', 'xbox', 'xbox360')
+        guarded = IS_WINDOWS and platform in ('ps3', 'ps4', 'psvita', 'xbox', 'xbox360')
         if guarded:
             fd, path = tempfile.mkstemp(dir=incoming, suffix='.zip')
             os.close(fd)
@@ -19227,6 +19292,8 @@ class AutoSyncManager:
                 what = self._restore_vita_save(rom_id, staged.read_bytes(), backups, vita_before)
             elif platform == 'xbox360':
                 what = self._restore_xbox360_save(rom_id, staged, backups, xbox360_before)
+            elif platform == 'ps4' and IS_WINDOWS:
+                what = windows_shadps4.restore(self, rom_id, staged, backups, ps4_before)
             elif platform == 'ps4':
                 what = self._restore_ps4_save(rom_id, staged, backups)
             elif platform == 'xbox':
@@ -20937,6 +21004,11 @@ class AutoSyncManager:
             return outcome('deferred', channel=out.channel)
         save = (out.snapshot or {}).get('save')
         waiting = self.__dict__.setdefault('_channel_saves_waiting', {})
+        if IS_WINDOWS and save and isinstance(unit, unit_channels.Ps4Unit):
+            why = unit.before_download()
+            if why:
+                self.log(f'PS4 save deferred: {why}')
+                return outcome('deferred', channel=out.channel)
         if save and save['id'] in waiting and unit.waits(waiting[save['id']]):
             return outcome('deferred', channel=out.channel)
         data = sync.api.save_content(save['id']) if save else None
