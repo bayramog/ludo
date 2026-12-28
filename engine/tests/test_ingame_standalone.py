@@ -1,0 +1,225 @@
+"""The in-game menu over an emulator of its own, against stand-ins, programs
+with names no real emulator has, so that nothing else on the machine, another
+test included, takes them for one."""
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from romm_sync_engine import ingame_standalone as S  # noqa: E402
+
+TMP = Path(tempfile.mkdtemp())
+KINDS = {'ludofake-a': 'fake-a', 'ludofake-b': 'fake-b'}
+W = S.proc_watch
+_classify = W.classify_comm
+W.classify_comm = lambda comm: KINDS.get(comm.strip()) or _classify(comm)
+S.QUIT_SIGNAL['fake-b'] = signal.SIGINT
+# Waits without a child process: bash puts off a SIGINT while one runs.
+IDLE = "exec {f}<>%s/fifo; while :; do read -t 0.05 -u $f; done" % TMP
+os.mkfifo(TMP / 'fifo')
+
+
+def start(kind, script=IDLE, pass_fds=()):
+    name = next(n for n, k in KINDS.items() if k == kind)
+    path = TMP / name
+    path.write_text(f'#!/bin/bash\n{script}\n')
+    path.chmod(0o755)
+    # From a background job it would be born deaf to SIGINT.
+    proc = subprocess.Popen(
+        [str(path)], pass_fds=pass_fds, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+    end = time.time() + 5
+    while time.time() < end and not S.processes(kind, proc.pid, S.start_time(proc.pid)):
+        time.sleep(0.02)
+    return proc
+
+
+def state(proc):
+    return Path(f'/proc/{proc.pid}/stat').read_text().rsplit(')', 1)[1].split()[0]
+
+
+def until(ok, seconds=5):
+    end = time.time() + seconds
+    while time.time() < end:
+        if ok():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_stopped_while_the_menu_is_up():
+    p = start('fake-a')
+    s = S.Standalone('fake-a', p.pid)
+    try:
+        assert s.status() == 'PLAYING' and s.answers()
+        assert s.freeze() and state(p) == 'T' and s.status() == 'PAUSED'
+        guard = s._guard
+        assert s.freeze() and s._guard is guard     # not let go in between
+        assert s.pause()
+        s.resume()
+        assert state(p) != 'T' and s.status() == 'PLAYING' and not s.pause()
+    finally:
+        p.kill(), p.wait()
+    assert s.status() == '' and not s.answers()
+
+
+def test_goes_on_by_itself_when_ludo_is_gone():
+    p = start('fake-a')
+    ludo = subprocess.Popen(
+        [sys.executable, '-c', f'''
+import sys, time
+sys.path.insert(0, {str(Path(S.__file__).parents[1])!r})
+from romm_sync_engine import ingame_standalone as S
+W = S.proc_watch; old = W.classify_comm
+W.classify_comm = lambda c: 'fake-a' if c == 'ludofake-a' else old(c)
+s = S.Standalone('fake-a', {p.pid}); s.freeze(); s.pause(); print('held', flush=True); time.sleep(60)
+'''], stdout=subprocess.PIPE)
+    try:
+        assert ludo.stdout.readline() == b'held\n' and state(p) == 'T'
+        ludo.kill()
+        assert until(lambda: state(p) != 'T')
+    finally:
+        ludo.kill(), ludo.wait(), p.kill(), p.wait()
+
+
+def test_goes_on_when_no_menu_shows_up():
+    p, was = start('fake-a'), S.UNSEEN_LIMIT
+    try:
+        S.UNSEEN_LIMIT = 0.3
+        s = S.Standalone('fake-a', p.pid)
+        assert s.freeze() and until(lambda: state(p) != 'T') and not s.pause()
+        assert s.freeze() and s.pause()
+        time.sleep(0.6)
+        assert state(p) == 'T'
+        s.resume()
+    finally:
+        S.UNSEEN_LIMIT = was
+        p.kill(), p.wait()
+
+
+def test_an_online_game_is_not_stopped():
+    p, was = start('fake-a'), S.online
+    try:
+        S.online = lambda pids: True
+        s = S.Standalone('fake-a', p.pid)
+        assert not s.freeze() and state(p) != 'T' and not s.pause()
+    finally:
+        S.online = was
+        p.kill(), p.wait()
+
+
+def test_a_game_that_gets_mail_is_let_go():
+    port = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    port.bind(('127.0.0.1', 0))
+    p = start('fake-a', pass_fds=[port.fileno()])
+    try:
+        s = S.Standalone('fake-a', p.pid)
+        assert s.freeze() and s.pause()             # a silent socket is no match
+        out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        out.sendto(b'hello', port.getsockname())
+        time.sleep(0.05)
+        assert not s.pause() and state(p) != 'T'
+    finally:
+        p.kill(), p.wait(), port.close()
+
+
+def test_only_the_one_ludo_started():
+    old = start('fake-b')
+    time.sleep(0.05)
+    new = start('fake-b')
+    try:
+        assert S.Standalone('fake-b', new.pid).pids() == [new.pid]
+        assert S.Standalone('fake-b', old.pid).pids() == [old.pid]
+    finally:
+        for p in (old, new):
+            p.kill(), p.wait()
+
+
+def test_an_appimage_is_its_emulator_not_its_helper():
+    """As PCSX2's: the emulator is called AppRun, the helper after the file."""
+    sleep, exes = shutil.which('sleep'), {}
+    for name in ('ludofake-a', 'ludofake-a.AppImage'):
+        exes[name] = TMP / 'apps' / name
+        exes[name].parent.mkdir(exist_ok=True)
+        shutil.copy(sleep, exes[name])
+    real = subprocess.Popen(['bash', '-c', f'exec {exes["ludofake-a"]} 30'])
+    helper = subprocess.Popen([str(exes['ludofake-a.AppImage']), '30'])
+    was = W._read_stat
+    try:
+        assert until(lambda: 'ludofake' in W.read_exe(real.pid))
+        # What a program calls itself, prctl(PR_SET_NAME), can't be set from here.
+        names = {real.pid: 'AppRun', helper.pid: 'ludofake-a'}
+        W._read_stat = lambda pid: (lambda st: st and (names.get(pid, st[0]), *st[1:]))(was(pid))
+        assert S.processes('fake-a') == [real.pid]
+    finally:
+        W._read_stat = was
+        for p in (real, helper):
+            p.kill(), p.wait()
+
+
+def test_quit_waits_for_the_save():
+    saves = TMP / 'saves/game'
+    saves.mkdir(parents=True)
+    # Writes for a second after it is let go, and says when it was done.
+    p = start('fake-b', f'for i in $(seq 10); do echo $i > {saves}/s$i; sleep 0.1; done; '
+                      f'touch {TMP}/done; {IDLE}')
+    s = S.Standalone('fake-b', p.pid, [TMP / 'saves'])
+    try:
+        s.freeze()
+        had = len(list(saves.iterdir()))
+        reaper = threading.Thread(target=p.wait)
+        reaper.start()
+        assert s.quit()
+        reaper.join(5)
+        assert had < 10 == len(list(saves.iterdir())) and (TMP / 'done').exists()
+        assert p.returncode == -signal.SIGINT
+    finally:
+        if p.returncode is None:
+            p.kill()
+
+
+def test_quit_ends_what_will_not_close():
+    was = S.CLOSE_LIMIT
+    p = start('fake-a', "trap '' TERM; " + IDLE)
+    threading.Thread(target=p.wait, daemon=True).start()
+    assert S.close(S.Standalone('fake-a', p.pid).pids, 'fake-a', limit=0.5)
+    assert until(lambda: p.returncode == -signal.SIGKILL) and S.CLOSE_LIMIT == was
+
+
+def test_a_game_that_never_stops_writing():
+    folder = TMP / 'busy'
+    folder.mkdir()
+    stop = threading.Event()
+
+    def write():
+        while not stop.wait(0.05):
+            (folder / 'log').write_text(str(time.time()))
+    t = threading.Thread(target=write)
+    t.start()
+    try:
+        assert S.wait_quiet([folder], quiet=0.5, limit=1.5) is False
+    finally:
+        stop.set(), t.join()
+    assert S.wait_quiet([folder, TMP / 'none'], quiet=0.3) is True
+
+
+def test_no_picture_without_a_screen():
+    s, was = S.Standalone('nothing-by-this-name'), dict(os.environ)
+    try:
+        os.environ['DISPLAY'] = ':987'
+        assert s.screenshot() is None
+    finally:
+        os.environ.clear(), os.environ.update(was)
+
+
+if __name__ == '__main__':
+    for name, fn in list(globals().items()):
+        if name.startswith('test_'):
+            fn()
+            print('ok', name)

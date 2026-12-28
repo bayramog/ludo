@@ -40,6 +40,7 @@ from romm_sync_engine import download_steps
 from romm_sync_engine.i18n_msg import Msg, msg_fields
 
 from .host import HostProfile
+from .ingame_menu import InGameMenu
 from .install_socket import InstallSocket, ScanSocket
 from .release_token import release_token
 
@@ -1336,6 +1337,7 @@ class LudoBackend:
         self._switch_fetch_state = {}
         self._ps3_add_ons = Ps3AddOns(self) if SYNC_CORE_AVAILABLE else None
         self._emulator_updates = EmulatorUpdates(self) if SYNC_CORE_AVAILABLE else None
+        self._ingame = InGameMenu(self, CONFIG_DIR / 'ingame')
         RomMClient.region_order_source = self._saved_region_order
         RomMClient.language_source = self._saved_language
         if SYNC_CORE_AVAILABLE:
@@ -4100,6 +4102,37 @@ class LudoBackend:
             return {'running': bool(getattr(self._auto_sync, 'game_running', False))}
         except Exception:
             return {'running': False}
+
+    # The in-game menu (ingame_menu.py). Each answers {'success': …}.
+    async def ingame_open(self):
+        return await self._ingame.open()
+
+    async def ingame_running(self):
+        return await self._ingame.running()
+
+    async def ingame_states(self):
+        return await self._ingame.states()
+
+    async def ingame_save(self):
+        return await self._ingame.save()
+
+    async def ingame_load(self, slot: int):
+        return await self._ingame.load(slot)
+
+    async def ingame_restart(self):
+        return await self._ingame.restart()
+
+    async def ingame_disc(self, index: int):
+        return await self._ingame.disc(index)
+
+    async def ingame_pause(self):
+        return await self._ingame.pause()
+
+    async def ingame_resume(self, settled=False):
+        return await self._ingame.resume(bool(settled))
+
+    async def ingame_exit(self, save: bool):
+        return await self._ingame.exit(save)
 
     async def get_sync_indicator(self):
         return {'success': True, 'enabled': self._sync_indicator()}
@@ -9577,17 +9610,21 @@ class LudoBackend:
         parent = idx.get(self._variant_parent_index().get(rom.get('id')))
         return parent if parent and not parent.get('no_server_file') else None
 
-    def _collection_tile_count(self, col: dict, count):
+    def _tile_count_index(self):
+        return self._games_index(), self._variant_parent_index()
+
+    def _collection_tile_count(self, col: dict, count, index=None):
         """The number of tiles a collection opens to.
 
         RomM counts rows, but no-file versions fold onto their game's entry when
         the collection opens (see _playable_parent). Without ids, keep RomM's.
+        `index` is _tile_count_index(), for counting many: building it walks
+        the whole library.
         """
         ids = col.get('rom_ids') or col.get('roms') or []
         if not ids or not all(isinstance(i, int) for i in ids):
             return count
-        idx = self._games_index()
-        parents = self._variant_parent_index()
+        idx, parents = index or self._tile_count_index()
         tiles = set()
         for rid in ids:
             parent = idx.get(parents.get(rid)) if rid not in idx else None
@@ -10088,6 +10125,7 @@ class LudoBackend:
                 # favorite and smart collections interleave (sorted by name),
                 # and smart ones are told apart only by their kind badge.
                 groups = []
+                index = self._tile_count_index()
                 for col in list(self._romm_collections or []) + \
                           list(self._romm_smart_collections or []):
                     name = col.get('name')
@@ -10096,7 +10134,7 @@ class LudoBackend:
                     count = col.get('rom_count')
                     if count is None:
                         count = len(col.get('roms') or col.get('rom_ids') or [])
-                    count = self._collection_tile_count(col, count)
+                    count = self._collection_tile_count(col, count, index)
                     # Kind drives the badge (favorite/smart/virtual) and section,
                     # mirroring RomM's collection index.
                     if col.get('is_favorite'):
@@ -10130,7 +10168,7 @@ class LudoBackend:
                         count = col.get('rom_count')
                         if count is None:
                             count = len(col.get('rom_ids') or [])
-                        count = self._collection_tile_count(col, count)
+                        count = self._collection_tile_count(col, count, index)
                         covers = (col.get('path_covers_small')
                                   or col.get('path_covers_large') or [])[:4]
                         vgroups.append({'key': vid, 'label': name,
@@ -13767,12 +13805,27 @@ class LudoBackend:
             # Resolved AFTER the sync: the state to resume into may be the one
             # that just came down from the server, and reconcile has to have
             # filed it under the launching core first.
+            # After Save and exit in the in-game menu, any launch continues there.
+            resume = self._ingame.take_resume(effective_rom_id) or resume
             entry_slot = self._resume_slot_for_launch(g, core, resume)
+            # In Gaming Mode the window can't be put in front this way.
+            self._retroarch.ingame_menu = (
+                self._host.ingame_menu and not self._retroarch._gamescope_running())
+            menu_core = core
+            if self._retroarch.ingame_menu and not core:
+                menu_core, _ = self._retroarch.suggest_core_for_platform(
+                    platform_name, system_slug=self._platform_slug_for(g),
+                    rom_path=g.get('local_path'))
+            # Before the launch: the game is on screen, and the player can ask
+            # for the menu, well before launch_game is done watching it.
+            forget = self._ingame.launched(g, launch_path, menu_core, platform_name)
             # Off the event loop: it waits to see whether the emulator survives.
             ok, msg = await asyncio.get_event_loop().run_in_executor(
                 None, lambda: self._retroarch.launch_game(
                     Path(launch_path), platform_name, entry_slot=entry_slot,
                     platform_slug=self._platform_slug_for(g)))
+            if not ok:
+                forget()
             # Remember an explicit disc choice so the next plain Play resumes it.
             if ok and disc:
                 try:

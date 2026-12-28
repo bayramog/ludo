@@ -16,7 +16,7 @@ import { watchTopic } from "./push";
 // left alone until it's answered.
 import { Focusable, GamepadButton, ModalRoot, showModal } from "@ludo/host";
 import { useEffect, useRef } from "react";
-import { t } from "./i18n";
+import { dateLocale, t } from "./i18n";
 import { FaCloud, FaDesktop } from "react-icons/fa";
 import { V2 } from "./theme";
 import { V2_FOCUS_STYLE } from "./focus";
@@ -27,7 +27,10 @@ import { getSaveConflicts, resolveSaveConflict } from "./rpc";
 export type SaveSide = { updated_at: string; size_bytes?: number; device?: string };
 export type SaveConflict = {
   id: string; rom_id: number; game: string; file_name: string;
-  prompt?: boolean; local: SaveSide; server: SaveSide;
+  prompt?: boolean;
+  /** Ludo has no note of which version this device had: they just differ. */
+  untracked?: boolean;
+  local: SaveSide; server: SaveSide;
 };
 export type ConflictAnswer = 'local' | 'server' | 'later';
 
@@ -48,6 +51,13 @@ function when(iso: string): string {
   return rel;
 }
 
+/** "Jul 21, 2026 · " once "160 d ago" stops saying much. */
+function date(iso: string): string {
+  const d = new Date(iso);
+  if (isNaN(d.getTime()) || Date.now() - d.getTime() < 86400000) return '';
+  return `${d.toLocaleDateString(dateLocale(), { day: 'numeric', month: 'short', year: 'numeric' })} · `;
+}
+
 function Side({ icon, label, side, newer, by }: { icon: any; label: string; side: SaveSide; newer: boolean; by?: string | null }) {
   return (
     <div style={{
@@ -63,7 +73,7 @@ function Side({ icon, label, side, newer, by }: { icon: any; label: string; side
           color: V2.brand, background: 'rgba(139,116,232,0.14)', borderRadius: V2.radiusChip, padding: '2px 6px',
         }}>{t('conflict.newer')}</span>}
       </div>
-      <div style={{ fontSize: '12.5px', color: V2.fg2 }}>{when(side.updated_at)}{newer && by ? ` · ${by}` : ''}</div>
+      <div style={{ fontSize: '12.5px', color: V2.fg2 }}>{date(side.updated_at)}{when(side.updated_at)}{newer && by ? ` · ${by}` : ''}</div>
     </div>
   );
 }
@@ -93,10 +103,12 @@ export function SaveConflictPrompt({ conflict, sides, onAnswer, closeModal }: {
   // leaves the prompt reachable by mouse only. Re-claim it a few times until
   // it sticks.
   useEffect(() => {
-    const ts = [60, 250, 600, 1200].map((ms) => setTimeout(() => {
+    // The first try is unconditional: the panel's autoFocus lands on the first
+    // button, and the prompt starts on the newer save.
+    const ts = [60, 250, 600, 1200].map((ms, i) => setTimeout(() => {
       const panel = panelRef.current;
       const cur = _gpFocusEl();
-      if (panel && cur && panel.contains?.(cur)) return;
+      if (i && panel && cur && panel.contains?.(cur)) return;
       const el = primaryRef.current || panel;
       if (el) _forceGamepadFocus(el);
     }, ms));
@@ -105,7 +117,7 @@ export function SaveConflictPrompt({ conflict, sides, onAnswer, closeModal }: {
 
   const other = conflict.server.device || 'RomM';
   const { explains, local, server } = sides || {
-    explains: t('conflict.changedBoth', { other }),
+    explains: conflict.untracked ? t('conflict.differ') : t('conflict.changedBoth', { other }),
     local: { icon: <FaDesktop size={13} />, label: t('settings.thisDevice'), pick: t('conflict.keepMine') },
     server: { icon: <FaCloud size={13} />, label: other, pick: t('conflict.useOthers', { other }) },
   };

@@ -320,3 +320,23 @@ export const getRecapDue = callable<[], any>("get_recap_due");
 export const dismissRecap = callable<[month: string], any>("dismiss_recap");
 export const setMostPlayedHome = callable<[boolean], any>("set_most_played_home");
 export const setRecapAuto = callable<[boolean], any>("set_recap_auto");
+
+// The in-game menu (ludo_app/ingame_menu.py).
+export type InGameInfo = {
+  success: boolean; rom_id: number; name: string; platform: string;
+  picture: string | null; last_saved: number | null; can_save: boolean; port: number | null; discs: string[]; disc: number;
+};
+export type InGameState = {
+  slot: number; time: number; before_loading: boolean; other_core: boolean; picture: string | null;
+};
+type Done = { success: boolean };
+export const ingameOpen = callable<[], InGameInfo>("ingame_open");
+export const ingameRunning = callable<[], { running: boolean }>("ingame_running");
+export const ingameStates = callable<[], { success: boolean; states?: InGameState[] }>("ingame_states");
+export const ingameSave = callable<[], Done & { time?: number }>("ingame_save");
+export const ingameLoad = callable<[number], Done>("ingame_load");
+export const ingameRestart = callable<[], Done>("ingame_restart");
+export const ingameDisc = callable<[number], Done>("ingame_disc");
+export const ingamePause = callable<[], Done>("ingame_pause");
+export const ingameResume = callable<[settled?: boolean], Done>("ingame_resume");
+export const ingameExit = callable<[boolean], Done & { saved?: boolean }>("ingame_exit");

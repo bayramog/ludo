@@ -55,6 +55,12 @@ window.__rommNativePads = () => {
 // window.__ludo scripting API.
 if (process.argv.includes("--ludo-debug")) window.__ludoDebugFlag = true;
 
+function onInGame(kind, cb) {
+  const h = (_e, what) => { if (what === kind) cb(); };
+  ipcRenderer.on("romm:ingame", h);
+  return () => ipcRenderer.removeListener("romm:ingame", h);
+}
+
 // Desktop-only bridge the shared plugin UI feature-detects (window.__rommDesktop)
 // to show an Exit row in the account menu — the Deck build has no such object.
 window.__rommDesktop = {
@@ -79,6 +85,17 @@ window.__rommDesktop = {
   // with, taken once, and those forwarded from later launches while running.
   takeLaunch() {
     try { return ipcRenderer.sendSync("romm:take-launch"); } catch { return null; }
+  },
+  // The in-game menu (electron/ingame.cjs). onCombo: Select + Start was held
+  // while a game had the screen. show: in front of it. hide: back to it.
+  // onTick: every second while hidden. back: the game is over, so this window
+  // is on screen again.
+  ingame: {
+    onCombo: (cb) => onInGame("combo", cb),
+    onTick: (cb) => onInGame("tick", cb),
+    show(port) { ipcRenderer.send("romm:ingame-show", port); },
+    hide() { ipcRenderer.send("romm:ingame-hide"); },
+    back() { ipcRenderer.send("romm:ingame-back"); },
   },
   onLaunch(cb) {
     const h = (_e, id) => cb(id);
@@ -161,6 +178,23 @@ function startPolling() {
   const chromiumPressAt = new Map();  // button id → ms
   const MIRROR_MS = 150;
 
+  // The in-game menu holds the pads: Chromium hears nothing and is left with
+  // whatever was down when they were taken, so only the held copies count.
+  let held = false;
+  ipcRenderer.on("romm:pads-held", (_e, on) => {
+    if (held === !!on) return;
+    held = !!on;
+    chromiumPad = null;
+    shadowed.clear();
+    nativePressAt.clear();
+    chromiumPressAt.clear();
+    releaseAll();
+    // Given back: what is still down then belongs to the last press here. Left
+    // to the poll, which may not know this pad at all: set here, adoptNext would
+    // wait for the next press and swallow that.
+    if (!held) wasUnfocused = true;
+  });
+
   function isShadowed(node, pad) {
     return shadowed.has(node) || (!!pad && pad === chromiumPad);
   }
@@ -222,6 +256,8 @@ function startPolling() {
       requestAnimationFrame(poll);
       return;
     }
+
+    if (held) { requestAnimationFrame(poll); return; }
 
     const pads = navigator.getGamepads ? navigator.getGamepads() : [];
     let gp = null;

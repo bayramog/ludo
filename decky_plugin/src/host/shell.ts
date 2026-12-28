@@ -145,5 +145,6 @@ export const host: HostShell = {
   launcher,
   focus,
   events,
+  ingame: undefined,  // not over a game in Gaming Mode
   uiDocument: () => gamepadUIDocument() ?? document,
 };

@@ -1,0 +1,130 @@
+// The in-game menu's window side, without Electron: the hold that opens it,
+// and the pads while it is up.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
+const require = createRequire(import.meta.url);
+const { ComboWatch, InGameWindow } = require("../electron/ingame.cjs");
+const { PadReader } = require("../electron/native-input.cjs");
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const START = 5, SELECT = 6;
+
+test("Select and Start held together open it once, a tap never does", async () => {
+  let n = 0;
+  const c = new ComboWatch(() => { n++; }, 40);
+  c.button(SELECT, true, "a"); c.button(START, true, "a");
+  await wait(15); c.button(START, false, "a"); await wait(60);
+  assert.equal(n, 0, "let go too early");
+  c.button(START, true, "a"); await wait(120);
+  assert.equal(n, 1, "one hold, one menu");
+  c.button(START, false, "a"); c.button(SELECT, false, "a");
+  c.button(SELECT, true, "a"); c.button(START, true, "b"); await wait(70);
+  assert.equal(n, 1, "two people each holding one button is not the combination");
+  c.gone("b"); c.button(START, true, "a"); c.gone("a"); await wait(70);
+  assert.equal(n, 1, "a pad that went away holds nothing");
+});
+
+function fakeWindow() {
+  const w = { log: [], full: true, focused: false, visible: true, min: false };
+  return Object.assign(w, {
+    isFullScreen: () => w.full, setFullScreen: (v) => { w.full = v; w.log.push(`full ${v}`); },
+    isMinimized: () => w.min, restore: () => { w.min = false; w.log.push("restore"); },
+    isVisible: () => w.visible, isFocused: () => w.focused,
+    hide: () => { w.visible = w.focused = false; w.log.push("hide"); },
+    show: () => { w.visible = true; w.log.push("show"); },
+    focus: () => { w.focused = true; w.log.push("focus"); },
+  });
+}
+const make = (win, sent = []) => new InGameWindow({
+  getWin: () => win, python: null, listPads: () => [], emit: {}, send: (...a) => sent.push(a),
+});
+
+test("comes forward by being shown anew, and never from minimized", () => {
+  const win = fakeWindow(); win.min = true;
+  const m = make(win);
+  m.show(55355);
+  assert.deepEqual(win.log, ["restore", "hide", "show", "focus"]);
+  m.hide();
+  assert.equal(win.visible, false);
+  assert.ok(m.tick, "the page is told to look for the game's end");
+  m.back();
+  assert.equal(m.tick, null);
+  assert.equal(win.visible && win.focused, true, "on screen again once the game is over");
+});
+
+test("a windowed Ludo is full screen only while the menu is up", () => {
+  const win = fakeWindow(); win.full = false;
+  const m = make(win);
+  m.show(1); assert.equal(win.full, true);
+  m.back(); assert.equal(win.full, false);
+  m.show(1); m.hide(); m.back();
+  assert.equal(win.full, false, "also after the game went on and ended by itself");
+});
+
+test("the combination does nothing while Ludo itself has the focus", async () => {
+  const win = fakeWindow(); const sent = [];
+  const m = make(win, sent); m.combo.ms = 5;
+  win.focused = true;
+  m.combo.button(START, true, "a"); m.combo.button(SELECT, true, "a"); await wait(20);
+  assert.equal(sent.length, 0);
+  m.combo.button(START, false, "a"); win.focused = false;
+  m.combo.button(START, true, "a"); await wait(20);
+  assert.deepEqual(sent, [["romm:ingame", "combo"]]);
+});
+
+test("a held pad's events read like the pad's own", () => {
+  const got = [];
+  const r = PadReader.fed("held:x", {
+    button: (id, down) => got.push([id, down]), direction: (d) => got.push(d), gone: () => got.push("gone"),
+  }, null, "045e:028e", "/dev/null");
+  r.handle(1, 0x130, 1); r.handle(1, 0x130, 0);
+  r.handle(3, 0x11, -1); r.updateDirection(); r.handle(3, 0x11, 0); r.updateDirection();
+  r.handle(1, 0x131, 1); r.close();
+  assert.deepEqual(got, [[1, true], [1, false], "up", null, [2, true], [2, false], "gone"]);
+});
+
+// The real preload against a stand-in page and browser.
+function preload() {
+  const ipc = {}, heard = [];
+  let frame = null, pads = [];
+  const window = {
+    addEventListener() {},
+    __rommGamepad: { button: (id, down) => heard.push(`${id}${down ? "+" : "-"}`), direction() {} },
+  };
+  vm.runInNewContext(readFileSync(new URL("../electron/preload.cjs", import.meta.url), "utf8"), {
+    require: () => ({ ipcRenderer: { on: (c, f) => { ipc[c] = f; }, send() {}, sendSync: () => null },
+      contextBridge: { exposeInMainWorld() {} } }),
+    window, navigator: { getGamepads: () => pads }, performance, console, process, setTimeout,
+    document: { readyState: "complete", hasFocus: () => true, addEventListener() {} },
+    requestAnimationFrame: (f) => { frame = f; },
+  });
+  return {
+    heard, setPads: (p) => { pads = p; }, tick: () => frame(),
+    held: (on) => ipc["romm:pads-held"](null, on),
+    tap(id) {
+      for (const down of [true, false]) {
+        ipc["romm:native-pad"](null, "button", { id, down, node: "/dev/input/event9", pad: "1:2" });
+        frame();
+      }
+    },
+  };
+}
+
+test("the first press after the menu counts, on a pad the browser doesn't know", () => {
+  const p = preload();
+  p.tick(); p.held(true); p.held(false); p.tick();
+  p.tap(1);
+  assert.deepEqual(p.heard, ["1+", "1-"]);
+});
+
+test("a button still down when the pads come back is not a press", () => {
+  const p = preload();
+  const buttons = Array.from({ length: 17 }, () => ({ pressed: false, value: 0 }));
+  p.setPads([{ id: "Pad (Vendor: 0001 Product: 0002)", connected: true, mapping: "standard", axes: [0, 0], buttons }]);
+  p.tick(); p.held(true);
+  buttons[0] = { pressed: true, value: 1 };
+  p.tick(); p.held(false); p.tick();
+  assert.deepEqual(p.heard, []);
+});

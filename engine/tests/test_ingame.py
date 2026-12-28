@@ -1,0 +1,250 @@
+"""The in-game menu's RetroArch control, against a stand-in that behaves like
+RetroArch does: SAVE_STATE writes to the current slot and never answers."""
+import os
+import socket
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from romm_sync_engine import ingame  # noqa: E402
+
+
+class FakeRetroArch:
+    def __init__(self, folder, stem, slot=0, name=None):
+        self.folder, self.stem, self.slot = Path(folder), stem, slot
+        self.name = name or stem
+        self.paused, self.log, self.saves, self.quits = False, [], True, 0
+        self.resets, self.confirms = 0, False
+        self.position, self.content = 'start', {}
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(('127.0.0.1', 0))
+        self.port = self.sock.getsockname()[1]
+        self.up = True
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def path(self, n):
+        return self.folder / f"{self.stem}.state{n or ''}"
+
+    def run(self):
+        while True:
+            data, addr = self.sock.recvfrom(4096)
+            c = data.decode()
+            if not self.up:
+                continue
+            self.log.append(c)
+            if c == 'GET_STATUS':
+                st = 'PAUSED' if self.paused else 'PLAYING'
+                self.sock.sendto(f'GET_STATUS {st} snes,{self.name},crc32=1a2b\n'.encode(), addr)
+            elif c == 'VERSION':
+                self.sock.sendto(b'1.22.2\n', addr)
+            elif c == 'PAUSE_TOGGLE':
+                self.paused = not self.paused
+            elif c == 'SAVE_STATE' and self.saves:
+                f = self.path(self.slot)
+                with open(f, 'w') as h:      # truncates first, finishes later
+                    h.flush()
+                    time.sleep(0.05)
+                    h.write(self.position)
+                Path(str(f) + '.png').write_bytes(b'pic ' + self.position.encode())
+            elif c.startswith('LOAD_STATE_SLOT'):
+                f = self.path(int(c.split()[1]))
+                self.position = f.read_text() if f.exists() else 'MISSING'
+                self.sock.sendto(c.encode(), addr)
+            elif c == 'RESET':
+                self.resets += 1
+                if self.resets >= (2 if self.confirms else 1):
+                    self.position = 'start'
+            elif c == 'QUIT':
+                self.quits += 1
+                if self.quits >= 2:
+                    self.up = False
+
+
+def setup(slot=0, **kw):
+    tmp = Path(tempfile.mkdtemp())
+    states = tmp / 'states' / 'snes'
+    states.mkdir(parents=True)
+    ra = FakeRetroArch(states, 'Game v1.0, (USA)', slot, kw.pop('name', None))
+    s = ingame.InGame(ra.port, tmp / 'snes' / 'Game v1.0, (USA).sfc', states,
+                      'snes9x', tmp / 'log.json')
+    return ra, s, states
+
+
+def names(d):
+    return sorted(p.name for p in d.iterdir())
+
+
+def test_save_never_touches_an_existing_state():
+    ra, s, d = setup(slot=0)
+    ra.path(0).write_text('mine')
+    Path(str(ra.path(0)) + '.png').write_bytes(b'my picture')
+    ra.path(3).write_text('mine too')
+    (d / 'Other.state').write_text('another game')
+    before = ra.path(0).stat().st_mtime_ns
+    ra.position = 'level 2'
+    made = s.save()
+    assert made == ra.path(4) and made.read_text() == 'level 2'
+    assert Path(str(made) + '.png').read_bytes() == b'pic level 2'
+    assert ra.path(0).read_text() == 'mine'
+    assert ra.path(0).stat().st_mtime_ns == before
+    assert Path(str(ra.path(0)) + '.png').read_bytes() == b'my picture'
+    assert ra.path(3).read_text() == 'mine too'
+    assert not (d / ingame.ASIDE).exists()
+    assert (d / 'Other.state').read_text() == 'another game'
+
+
+def test_failed_save_puts_everything_back():
+    ra, s, d = setup()
+    ra.path(0).write_text('mine')
+    before, ra.saves = names(d), False
+    old, ingame.SAVE_TIMEOUT = ingame.SAVE_TIMEOUT, 0.3
+    try:
+        assert s.save() is None
+    finally:
+        ingame.SAVE_TIMEOUT = old
+    assert names(d) == before and ra.path(0).read_text() == 'mine'
+
+
+def test_put_back_after_a_crash_keeps_both():
+    ra, s, d = setup()
+    aside = d / ingame.ASIDE
+    aside.mkdir()
+    (aside / ra.path(0).name).write_text('mine')
+    (aside / (ra.path(0).name + '.png')).write_bytes(b'my picture')
+    (aside / ra.path(2).name).write_text('two')
+    ra.path(0).write_text('the new one')
+    (aside / 'new').write_text('unfiled')
+    s.put_back()
+    found = {p.read_text() for p in d.glob('*.state*') if p.suffix != '.png'}
+    assert found == {'mine', 'two', 'the new one', 'unfiled'}
+    assert ra.path(0).read_text() == 'the new one'
+    assert not aside.exists()
+
+
+def test_only_the_menus_own_saves_are_recycled():
+    ra, s, d = setup()
+    ra.path(0).write_text('mine')
+    for i in range(ingame.KEEP_SAVES + 3):
+        ra.position = f'p{i}'
+        assert s.save()
+    held = {p.read_text() for p in d.glob('*.state*') if p.suffix != '.png'}
+    assert held == {'mine'} | {f'p{i}' for i in range(3, ingame.KEEP_SAVES + 3)}
+    # One the player wrote over with RetroArch's own key is the player's again.
+    s.states()
+    oldest = min((x for x in s.states() if x['here']), key=lambda x: x['time'])
+    Path(oldest['path']).write_text('saved by hand')
+    ra.position = 'last'
+    s.save()
+    assert Path(oldest['path']).read_text() == 'saved by hand'
+
+
+def test_load_keeps_the_position_and_can_go_back():
+    ra, s, d = setup()
+    ra.path(1).write_text('old place')
+    ra.position = 'here'
+    assert s.load(1) and ra.position == 'old place'
+    kept = [x for x in s.states() if x['before_loading']]
+    assert len(kept) == 1 and Path(kept[0]['path']).read_text() == 'here'
+    # Not the newest file: resuming means the state that was loaded.
+    newest = max((p for p in d.glob('*.state*') if p.suffix != '.png'),
+                 key=lambda p: p.stat().st_mtime)
+    assert newest == ra.path(1)
+    # Back to it: the position left now becomes the kept one.
+    ra.position = 'old place, further'
+    assert s.load(kept[0]['slot']) and ra.position == 'here'
+    kept = [x for x in s.states() if x['before_loading']]
+    assert [Path(x['path']).read_text() for x in kept] == ['old place, further']
+    assert len(names(d)) == 3   # state, kept state, its picture
+
+
+def test_nothing_loads_when_the_position_cannot_be_kept():
+    ra, s, d = setup()
+    ra.path(1).write_text('old place')
+    ra.position, ra.saves = 'here', False
+    old, ingame.SAVE_TIMEOUT = ingame.SAVE_TIMEOUT, 0.3
+    try:
+        assert s.load(1) is False and ra.position == 'here'
+        assert s.load(7) is False
+    finally:
+        ingame.SAVE_TIMEOUT = old
+
+
+def test_pause_asks_before_toggling():
+    ra, s, _ = setup()
+    ra.paused = True
+    assert s.pause() and ra.paused and 'PAUSE_TOGGLE' not in ra.log
+    assert s.resume() and not ra.paused
+    assert s.resume() and not ra.paused
+
+
+def test_a_frozen_game_is_let_go():
+    import subprocess
+    _, s, _ = setup()
+    game = subprocess.Popen(['sleep', '30'])
+    state = lambda: Path(f'/proc/{game.pid}/stat').read_text().split()[2]
+    s._find_pid = lambda: game.pid
+    old = ingame._GUARD
+    try:
+        assert s.freeze() and state() == 'T'
+        s.thaw()
+        time.sleep(0.05)
+        assert state() != 'T'
+        assert s.freeze() and state() == 'T'
+        s._guard.stdin.close()             # as when Ludo dies
+        time.sleep(0.2)
+        assert state() != 'T'
+        s._guard = None
+        ingame._GUARD = old.replace('[], 3)', '[], 0.2)')
+        assert s.freeze()
+        time.sleep(0.5)
+        assert state() != 'T', 'nobody ever let go'
+        s.thaw()
+    finally:
+        ingame._GUARD = old
+        game.kill()
+
+
+def test_restart_gets_past_the_confirmation():
+    ra, s, _ = setup()
+    ra.confirms, ra.position = True, 'level 3'
+    assert s.restart()
+    time.sleep(0.1)
+    assert ra.position == 'start'
+
+
+def test_another_game_is_left_alone():
+    ra, s, _ = setup(name='Something Else')
+    assert s.status() == '' and not s.pause() and not s.restart()
+    assert not ra.paused
+
+
+def test_other_core_is_marked():
+    ra, s, _ = setup()
+    s.save()
+    s.core = 'bsnes'
+    assert s.states()[0]['other_core']
+
+
+def test_quit_and_discs():
+    ra, s, _ = setup()
+    assert s.quit() and ra.quits >= 2
+    tmp = Path(tempfile.mkdtemp())
+    (tmp / 'a.m3u').write_text('#EXTM3U\nA (Disc 1).chd\nA (Disc 2).chd|x\n\n')
+    assert ingame.playlist_discs(tmp / 'a.m3u') == ['A (Disc 1)', 'A (Disc 2)']
+    assert ingame.playlist_discs(tmp / 'a.chd') == []
+    ra, s, _ = setup()
+    s.discs = ['1', '2', '3']
+    assert s.change_disc(2) and s.disc == 2
+    assert [c for c in ra.log if c.startswith('DISK')] == [
+        'DISK_EJECT_TOGGLE', 'DISK_NEXT', 'DISK_NEXT', 'DISK_EJECT_TOGGLE']
+    assert not s.change_disc(3)
+
+
+if __name__ == '__main__':
+    for name, fn in list(globals().items()):
+        if name.startswith('test_'):
+            fn()
+            print('ok', name)

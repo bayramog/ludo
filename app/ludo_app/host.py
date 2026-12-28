@@ -28,6 +28,8 @@ class HostProfile:
     name:          human-readable host, for logs.
     in_steam:      the shell runs inside Steam, so the language set there is
                    the one its user reads.
+    ingame_menu:   the shell can bring itself in front of a running game to
+                   show the in-game menu.
     """
 
     version: str
@@ -35,6 +37,7 @@ class HostProfile:
     download_dir: Path
     name: str = "unknown"
     in_steam: bool = False
+    ingame_menu: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, "version", str(self.version).lstrip("vV"))

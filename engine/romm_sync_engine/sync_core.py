@@ -11652,6 +11652,101 @@ class RetroArchInterface(_SwitchAddOns):
     # RetroArch's own savestate_auto_save as the user set it.
     save_state_on_quit = None
 
+    # Set by a shell that has the in-game menu (ingame.py), opened by holding
+    # Select and Start.
+    ingame_menu = False
+
+    # What launch_game started last: (emulator key, or '' for RetroArch, and
+    # its pid). None until the process is there.
+    launched_emulator = None
+
+    # RetroArch's combo setting for Start + Select together.
+    COMBO_START_SELECT = '4'
+
+    def _ingame_menu_lines(self, menu_combo=''):
+        """Overlay lines the in-game menu needs, for this session only.
+
+        RetroDECK quits on Start + Select, which is what opens the menu; the
+        menu has its own Exit. Its states are shown with their pictures.
+        """
+        lines = ['savestate_thumbnail_enable = "true"',
+                 'notification_show_screenshot = "false"',
+                 # 2 = off. The menu's picture would flash the game white.
+                 'notification_show_screenshot_flash = "2"']
+        value = self._retroarch_cfg_value
+        if value('input_quit_gamepad_combo') == self.COMBO_START_SELECT:
+            lines.append('input_quit_gamepad_combo = "0"')
+        if not menu_combo and value('input_menu_toggle_gamepad_combo') \
+                == self.COMBO_START_SELECT:
+            lines.append('input_menu_toggle_gamepad_combo = "0"')
+        # The other common way to bind it: Select as the hotkey button, Start
+        # as Quit. Start's number depends on the pad; these are the usual ones.
+        quit_btn = value('input_exit_emulator_btn')
+        if value('input_enable_hotkey_btn') not in ('', 'nul') and quit_btn in (
+                '7', '9', '11', value('input_player1_start_btn') or '7'):
+            lines.append('input_exit_emulator_btn = "nul"')
+        return lines
+
+    def ingame_session(self, content, core_name=None, log_file=None):
+        """An InGame for the game just launched from `content`, or a Standalone
+        when an emulator of its own plays it. None while it's still starting."""
+        from . import ingame, ingame_standalone
+        if self.launched_emulator is None:
+            return None
+        key, pid = self.launched_emulator
+        if key:
+            # ARMSX2 is seen as the PCSX2 it is made from.
+            kind = 'pcsx2' if key in pcsx2_standalone.KEYS else key
+            return ingame_standalone.Standalone(kind, pid, self._standalone_save_roots(key))
+        content = Path(content)
+        base = (getattr(self, 'save_dirs', {}) or {}).get('states')
+        base = base or self.get_retroarch_config_setting('savestate_directory', '')
+        if not base or not Path(base).is_absolute():
+            cfg_dir = self.find_retroarch_config_dir()
+            if not cfg_dir:
+                return None
+            base = Path(cfg_dir) / 'states'
+        mode = self.get_save_subdir_mode('states')
+        folder = Path(base)
+        if mode == 'content':
+            folder = folder / content.parent.name
+        elif mode == 'core' and core_name:
+            folder = folder / self.get_retroarch_directory_name(core_name)
+        shots = (self.get_retroarch_config_setting('screenshot_directory', '') or '').strip()
+        shots = content.parent if shots in ('', 'default') else Path(shots)
+        if not shots.is_absolute():
+            cfg_dir = self.find_retroarch_config_dir()
+            shots = Path(cfg_dir or '.') / str(shots).lstrip(':').lstrip('/\\')
+        return ingame.InGame(
+            self.port, content, folder, core_name or '', log_file, shots,
+            quit_twice=self._retroarch_cfg_value('quit_press_twice') != 'false')
+
+    def _standalone_save_roots(self, key):
+        """The folders the games of this emulator save in. Best effort: they
+        only say when it is safe to close it."""
+        try:
+            if key in ('eden', 'ryujinx'):
+                return emulator_saves.switch_save_roots(self.settings.get(
+                    'Emulators', 'eden_data_dir', '') or None)
+            if key in pcsx2_standalone.KEYS:
+                return [d for d in (self._standalone_ps2_saves_dir(),) if d]
+            spec = standalone_spec(key)
+            exe = find_standalone_executable(key, spec, self.settings) if spec else ''
+            if key == 'cemu':
+                return [i.mlc / 'usr/save' for i in cemu_saves.installs(exe or None)]
+            if key == 'rpcs3':
+                drive, _ = self.rpcs3_drive()
+                return [drive / 'home'] if drive else []
+            if key == xenia.KEY:
+                base = xenia.data_dir(exe)
+                return [xenia.content_dir(base)] if base else []
+            if key == shadps4.KEY:
+                base = shadps4.data_dir(exe)
+                return [base / 'home'] if base else []
+        except Exception as e:
+            logging.debug(f"[ingame] save folders of {key} not known: {e}")
+        return []
+
     def saves_state_on_quit(self):
         """RetroArch's (or RetroDECK's) own savestate_auto_save, off if unset."""
         return self._retroarch_cfg_value('savestate_auto_save').lower() == 'true'
@@ -11702,6 +11797,8 @@ class RetroArchInterface(_SwitchAddOns):
             combo = self._menu_toggle_combo()
             if combo:
                 lines.append(f'input_menu_toggle_gamepad_combo = "{combo}"')
+            if self.ingame_menu:
+                lines += self._ingame_menu_lines(combo)
             # For this session only (OVERLAY_RESTORE_KEYS): a launch without
             # them leaves both as the user has them in RetroArch.
             if self.save_state_on_quit is not None:
@@ -11746,7 +11843,12 @@ class RetroArchInterface(_SwitchAddOns):
                             'input_menu_toggle_gamepad_combo',
                             'savefile_directory', 'savestate_directory',
                             'savestate_auto_save', 'savestate_auto_load',
-                            'core_option_category_enable')
+                            'core_option_category_enable',
+                            'savestate_thumbnail_enable',
+                            'notification_show_screenshot',
+                            'notification_show_screenshot_flash',
+                            'input_quit_gamepad_combo',
+                            'input_exit_emulator_btn')
     OVERLAY_RESTORE_FILE = 'ludo-launch.restore.json'
 
     @staticmethod
@@ -11948,6 +12050,7 @@ class RetroArchInterface(_SwitchAddOns):
     def launch_game(self, rom_path, platform_name=None, core_name=None,
                     entry_slot=None, platform_slug=None):
         """Launch a game in RetroArch (or the platform's standalone emulator)."""
+        self.launched_emulator = None
         standalone = self.standalone_emulator_status(platform_name, platform_slug)
         # The RetroArch guard is skipped for standalone platforms on purpose:
         # Eden playing a Switch ROM does not need RetroArch to be installed.
@@ -11985,6 +12088,7 @@ class RetroArchInterface(_SwitchAddOns):
                                     text=True,
                                     env=self._host_subprocess_env())
             proc_watch.expect_launch(result.pid)
+            self.launched_emulator = ((standalone or {}).get('key') or '', result.pid)
 
             # On Steam Deck Gaming Mode (gamescope) the daemon-spawned window
             # won't gain focus on its own; tag it so gamescope shows it.
@@ -16822,6 +16926,7 @@ class AutoSyncManager(_SwitchAddOns):
             state['seen'].add(cid)
             state['pending'][cid] = {
                 'prompt': cid in state['prompt'],
+                'untracked': bool(op.get('untracked')),
                 'id': cid, 'rom_id': rom_id,
                 'game': game or display_game_name(Path(local_path).stem),
                 'file_name': Path(local_path).name,
@@ -20374,11 +20479,14 @@ class AutoSyncManager(_SwitchAddOns):
                 # The same preference that settles a negotiate conflict,
                 # dated by when the other device pushed its snapshot.
                 device = ((current or {}).get('device') or {}).get('name')
-                self.log(f"⚠️ {Path(entry['_path']).name} changed here and on "
-                         f"{device or 'another device'}")
+                untracked = (current or {}).get('untracked')
+                self.log(f"⚠️ {Path(entry['_path']).name} " + (
+                    "differs from RomM's, and which came first isn't known" if untracked
+                    else f"changed here and on {device or 'another device'}"))
                 return self._resolve_save_conflict(
                     {'server_updated_at': (current or {}).get('created_at'),
-                     'rom_id': entry['rom_id'], 'device_name': device},
+                     'rom_id': entry['rom_id'], 'device_name': device,
+                     'untracked': untracked},
                     entry['_path'], entry.get('updated_at'))
 
             try:
@@ -20618,10 +20726,13 @@ class AutoSyncManager(_SwitchAddOns):
             if local and server == unit.contents(local.data):
                 return 'local'
             device = ((current or {}).get('device') or {}).get('name')
-            self.log(f"⚠️ {unit.name} changed here and on {device or 'another device'}")
+            untracked = (current or {}).get('untracked')
+            self.log(f"⚠️ {unit.name} " + (
+                "differs from RomM's, and which came first isn't known" if untracked
+                else f"changed here and on {device or 'another device'}"))
             return self._resolve_save_conflict(
                 {'server_updated_at': (current or {}).get('created_at'),
-                 'rom_id': rom_id, 'device_name': device},
+                 'rom_id': rom_id, 'device_name': device, 'untracked': untracked},
                 entry['_path'], entry.get('updated_at'))
 
         def push(start_channel):

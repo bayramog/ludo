@@ -729,7 +729,10 @@ class ChannelSync:
                 emulator, core, choose):
         """Both sides moved: keep the local save on top of the current, take
         the server's, or leave both for the user."""
-        choice = choose(current_snap) if choose else 'skip'
+        # Nothing held (new here, or synced before channels): that both sides
+        # changed is then a guess, and the prompt must not claim it.
+        choice = (choose({**current_snap, 'untracked': held is None})
+                  if choose else 'skip')
         if choice == 'local':
             on_top = Action('push', expected_current_id=current_snap['id'],
                             parent_id=held.id if held else None)

@@ -79,6 +79,7 @@ DESKTOP_HOST = HostProfile(
     asset_suffix=f"-{DESKTOP_ARCH}.AppImage",
     download_dir=Path.home() / ".config" / "ludo" / "updates",
     name="desktop",
+    ingame_menu=sys.platform == "linux",
 )
 
 STATIC_ROOT = Path(__file__).resolve().parent.parent / "dist"

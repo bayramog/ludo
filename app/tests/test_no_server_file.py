@@ -91,6 +91,16 @@ async def test_picker_lists_versions_without_a_file(b):
     assert r['no_file_ids'] == [7]
 
 
+async def test_counting_collections_walks_the_library_once(b):
+    walks = []
+    b._games_index = lambda: walks.append(1) or {9: GOOD}
+    b._variant_parent_index = lambda games=None: walks.append(2) or {}
+    b._romm_collections = [{'name': str(i), 'rom_ids': [9]} for i in range(50)]
+    r = await b.get_library_groups('collection')
+    assert [g['count'] for g in r['groups'] if g['kind'] == 'collection'] == [1] * 50
+    assert len(walks) <= 4
+
+
 def test_collection_count_matches_its_tiles(b):
     parent = dict(GOOD, _sibling_files=[{'id': 7, 'has_file_on_disk': False},
                                         {'id': 8, 'has_file_on_disk': False},
