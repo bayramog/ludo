@@ -9,6 +9,10 @@ install that fails leaves the game as it was.
 RPCS3 does the installing (rpcs3_standalone); it needs no window, firmware or
 key for it. A manifest per title says which files Ludo put there. Any other
 file in the folder was written by the game, and stays with it.
+
+A DLC can go in another folder: one of its own, or that of the disc version,
+which may be installed too. Those files are added to what is there, and a
+record per game, its extras, says which they are.
 """
 import contextlib
 import hashlib
@@ -55,6 +59,126 @@ def manifest(records, drive, title_id):
     return data if isinstance(data, dict) else {}
 
 
+# ── DLC in other folders ────────────────────────────────────────────────────
+
+def extras(records, drive, title_id):
+    """What Ludo installed for this title outside its folder:
+    {'folders': {name: {'files', 'dlc'}}, 'licences'}."""
+    return _read_extras(_extras_path(records, drive, title_id))
+
+
+def _extras_path(records, drive, title_id):
+    return _manifest_path(records, drive, title_id).with_name(f'{title_id}.extras.json')
+
+
+def _read_extras(path):
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+        return {'folders': dict(data['folders']), 'licences': list(data['licences'])}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {'folders': {}, 'licences': []}
+
+
+def _write_extras(records, drive, title_id, data):
+    path = _extras_path(records, drive, title_id)
+    if data['folders'] or data['licences']:
+        _write_json(path, data)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def _all_extras(records, drive, but=''):
+    """[(title id, its extras)] of every title in this drive except ``but``."""
+    found = _manifest_path(records, drive, 'x').parent.glob('*.extras.json')
+    return [(owner, _read_extras(p)) for p in sorted(found)
+            for owner in [p.name[:-len('.extras.json')]] if owner != but]
+
+
+def _claimed(records, drive, folder, but=''):
+    """The files in ``folder`` that are some title's extras."""
+    return {f for _owner, e in _all_extras(records, drive, but)
+            for f in e['folders'].get(folder, {}).get('files', [])}
+
+
+def _extra_ids(known):
+    return [i for part in known['folders'].values() for i in part['dlc']]
+
+
+def _with(one, two):
+    """Both extras as one."""
+    folders = {}
+    for name in [*one['folders'], *two['folders']]:
+        a, b = (e['folders'].get(name, {'files': [], 'dlc': []}) for e in (one, two))
+        folders[name] = {**a, **b, **{k: list(dict.fromkeys([*a[k], *b[k]]))
+                                      for k in ('files', 'dlc')}}
+    return {'folders': folders,
+            'licences': list(dict.fromkeys([*one['licences'], *two['licences']]))}
+
+
+def _put_extras(records, drive, title_id, staged, packages):
+    """Add the staged files of ``packages`` to their folders, and take out the
+    extras this title had before that are not among them. A file that is
+    another title's, or was not Ludo's, stays as it is."""
+    before, by_folder = extras(records, drive, title_id), {}
+    for p in packages:
+        by_folder.setdefault(p.home(title_id), []).append(p.content_id)
+    now, moves = {'folders': {}, 'licences': []}, []
+    for name, ids in by_folder.items():
+        src, dst = staged / 'game' / name, drive / 'game' / name
+        mine = set(before['folders'].get(name, {}).get('files', []))
+        others = (set(manifest(records, drive, name).get('files', []))
+                  | _claimed(records, drive, name, but=title_id))
+        files = []
+        for rel in sorted(_files(src)):
+            there = os.path.lexists(dst / rel)
+            if not there or rel in mine and rel not in others:
+                moves.append((src / rel, dst / rel))
+            if not there or rel in mine or rel in others:
+                files.append(rel)
+        now['folders'][name] = {'files': files, 'dlc': ids}
+    if packages:
+        now['licences'] = _place_licences(records, drive, staged, before, packages)
+    # Both until it is done, so what a cut short one leaves is known as Ludo's.
+    _write_extras(records, drive, title_id, _with(before, now))
+    for src, dst in moves:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(src, dst)
+    for name, part in before['folders'].items():
+        folder = drive / 'game' / name
+        keep = {*now['folders'].get(name, {}).get('files', []),
+                *manifest(records, drive, name).get('files', []),
+                *_claimed(records, drive, name, but=title_id)}
+        _take_out(folder, set(part['files']) - keep)
+    others = _licences(records, drive, but=_extras_path(records, drive, title_id))
+    for name in set(before['licences']) - set(now['licences']) - others:
+        (_exdata(drive) / name).unlink(missing_ok=True)
+    _write_extras(records, drive, title_id, now)
+
+
+def _take_out(folder, files):
+    """Delete ``files`` from ``folder``, and the folders that leaves empty."""
+    if not files:
+        return
+    for rel in files:
+        (folder / rel).unlink(missing_ok=True)
+    for top, _dirs, _names in os.walk(folder, topdown=False):
+        with contextlib.suppress(OSError):
+            os.rmdir(top)       # only the empty ones go
+
+
+def _move_extras(records, folder, old, new, won):
+    """moved(), for what is some title's extras in ``folder``."""
+    theirs = [(o, e['folders'][folder], e['licences']) for o, e in _all_extras(records, old)
+              if folder in e['folders']]
+    if won is None:     # nor is what was known of a folder deleted since
+        for owner, e in _all_extras(records, new):
+            if e['folders'].pop(folder, None):
+                _write_extras(records, new, owner, e)
+    for owner, part, licences in theirs:
+        _write_extras(records, new, owner, _with(
+            extras(records, new, owner), {'folders': {folder: part}, 'licences': licences}))
+
+
 def moved(records, title_id, old, new, won=None):
     """A title's folder was brought from one drive to another: so is its
     manifest. The old one stays, as the folder does when it was copied.
@@ -62,6 +186,7 @@ def moved(records, title_id, old, new, won=None):
     ``won``: None when only ``old`` had the title. Else the two folders were
     made one, and it says whether ``old``'s version was the newer.
     """
+    _move_extras(records, title_id, old, new, won)
     theirs, mine = manifest(records, old, title_id), manifest(records, new, title_id)
     if won is None:
         if theirs:
@@ -89,14 +214,22 @@ def installed(records, drive, title_id):
     a version is one the game made, and counts as Ludo's to add to.
     """
     folder = Path(drive) / 'game' / title_id
+    elsewhere = [i for name, part in extras(records, drive, title_id)['folders'].items()
+                 if (Path(drive) / 'game' / name).is_dir() for i in part['dlc']]
     if not folder.is_dir():
-        return None
+        return ({'version': '', 'update': '', 'dlc': elsewhere, 'managed': True}
+                if elsewhere else None)
     known = manifest(records, drive, title_id)
     version = ps3_games.read_sfo(folder / 'PARAM.SFO').get('APP_VER', '')
+    if not known.get('files') and 'PARAM.SFO' in _claimed(records, drive, title_id):
+        left = {e['folders'].get(title_id, {}).get('left')
+                for _owner, e in _all_extras(records, drive)}
+        if version <= '01.00' or version in left:
+            version = ''    # that is of a DLC installed for another edition
     managed = bool(known.get('files')) or not version
     update = known.get('update', '') if managed else version if version > '01.00' else ''
-    return {'version': version, 'update': update, 'dlc': known.get('dlc', []),
-            'managed': managed}
+    return {'version': version, 'update': update,
+            'dlc': [*known.get('dlc', []), *elsewhere], 'managed': managed}
 
 
 def _files(folder):
@@ -220,17 +353,23 @@ def _own_files(records, drive, title_id, version):
     """The files of an installed title that are the game's, not a package's."""
     folder = Path(drive) / 'game' / title_id
     known = manifest(records, drive, title_id)
+    others = _claimed(records, drive, title_id)
     if known.get('files'):
-        return _files(folder) - set(known['files'])
+        return _files(folder) - (set(known['files']) - others)
     # Not Ludo's: what an older version holds, a newer one has or replaces, so
     # the rest is the game's. Going back, there is no telling.
     had = ps3_games.read_sfo(folder / 'PARAM.SFO').get('APP_VER', '')
-    return _files(folder) if folder.is_dir() and had <= version else set()
+    if not folder.is_dir():
+        return set()
+    return _files(folder) if had <= version else _files(folder) & others
 
 
 def install(exe, drive, title_id, packages, records, *, replace_foreign=False,
-            running=ps3_games.is_running, run=subprocess.run, env=None, progress=None):
-    """Make ``title_id``'s folder in ``drive`` from ``packages``, in order.
+            running=ps3_games.is_running, run=subprocess.run, env=None, progress=None,
+            only_extras=False):
+    """Make ``title_id``'s folder in ``drive`` from ``packages``, in order, and
+    add the DLC among them that goes elsewhere. When only one of the two
+    changes, the other is left alone, and always with ``only_extras``.
 
     With none, what Ludo installed is taken out. Raises PackageError; the game
     is then as it was. 'foreign' means the folder is not Ludo's, and asks for
@@ -247,10 +386,41 @@ def install(exe, drive, title_id, packages, records, *, replace_foreign=False,
             raise PackageError('failed', 'The PS3 folder was linked to another one meanwhile.')
         now = installed(records, drive, title_id)
         foreign = bool(now and not now['managed'])
-        if foreign and not replace_foreign:
+        if foreign and not replace_foreign and parts()[0]:
             raise PackageError('foreign', 'This game was installed outside Ludo.',
                                version=now['version'])
         return now, foreign
+
+    main = [p for p in packages if p.home(title_id) == title_id]
+    extra = [p for p in packages if p.home(title_id) != title_id]
+    last = next((p.version for p in reversed(main) if p.kind == 'update'), '')
+
+    def same_main():
+        now, known = installed(records, drive, title_id), manifest(records, drive, title_id)
+        if now and not now['managed']:
+            return last == now['update'] and all(p.kind != 'dlc' for p in main)
+        if not main or not known.get('files'):
+            return not main and not known.get('files')
+        return ((drive / 'game' / title_id).is_dir() and last == known.get('update', '')
+                and {p.content_id for p in main if p.kind != 'update'} == set(known['dlc']))
+
+    def same_extras():
+        known = extras(records, drive, title_id)
+        return ({p.content_id for p in extra} == set(_extra_ids(known))
+                and all((drive / 'game' / name).is_dir() for name in known['folders']))
+
+    def parts():
+        """(is the title's own folder to be made anew, are its extras?) Both
+        when nothing changes: the user is putting right what is there."""
+        own, others = (True, False) if only_extras else (same_main(), same_extras())
+        return (True, True) if own and others else (not own, not others)
+
+    def without_packages(foreign):
+        if do_main:
+            _remove(records, drive, title_id, foreign)
+        if do_main or not foreign and not manifest(records, drive, title_id):
+            # Kept as a choice: nothing is not the same as never installed.
+            _write_manifest(records, drive, title_id, _manifest())
 
     with _alone(records):
         try:
@@ -258,13 +428,16 @@ def install(exe, drive, title_id, packages, records, *, replace_foreign=False,
                 drive.mkdir(parents=True, exist_ok=True)
                 ps3_link.put_back(drive)
                 _now, foreign = look()
+                do_main, do_extras = parts()
+                packages = [*(main if do_main else []), *(extra if do_extras else [])]
                 if not packages:
-                    _remove(records, drive, title_id, foreign)
-                    # Kept as a choice: nothing is not the same as never installed.
-                    _write_manifest(records, drive, title_id, _manifest())
+                    without_packages(foreign)
+                    if do_extras:
+                        _put_extras(records, drive, title_id, None, [])
                     return
             work = ps3_link.beside(drive) / ps3_link.WORK
-            _check_room(drive, work.parent, packages, drive / 'game' / title_id if foreign else None)
+            _check_room(drive, work.parent, packages,
+                        drive / 'game' / title_id if foreign and do_main else None)
             work.mkdir(exist_ok=True)
             total = sum(p.size for p in packages)
             from .sync_core import _unpack_progress
@@ -272,19 +445,29 @@ def install(exe, drive, title_id, packages, records, *, replace_foreign=False,
                 # A folder per run: an RPCS3 that outlived its Ludo goes on
                 # writing in the one it was given.
                 staged = _run_rpcs3(exe, packages, Path(tempfile.mkdtemp(dir=work)), run, env)
+            for p in extra if do_extras else ():
+                if not (staged / 'game' / p.home(title_id)).is_dir():
+                    raise PackageError('failed', f'RPCS3 could not install {p.file_name}.',
+                                       file_name=p.file_name)
+            if not (main and do_main):
+                with ps3_link.LOCK:
+                    _now, foreign = look()
+                    without_packages(foreign)
+                    _put_extras(records, drive, title_id, staged, extra)
+                log.info("PS3: installed %d DLC for %s in other folders", len(extra), title_id)
+                return
             new = staged / 'game' / title_id
             version = ps3_games.read_sfo(new / 'PARAM.SFO').get('APP_VER', '')
-            last = next((p.version for p in reversed(packages) if p.kind == 'update'), '')
             if not new.is_dir() or (last and version != last):
                 raise PackageError('failed', 'RPCS3 did not install this version.')
             placed = _files(new)
             with ps3_link.LOCK:
                 now, foreign = look()
                 known = manifest(records, drive, title_id)
-                if now:
+                if (drive / 'game' / title_id).is_dir():
                     _carry_over(drive / 'game' / title_id, new,
                                 _own_files(records, drive, title_id, version), copy=foreign)
-                licences = _place_licences(drive, staged, known, packages)
+                licences = _place_licences(records, drive, staged, known, main)
                 if not foreign:
                     # Both sets until the swap is done, so none passes for the
                     # game's own if it is cut short.
@@ -294,9 +477,12 @@ def install(exe, drive, title_id, packages, records, *, replace_foreign=False,
                         known.get('dlc', []), known.get('update', '')))
                 _swap(drive / 'game' / title_id, new, work, foreign)
                 _write_manifest(records, drive, title_id, _manifest(
-                    placed, licences, [p.content_id for p in packages if p.kind != 'update'], last))
-                for name in set(known.get('licences', [])) - set(licences):
+                    placed, licences, [p.content_id for p in main if p.kind != 'update'], last))
+                for name in (set(known.get('licences', [])) - set(licences)
+                             - _licences(records, drive, but=_manifest_path(records, drive, title_id))):
                     (_exdata(drive) / name).unlink(missing_ok=True)
+                if do_extras:
+                    _put_extras(records, drive, title_id, staged, extra)
             log.info("PS3: installed %s, version %s, %d package(s)",
                      title_id, version or 'as released', len(packages))
         except OSError as e:
@@ -346,6 +532,17 @@ def _keep_aside(folder, beside):
     return ps3_link.free_name(kept / folder.name)
 
 
+def _licences(records, drive, but=None):
+    """Every licence Ludo has put in this drive, for any title. ``but``: the
+    one record not to count, a path."""
+    out = set()
+    for path in _manifest_path(records, drive, 'x').parent.glob('*.json'):
+        with contextlib.suppress(OSError, ValueError, AttributeError):
+            if path != but:
+                out |= set(json.loads(path.read_text(encoding='utf-8')).get('licences', []))
+    return out
+
+
 def _exdata(drive):
     return Path(drive) / 'home' / ps3_games.USER / 'exdata'
 
@@ -354,16 +551,17 @@ def _licence_here(drive, package):
     return any((_exdata(drive) / f'{package.content_id}{s}').is_file() for s in LICENCES)
 
 
-def _place_licences(drive, staged, before, packages):
+def _place_licences(records, drive, staged, before, packages):
     """Copy the staged licences the drive lacks. The names of those Ludo has
-    put there, now or before, that ``packages`` need."""
+    put there, now or before, for this title or another, that ``packages`` need."""
     target, ours = _exdata(drive), set(before.get('licences', []))
     target.mkdir(parents=True, exist_ok=True)
     needed = {p.content_id for p in packages}
+    known = ours | _licences(records, drive)
     now = {name for name in ours if Path(name).stem in needed}
     for src in ps3_link.children(_exdata(staged), Path.is_file):
-        if src.name.lower().endswith(LICENCES) and (
-                src.name in ours or not (target / src.name).exists()):
+        if src.name.lower().endswith(LICENCES) and src.stem in needed and (
+                src.name in known or not (target / src.name).exists()):
             shutil.copyfile(src, target / src.name)
             now.add(src.name)
     return sorted(now)
@@ -372,6 +570,8 @@ def _place_licences(drive, staged, before, packages):
 def untouched(records, drive, title_id):
     """True for a title nobody has installed or chosen anything for yet."""
     known, now = manifest(records, drive, title_id), installed(records, drive, title_id)
+    if extras(records, drive, title_id)['folders']:
+        return False
     if known.get('files'):
         return now is None      # its folder was deleted since
     return not known and (now is None or now['managed'])
@@ -423,7 +623,10 @@ def settle_disc(root, drive, title_id, records):
 
 
 def _write_manifest(records, drive, title_id, data):
-    path = _manifest_path(records, drive, title_id)
+    _write_json(_manifest_path(records, drive, title_id), data)
+
+
+def _write_json(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + '.tmp')
     tmp.write_text(json.dumps(data), encoding='utf-8')
@@ -438,12 +641,14 @@ def _remove(records, drive, title_id, foreign):
         return
     if not known:
         return
-    for rel in known.get('files', []):
-        (folder / rel).unlink(missing_ok=True)
-    for top, _dirs, _names in os.walk(folder, topdown=False):
-        with contextlib.suppress(OSError):
-            os.rmdir(top)       # only the empty ones go
-    for name in known.get('licences', []):
+    for owner, e in _all_extras(records, drive):
+        part = e['folders'].get(title_id, {})
+        if 'PARAM.SFO' in part.get('files', []):    # stays, with this version in it
+            part['left'] = ps3_games.read_sfo(folder / 'PARAM.SFO').get('APP_VER', '')
+            _write_extras(records, drive, owner, e)
+    _take_out(folder, set(known.get('files', [])) - _claimed(records, drive, title_id))
+    mine = _manifest_path(records, drive, title_id)
+    for name in set(known.get('licences', [])) - _licences(records, drive, but=mine):
         (_exdata(drive) / name).unlink(missing_ok=True)
     _manifest_path(records, drive, title_id).unlink(missing_ok=True)
     log.info("PS3: took out what Ludo had installed of %s", title_id)
@@ -451,6 +656,9 @@ def _remove(records, drive, title_id, foreign):
 
 def remove_own(drive, title_id, records, running=ps3_games.is_running):
     """Take out what Ludo installed of a game being deleted, and nothing else."""
-    if drive and manifest(records, drive, title_id):
-        install(None, drive, title_id, [], records, running=running)
+    if not drive:
+        return
+    known = manifest(records, drive, title_id)
+    if known or extras(records, drive, title_id)['folders']:
+        install(None, drive, title_id, [], records, running=running, only_extras=not known)
         _manifest_path(records, drive, title_id).unlink(missing_ok=True)

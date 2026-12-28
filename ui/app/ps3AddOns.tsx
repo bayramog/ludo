@@ -41,6 +41,9 @@ const PROBLEM: Record<string, () => string> = {
   'archive': () => t('ps3addons.badArchive'),
 };
 
+// A PSN game can use the DLC of its disc version, which has another title id.
+const madeFor = (d: any): string => (d.made_for ? t('ps3addons.madeFor', { title: d.made_for }) : '');
+
 // The DLC to have, ticked one by one, then installed together.
 function DlcModal({ dlc, server, onApply, closeModal }: {
   dlc: any[]; server: any[]; onApply: (keys: string[]) => void; closeModal?: () => void;
@@ -67,8 +70,10 @@ function DlcModal({ dlc, server, onApply, closeModal }: {
       { key: 'all', label: t('ps3addons.all'), keepOpen: true, icon: null,
         trailing: <V2Switch checked={all} />, onSelect: () => setOn(new Set(all ? [] : usable)) },
       ...dlc.map((d) => row(String(d.id), label(d.file_name),
-        d.gone ? t('ps3addons.packageMissing') : d.no_licence ? t('ps3addons.licenceMissing') : '')),
-      ...server.map((d) => row(String(d.key), label(d.file_name), `${t('eden.onRomm')} · ${fmtBytes(d.size)}`)),
+        d.gone ? t('ps3addons.packageMissing') : [madeFor(d), d.no_licence ? t('ps3addons.licenceMissing') : '']
+          .filter(Boolean).join(' · '))),
+      ...server.map((d) => row(String(d.key), label(d.file_name),
+        [madeFor(d), t('eden.onRomm'), fmtBytes(d.size)].filter(Boolean).join(' · '))),
     ]} />
   );
 }
