@@ -139,7 +139,7 @@ def _certificate_key(boot, flash):
         return None
 
 
-def consoles(drive, system_dir, disc, title_id, home=None, create=False):
+def consoles(drive, system_dir, disc, title_id, home=None, create=False, *, machine=None):
     """The consoles that sign this game's saves on ``drive``, the one that
     reads them first; none when its keys can't be read.
 
@@ -150,7 +150,8 @@ def consoles(drive, system_dir, disc, title_id, home=None, create=False):
         return [found] if found else []
     game_key = xbox_sign.disc_signature_key(disc, title_id)
     out = []
-    for eeprom, boot, flash in _xemu_machines(drive, system_dir, home) if game_key else ():
+    machines = [machine] if machine else _xemu_machines(drive, system_dir, home)
+    for eeprom, boot, flash in machines if game_key else ():
         cert = _certificate_key(boot, flash)
         try:
             if create and cert and not out and not eeprom.exists():
@@ -409,6 +410,9 @@ def restore_folder(unit, hdd, title_id):
 
 def is_running():
     """Is a standalone xemu running?"""
+    if os.name == 'nt':
+        from . import windows_emulators
+        return bool(windows_emulators.pids('xemu'))
     try:
         import psutil
     except ImportError:

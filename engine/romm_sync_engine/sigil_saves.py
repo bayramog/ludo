@@ -492,7 +492,7 @@ def _strings(keep, values):
 
 
 def _sync(unit, game, layout, content_path, save_root, *, listing, options, game_ids,
-          state, mode, overwrite_local, claimed, repair, profile):
+          state, mode, overwrite_local, claimed, repair, profile, disk_writer=None):
     lib = _need()
     keep = []
     base, implied = save_base(layout, save_root)
@@ -555,6 +555,8 @@ def _sync(unit, game, layout, content_path, save_root, *, listing, options, game
         return lib.sigil_io_open_file(os.path.join(root_b, rel)) or None
 
     def write_member(_ctx, rel, data, length):
+        if disk_writer is not None:
+            return -1
         path = os.path.join(root_b, rel)
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -570,16 +572,22 @@ def _sync(unit, game, layout, content_path, save_root, *, listing, options, game
         # Stored before returning: sigil orders these writes so a stop between
         # two of them leaves the image whole.
         try:
+            if disk_writer is not None:
+                disk_writer(os.path.join(root_b, rel), offset,
+                            ctypes.string_at(data, length) if length else b'')
+                return 0
             with open(os.path.join(root_b, rel), 'r+b') as f:
                 f.seek(offset)
                 f.write(ctypes.string_at(data, length) if length else b'')
                 f.flush()
                 os.fsync(f.fileno())
-        except OSError:
+        except (OSError, ValueError, OverflowError):
             return -1
         return 0
 
     def remove_member(_ctx, rel):
+        if disk_writer is not None:
+            return -1
         try:
             if rel.endswith(b'/'):
                 os.rmdir(os.path.join(root_b, rel))
@@ -636,11 +644,11 @@ def collect(game, layout, content_path, save_root, *, listing=None, options=None
 
 def restore(unit, game, layout, content_path, save_root, *, listing=None, options=None,
             game_ids=(), state=None, mode='managed', overwrite_local=False, claimed=(),
-            repair=False, profile=None):
+            repair=False, profile=None, disk_writer=None):
     """Write ``unit`` under ``save_root`` as ``layout`` keeps saves, then read
     it back. Every refusal (conflict, no space, no target, ambiguous...)
     writes nothing and raises SigilError naming the problem."""
     return _sync(bytes(unit), game, layout, content_path, save_root, listing=listing,
                  options=options, game_ids=game_ids, state=state, mode=mode,
                  overwrite_local=overwrite_local, claimed=claimed, repair=repair,
-                 profile=profile)
+                 profile=profile, disk_writer=disk_writer)

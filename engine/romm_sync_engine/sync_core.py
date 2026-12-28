@@ -1402,6 +1402,9 @@ STANDALONE_EMULATORS = {
 # value), and without that the platform stays on RetroArch. Same spec shape as
 # above, so detection and the build picker work unchanged.
 OPTIONAL_STANDALONE_EMULATORS = {**pcsx2_standalone.specs(), **rpcs3_standalone.specs()}
+if IS_WINDOWS:
+    from . import windows_xemu
+    OPTIONAL_STANDALONE_EMULATORS['xemu'] = windows_xemu.SPEC
 
 
 def standalone_spec(key):
@@ -10313,12 +10316,19 @@ class RetroArchInterface:
             'windows 3.': ['dosbox_pure'],
     }
 
-    def standalone_emulator_status(self, platform_name, platform_slug=None):
+    def standalone_emulator_status(self, platform_name, platform_slug=None, *, rom=None):
         """What we know about the standalone emulator for a platform, or {}.
 
         {key, name, executable, installed} — empty when the platform is served
         by libretro cores like everything else.
         """
+        if IS_WINDOWS and retrodeck_xemu.covers(platform_name, platform_slug):
+            from . import windows_xemu
+            try:
+                return windows_xemu.status(self, rom)
+            except (OSError, ValueError) as exc:
+                return {'key': 'xemu', 'name': 'xemu', 'optional': True,
+                        'installed': False, 'executable': '', 'error': str(exc)}
         match = standalone_emulator_for_platform(platform_name, platform_slug)
         if not match:
             return (self._retrodeck_emulator_status(platform_name, platform_slug)
@@ -10335,6 +10345,11 @@ class RetroArchInterface:
                 return {}
         return {'key': key, 'name': spec['name'], 'executable': exe,
                 'installed': bool(exe)}
+
+    def _standalone_for_launch(self, name, slug, rom):
+        if IS_WINDOWS and retrodeck_xemu.covers(name, slug):
+            return self.standalone_emulator_status(name, slug, rom=rom)
+        return self.standalone_emulator_status(name, slug)
 
     def wiiu_on_core(self, executable=None):
         """Do Wii U games run on RetroArch's Cemu core here?
@@ -10518,6 +10533,11 @@ class RetroArchInterface:
                     active = ((self._optional_standalone_pinned(key)
                                and standalone_usable(spec, exe))
                               or key == self._only_standalone(spec['platforms'][0])[0])
+                    if key == 'xemu' and IS_WINDOWS:
+                        own = self.standalone_emulator_status('Xbox', 'xbox')
+                        active = bool(own)
+                        if active:
+                            exe = own['executable']
                 else:
                     active = key not in switch_emulators.KEYS or key == switch_key
                     if key == 'cemu' and not self.standalone_emulator_status('', 'wiiu'):
@@ -10743,19 +10763,27 @@ class RetroArchInterface:
             rom_path = ps3_games.resolve_rom(rom_path) or rom_path
             if Path(rom_path).suffix.lower() == '.pkg':
                 return None, ps3_games.PKG_MESSAGE
-        standalone = self.standalone_emulator_status(platform_name, platform_slug)
+        standalone = self._standalone_for_launch(platform_name, platform_slug, rom_path)
         if IS_WINDOWS and pcsx2_standalone.covers(platform_name, platform_slug):
             pin = self.get_core_override(platform_slug) if platform_slug else ''
             if pin in ('standalone:pcsx2', 'standalone:armsx2') and not standalone:
                 return None, 'The selected PS2 emulator is missing or lacks -gamecfg support.'
         if standalone:
             if not standalone['installed']:
+                if IS_WINDOWS and standalone['key'] == 'xemu':
+                    return None, standalone.get('error') or 'The selected xemu build is unavailable.'
                 if IS_WINDOWS and standalone['key'] == 'rpcs3':
                     return None, 'The selected RPCS3 build is missing or lacks headless package support.'
                 return None, (f"{standalone['name']} is not installed — "
                               f"{platform_name} needs it, no core can run it")
             key = standalone['key']
             if key == 'xemu':
+                if IS_WINDOWS:
+                    from . import windows_xemu
+                    try:
+                        return windows_xemu.launch(standalone['executable'], rom_path, self.settings), None
+                    except (OSError, ValueError) as exc:
+                        return None, str(exc)
                 err = retrodeck_xemu.prepare()
                 return (None, err) if err else (retrodeck_xemu.command(rom_path), None)
             if key == 'rpcs3' and standalone.get('optional'):
@@ -11842,7 +11870,7 @@ class RetroArchInterface:
     def launch_game(self, rom_path, platform_name=None, core_name=None,
                     entry_slot=None, platform_slug=None):
         """Launch a game in RetroArch (or the platform's standalone emulator)."""
-        standalone = self.standalone_emulator_status(platform_name, platform_slug)
+        standalone = self._standalone_for_launch(platform_name, platform_slug, rom_path)
         # The RetroArch guard is skipped for standalone platforms on purpose:
         # Eden playing a Switch ROM does not need RetroArch to be installed.
         if not standalone and not self.retroarch_executable:
@@ -11871,6 +11899,8 @@ class RetroArchInterface:
 
             # Launch RetroArch with debugging (don't capture output to see what happens)
             result = subprocess.Popen(cmd,
+                                    cwd=(str(Path(cmd[0]).parent) if IS_WINDOWS
+                                         and standalone.get('key') == 'xemu' else None),
                                     stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE,
                                     text=True,
@@ -15825,7 +15855,7 @@ class AutoSyncManager:
                     up['rpcs3'], up['ryujinx'], up['xenia'], up['pcsx2'],
                     up['vita3k'])
         return (self.is_retroarch_running(), emulator_saves.eden_is_running(),
-                emulator_saves.cemu_is_running(), xbox_saves.is_running(),
+                emulator_saves.cemu_is_running(), self._xemu_running(),
                 ps3_games.is_running(), emulator_saves.ryujinx_is_running(),
                 xenia.is_running(), bool(self._pcsx2_running()),
                 retrodeck_vita3k.is_running())
@@ -17947,6 +17977,12 @@ class AutoSyncManager:
         elif platform == 'psvita':
             found = vita_games.game_source(local) if local.exists() else None
             discs = [found] if found else []
+        elif platform == 'xbox' and IS_WINDOWS and local.is_dir():
+            from . import windows_xemu
+            try:
+                discs = [windows_xemu.disc_path(game.get('local_path'))]
+            except ValueError:
+                return None
         elif local.is_dir():
             discs = sorted((f for f in local.rglob('*') if f.is_file()),
                            key=lambda f: f.stat().st_size, reverse=True)[:1]
@@ -17957,6 +17993,9 @@ class AutoSyncManager:
         disc = discs[0]
         cache = self.__dict__.setdefault('_disc_games', {})
         key = (platform, str(disc), disc.stat().st_mtime)
+        if IS_WINDOWS and platform == 'xbox':
+            from .windows_retrobat import identity
+            key = (platform, str(disc), identity(disc))
         if key not in cache:
             result = title_ids._Sigil.get().extract(disc, platform=platform)
             found = sigil_saves.Game.from_result(platform, result)
@@ -18035,17 +18074,13 @@ class AutoSyncManager:
         standalone xemu's, then hakuX-lr's folder."""
         system_dir = self._xbox_system_dir()
         images = [xbox_saves.core_hdd(system_dir)] if system_dir else []
-        if IS_WINDOWS:
-            from . import windows_retrobat
-            folder = windows_retrobat.reader(self.retroarch, 'xemu')
-            if folder:
-                disk = folder / 'xbox_hdd.qcow2'
-                if disk.is_file() and not disk.is_symlink():
-                    images.append(disk)
+        # Windows standalone machines use a single selected drive via windows_xemu.
+        if not IS_WINDOWS:
+            images += xbox_saves.standalone_hdds()
         # RetroDECK points both at one drive, and a path can reach it through a
         # link (/home on Bazzite), so compare the files, not the spelling.
         by_file = {}
-        for p in images + xbox_saves.standalone_hdds():
+        for p in images:
             if p.is_file():
                 by_file.setdefault(p.resolve(), p)
         folder = self._xbox_folder_drive(rom_id)
@@ -18053,9 +18088,15 @@ class AutoSyncManager:
             by_file.setdefault(folder.resolve(), folder)
         return list(by_file.values())
 
+    def _xemu_running(self):
+        if IS_WINDOWS:
+            from . import windows_emulators
+            return bool(windows_emulators.pids('xemu', getattr(self, 'settings', None)))
+        return xbox_saves.is_running()
+
     def _xbox_running(self):
         """Is an emulator that holds an Xbox drive open running?"""
-        return bool(self.is_retroarch_running() or xbox_saves.is_running())
+        return bool(self.is_retroarch_running() or self._xemu_running())
 
     def _xbox_collect(self, rom_id, image, title_data=False):
         """(Sigil game, unit bytes) for this game's saves on one drive, or None.
@@ -18073,7 +18114,7 @@ class AutoSyncManager:
             return (game, data) if data and xbox_saves.has_save(data) else None
         st = Path(image).stat()
         cache = self.__dict__.setdefault('_xbox_collected', {})
-        mark = (st.st_mtime_ns, st.st_size, str(disc))
+        mark = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, str(disc), game.save_id)
         key = (rom_id, str(image))
         if key not in cache or cache[key][0] != mark:
             result = sigil_saves.collect(game, xbox_saves.LAYOUT, str(disc),
@@ -18103,6 +18144,18 @@ class AutoSyncManager:
             return units
         for g in games:
             rom_id = g.get('rom_id')
+            if IS_WINDOWS:
+                from . import windows_xemu
+                try:
+                    selected = windows_xemu.snapshot(self, rom_id)
+                    if selected is not None:
+                        row = windows_xemu.unit(self, rom_id, selected)
+                        if row:
+                            units.append(row)
+                        continue
+                except (ValueError, OSError, sigil_saves.SigilError) as exc:
+                    logging.warning("Xbox save deferred for %s: %s", rom_id, exc)
+                    continue
             best = None
             for image in self._xbox_images(rom_id):
                 try:
@@ -18145,8 +18198,15 @@ class AutoSyncManager:
         return xbox_saves.consoles(image, self._xbox_system_dir(), disc,
                                    game.save_id, create=create)
 
-    def _restore_xbox_save(self, rom_id, data, backups):
-        """Write a server save onto every Xbox drive here; what was restored."""
+    def _restore_xbox_save(self, rom_id, data, backups, before=None):
+        """Windows uses the selected standalone drive or the existing core path."""
+        if IS_WINDOWS:
+            from . import windows_xemu
+            current = windows_xemu.snapshot(self, rom_id)
+            if current != before:
+                raise ValueError('Xbox save target changed during download.')
+            if current is not None:
+                return windows_xemu.restore(self, rom_id, data, backups, current)
         found = self._disc_game(rom_id, 'xbox')
         if not found:
             raise ValueError('the disc is not here to identify it')
@@ -18860,7 +18920,15 @@ class AutoSyncManager:
             self.log("ℹ️ Save-sync: PPSSPP is running; the save will restore "
                      "once it is closed.")
             return False
-        if platform == 'xbox' and xbox_saves.is_running():
+        xbox_before = None
+        if platform == 'xbox' and IS_WINDOWS:
+            from . import windows_xemu
+            try:
+                xbox_before = windows_xemu.snapshot(self, rom_id)
+            except (OSError, ValueError, sigil_saves.SigilError) as exc:
+                self.log(f"Save-sync: Xbox restore deferred: {exc}")
+                return False
+        elif platform == 'xbox' and xbox_saves.is_running():
             self.log("ℹ️ Save-sync: xemu is running; the save will restore "
                      "once it is closed.")
             return False
@@ -18897,7 +18965,7 @@ class AutoSyncManager:
         incoming.mkdir(parents=True, exist_ok=True)
         # A device ID makes the downloader acknowledge immediately. These
         # Windows restores can still be deferred after a successful download.
-        guarded = IS_WINDOWS and platform in ('ps3', 'xbox360')
+        guarded = IS_WINDOWS and platform in ('ps3', 'xbox', 'xbox360')
         if guarded:
             fd, path = tempfile.mkstemp(dir=incoming, suffix='.zip')
             os.close(fd)
@@ -18920,7 +18988,7 @@ class AutoSyncManager:
             elif platform == 'xbox360':
                 what = self._restore_xbox360_save(rom_id, staged, backups, xbox360_before)
             elif platform == 'xbox':
-                what = self._restore_xbox_save(rom_id, staged.read_bytes(), backups)
+                what = self._restore_xbox_save(rom_id, staged.read_bytes(), backups, xbox_before)
             elif platform == 'psp':
                 serial = (folder_saves.psp_serial_of_zip(staged)
                           or (self._rom_save_id(rom_id, 'psp') or '')[:9])

@@ -102,6 +102,35 @@ other account, other game and shared DLC. During a second download,
 start Canary or disconnect the drive and verify no restore is confirmed.
 The runtime runs `test_windows_xenia.py` with synthetic saves and packages.
 
+### Original Xbox on Windows
+
+Select xemu or pin `standalone:xemu` for Xbox. An explicit RetroArch core
+keeps its own drive. Select an Xbox disc image (.iso or .xiso.iso), or a
+folder containing one image. Ludo looks for xemu.toml next to xemu.exe
+or xemuw.exe, then in %APPDATA%\xemu\xemu. A data directory override
+selects the folder containing xemu.toml. Relative paths in [sys.files]
+use the executable directory. Supply your own MCPX, flash ROM and disk.
+Let xemu initialize its EEPROM before syncing.
+
+For RetroBat, start the game there first. Ludo checks the generated local
+TOML against emulatorLauncher.cfg, the Xbox save directory, the BIOS
+directory and the game's xemu_flashrom choice. Reopen the game in
+RetroBat after moving it or changing the firmware. Ludo leaves the TOML
+and firmware in place.
+
+Sync waits for xemu and RetroArch to close. Sigil reads only the chosen
+title's save for upload. Local title data stays on the drive. Restores
+keep a per-game ZIP in save_backups/xbox/xemu and undo modified ranges
+on an I/O exception. A temporary undo log cannot recover a power loss.
+RomM receives the download confirmation only after a successful restore.
+
+The embedded suite runs test_windows_xemu.py with a disposable sparse
+FATX drive. For device acceptance, use an isolated profile and two owned
+games. Save in both, close xemu and sync. Restore the first, verify its
+progress and reopen the second to check its original save. Restore the
+first game's earlier version and check again. Repeat with xemu running
+and with a disconnected drive. Neither case should confirm a download.
+
 ### RetroBat device checks
 
 The embedded runtime suite runs `test_windows_retrobat.py` with synthetic
