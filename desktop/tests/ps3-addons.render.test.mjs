@@ -151,6 +151,15 @@ describe("PS3 updates & DLC", { skip: SKIP }, () => {
     await until(text, has("EP-GONE · package deleted"));
   }));
 
+  test("DLC made for the disc version says so, and is off", () => onFiles({ ...STATE,
+    dlc: [{ id: "KIT", file_name: "Kit.pkg", enabled: false, no_licence: false, made_for: "BCUS98245" }],
+    server_dlc: [{ key: "dlc/Move", file_name: "Move", size: 100000, made_for: "BCUS98245" }],
+  }, async ({ r, press, text }) => {
+    await press("0 of 1 installed");
+    await until(text, has("Kit · Made for BCUS98245", "Move · Made for BCUS98245 · On RomM"));
+    await shot(r, "made-for");
+  }));
+
   test("without RPCS3 it says so and offers nothing", () => onFiles({ ...STATE, why_not: "none", installed: null },
     async ({ asked, press, text }) => {
       await press("Original version");

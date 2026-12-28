@@ -374,3 +374,46 @@ def test_no_section_without_add_ons_and_no_choice_without_rpcs3(ps3):
     ps3._retroarch.ps3_installer = lambda: (None, None, 'retrodeck')
     assert state(ps3) == {'kind': None}
     assert not ps3._romm_client.fetched
+
+
+def test_a_psn_game_with_the_dlc_of_its_disc_version(ps3):
+    """LittleBigPlanet 2: the game is NPUA80662, its DLC BCUS98245 (#176)."""
+    n, d = 'NPUA80662', 'BCUS98245'
+    for f in ('PS3_DISC.SFB', 'PS3_GAME/PARAM.SFO'):
+        (ps3.game / f).unlink()
+    packages.write(ps3.game / 'Game.pkg', pkg('G', {'USRDIR/EBOOT.BIN': 'e'}, content=5, title=n))
+    packages.write(ps3.game / 'update/u.pkg', pkg('G', {'up': '1'}, '01.10', title=n))
+    packages.write(ps3.game / 'dlc/Kit.pkg', pkg('KIT', {'kit': 'k'}, title=d))
+    packages.write(ps3.game / 'dlc/Own.pkg', pkg('OWN', {'own': 'o'}, title=n))
+    ps3._romm_client.files = {
+        f'dlc/UP9000-{d}_00-MOVE.pkg': pkg('MOVE', {'move': 'm'}, title=d),
+        'dlc/Plain.pkg': pkg('PLAIN', {'plain': 'p'}, title=n)}
+    assert ps3._ps3_add_ons.install_downloaded(ROM, ps3.game) == ''
+    there = ps3.drive / 'game' / d
+    assert not there.exists(), "the user is to choose it"
+    s = state(ps3)
+    assert [(x['file_name'], x['made_for'], x['enabled']) for x in s['dlc']] == [
+        ('Kit.pkg', d, False), ('Own.pkg', '', True)], "and the game is no DLC of its own"
+    assert sorted(x['made_for'] for x in s['server_dlc']) == ['', d] and not s['problems']
+    kit, own = (x['id'] for x in s['dlc'])
+    move = next(x['key'] for x in s['server_dlc'] if x['made_for'])
+    assert choose(ps3, '01.10', [kit, own, move]) == {'status': 'ok'}
+    assert (there / 'kit').read_text() == 'k' and (there / 'move').read_text() == 'm'
+    assert all(x['enabled'] for x in state(ps3)['dlc'])
+    ps3._ps3_add_ons.forget(ps3.entry)
+    assert not there.exists() and not (ps3.drive / 'game' / n).exists()
+
+
+def test_dlc_for_another_folder_does_not_ask_about_a_game_put_there_by_hand(ps3):
+    folder = ps3.drive / 'game' / T
+    packages.write(folder / 'PARAM.SFO', packages.param_sfo(APP_VER='01.06', TITLE_ID=T))
+    ps3._romm_client.files = {}
+    packages.write(ps3.game / 'dlc/Kit.pkg', pkg('KIT', {'kit': 'k'}, title='BCUS98245'))
+    here(ps3, 'dlc/Track/Track.pkg')
+    kit, track = (next(x['id'] for x in state(ps3)['dlc'] if x['file_name'] == f)
+                  for f in ('Kit.pkg', 'Track.pkg'))
+    assert choose(ps3, '01.06', [kit]) == {'status': 'ok'}
+    assert (ps3.drive / 'game/BCUS98245/kit').exists()
+    assert choose(ps3, '01.06', [kit, track])['status'] == 'foreign'
+    ps3._ps3_add_ons.forget(ps3.entry)
+    assert not (ps3.drive / 'game/BCUS98245').exists() and folder.exists()

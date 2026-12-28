@@ -1235,6 +1235,7 @@
   "ps3addons.noSpace": "{{size}} of free space needed.",
   "ps3addons.portable": "This RPCS3 keeps its settings in a folder beside it. Use its AppImage to install updates.",
   "ps3addons.packageGone": "The package of {{file}} is no longer on this device, so it can't be installed again. Download it again, or untick it in the DLC list first.",
+  "ps3addons.madeFor": "Made for {{title}}",
   "ps3addons.packageMissing": "package deleted",
   "ps3addons.notDownloaded": "{{file}} could not be downloaded from RomM.",
   "ps3addons.damaged": "{{file}} is damaged or could not be opened.",

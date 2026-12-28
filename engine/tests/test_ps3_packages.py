@@ -31,7 +31,7 @@ T = 'BCES00569'
 RAP = b'0123456789abcdef'
 
 
-def pkg(name, files, version='', needs='', content=4, drm=3, title=T, platform=1):
+def pkg(name, files, version='', needs='', content=4, drm=3, title=T, platform=1, folder=''):
     """A package as the real ones start, with its files in clear."""
     bcd = lambda v: bytes.fromhex(v.replace('.', ''))   # noqa: E731
     meta = [(1, struct.pack('>I', drm)), (2, struct.pack('>I', content)),
@@ -39,6 +39,8 @@ def pkg(name, files, version='', needs='', content=4, drm=3, title=T, platform=1
             (8, b'\x85\0\0\0\0\0' + (bcd(version) if version else b'\0\0'))]
     if needs:
         meta.append((11, bcd(needs) + b'\0' * 6))
+    if folder:
+        meta.append((10, b'\0' * 8 + folder.encode() + b'\0'))
     table = b''.join(struct.pack('>II', k, len(v)) + v for k, v in meta)
     if version:
         files = {**files, 'PARAM.SFO': param_sfo(APP_VER=version, TITLE_ID=title).decode('latin1')}
@@ -64,7 +66,7 @@ def rpcs3(fails=()):
                 write(drive / 'home/00000001/exdata' / f.name, f.read_bytes())
                 continue
             p = pp.parse_header(f.read_bytes(), f.stat().st_size, f)
-            folder = drive / 'game' / p.title_id
+            folder = drive / 'game' / p.folder
             here = ps3_games.read_sfo(folder / 'PARAM.SFO').get('APP_VER', '')
             if p.needs and p.needs != here or p.content_id[20:].strip('0') in fails:
                 break
@@ -570,10 +572,128 @@ def unwritable(tmp):
         pi.ps3_link.ProcessLock.acquire = real
 
 
+def two_editions(tmp):
+    """A PSN game with its disc version's DLC (LittleBigPlanet), beside the disc."""
+    N, D = 'NPUA80662', 'BCUS98245'
+    psn, disc = tmp / 'ed/psn', tmp / 'ed/disc'
+    drive, rec, ex = tmp / 'ed/dev_hdd0', tmp / 'ed/rec', tmp / 'ed/dev_hdd0/home/00000001/exdata'
+    sfo = param_sfo(APP_VER='01.00', TITLE_ID=D).decode('latin1')
+    write(psn / 'Game.pkg', pkg('GAME', {'USRDIR/EBOOT.BIN': 'e'}, content=5, title=N))
+    write(psn / 'update/u.pkg', pkg('GAME', {'up': '1'}, '01.10', title=N))
+    write(psn / 'update/theirs.pkg', pkg('GAME', {}, '01.33', title=D))
+    write(psn / 'loose.pkg', pkg('LOOSE', {}, title=D))
+    kits = {n: pkg(n, {f'USRDIR/{n}': n, 'PARAM.SFO': sfo}, drm=2, title=D, folder=f)
+            for n, f in (('KIT', ''), ('MOVE', D), ('FAR', 'BCUS98148DLC0'))}
+    for n, data in kits.items():
+        write(psn / f'DLC/{n}/{n}.pkg', data)
+        write(psn / f'DLC/{n}/{n}.rap', RAP)
+        write(disc / f'dlc/{n}/{n}.pkg', data)
+        write(disc / f'dlc/{n}/{n}.rap', RAP)
+    write(psn / 'DLC/a game.pkg', pkg('A', {}, content=5, title=D))
+    write(disc / 'update/u.pkg', pkg('UP', {'eboot': '133', 'USRDIR/KIT': 'KIT'}, '01.33', title=D))
+    here = pp.scan(psn, '', tmp)
+    check('DLC of the other edition: only from the dlc folder, and no update',
+          (here['title_id'], here['game'].file_name, [(d.file_name, d.title_id) for d in here['dlc']],
+           sorted(p['file_name'] for p in here['problems'])),
+          (N, 'Game.pkg', [('a game.pkg', D), ('FAR.pkg', D), ('KIT.pkg', D), ('MOVE.pkg', D)],
+           ['loose.pkg', 'theirs.pkg']))
+    write(psn / 'DLC/bad.pkg', pkg('BAD', {}, title=D, folder='../../x'))
+    check('a folder outside is refused', [p['why'] for p in pp.scan(psn, '', tmp)['problems']
+                                          if p['file_name'] == 'bad.pkg'], ['invalid'])
+    _game, far, kit, move = here['dlc']
+    base = [here['game'], *here['updates']]
+    theirs = pp.scan(disc, D, tmp)
+    dfar, dkit, dmove = theirs['dlc']
+    run, commands = rpcs3()
+
+    def put(title, packages, **kw):
+        pi.install('/a/rpcs3.AppImage', drive, title, packages, rec, running=lambda: False,
+                   **{'run': run, **kw})
+
+    def files(title):
+        return sorted(n for n in tree(drive / 'game' / title) if n != 'PARAM.SFO')
+
+    def raps():
+        return sorted(p.name[20:].strip('0').split('.')[0].strip('0') for p in ex.iterdir())
+    put(N, base)
+    write(drive / 'game' / f'{D}_USER1/PROFILE', b'mine')
+    before = tree(drive / 'game' / N)
+    inode = (drive / 'game' / N / 'up').stat().st_ino
+    put(N, [*base, kit, far])
+    check('it goes in its own folders', (files(D), files('BCUS98148DLC0')), (['USRDIR/KIT'], ['USRDIR/FAR']))
+    check('...the game is not installed again', (tree(drive / 'game' / N),
+          (drive / 'game' / N / 'up').stat().st_ino), (before, inode))
+    check('...it is known, and licensed', (
+        set(pi.installed(rec, drive, N)['dlc']) - {here['game'].content_id}, raps()),
+        ({kit.content_id, far.content_id}, ['FAR', 'KIT']))
+    check('...and no sign of the disc version', (
+        pi.installed(rec, drive, D), pi.untouched(rec, drive, D)),
+        ({'version': '', 'update': '', 'dlc': [], 'managed': True}, True))
+    whole = tree(drive)
+    check('RPCS3 fails: as it was', (why(lambda: put(N, [*base, move], run=rpcs3(['MOVE'])[0])),
+                                     tree(drive)), ('failed', whole))
+    put(N, [*base, move])
+    check('another choice', (files(D), (drive / 'game/BCUS98148DLC0').exists(), raps()),
+          (['USRDIR/MOVE'], False, ['MOVE']))
+    n = len(commands)
+    put(N, [here['game'], move])
+    check('another version leaves the DLC alone', (len(commands) - n, files(N), files(D)),
+          (1, ['USRDIR/EBOOT.BIN'], ['USRDIR/MOVE']))
+
+    # The disc version comes too, with a DLC of its own, one of which is shared.
+    put(N, [*base, move, kit])
+    write(drive / 'game' / D / 'written', b'by the disc game')
+    put(D, [*theirs['updates'], dmove, dfar])
+    check("the disc version keeps the other's DLC", files(D),
+          ['USRDIR/KIT', 'USRDIR/MOVE', 'eboot', 'written'])
+    check('a DLC of the disc in a folder of its own', files('BCUS98148DLC0'), ['USRDIR/FAR'])
+    put(D, theirs['updates'])
+    check('...also one it had too, and its licence', (files(D), raps()),
+          (['USRDIR/KIT', 'USRDIR/MOVE', 'eboot', 'written'], ['KIT', 'MOVE']))
+    put(D, [*theirs['updates'], dmove, dkit])
+    pi.remove_own(drive, N, rec, running=lambda: False)
+    check('the PSN game deleted: the disc version keeps its own', (
+        (drive / 'game' / N).exists(), files(D), raps()),
+        (False, ['USRDIR/KIT', 'USRDIR/MOVE', 'eboot', 'written'], ['KIT', 'MOVE']))
+    put(N, [*base, move])
+    pi.remove_own(drive, D, rec, running=lambda: False)
+    check('the disc version deleted: the PSN game keeps its own', (files(D), raps()),
+          (['USRDIR/MOVE', 'written'], ['MOVE']))
+    check('...and is not taken for one installed by hand', (
+        pi.installed(rec, drive, D)['managed'], pi.untouched(rec, drive, D)), (True, True))
+    new = tmp / 'ed/new'
+    for t in (D, N):
+        write(new / 'game' / t / 'x', b'')
+        pi.moved(rec, t, drive, new)
+    check('the drive is linked to another: still known', (
+        pi.extras(rec, new, N), pi.installed(rec, new, N)['dlc'][-1]),
+        (pi.extras(rec, drive, N), move.content_id))
+    pi.remove_own(drive, N, rec, running=lambda: False)
+    check('both deleted: what the games wrote stays', (files(D), raps(), files(f'{D}_USER1')),
+          (['written'], [], ['PROFILE']))
+    check('...and nothing is remembered', pi.extras(rec, drive, N), {'folders': {}, 'licences': []})
+
+    # A game installed without Ludo can have the DLC, and is not touched.
+    byhand = tmp / 'ed/hand'
+    write(byhand / 'game' / N / 'PARAM.SFO', param_sfo(APP_VER='01.10', TITLE_ID=N))
+    write(byhand / 'game' / D / 'PARAM.SFO', param_sfo(APP_VER='01.33', TITLE_ID=D))
+    write(byhand / 'game' / D / 'USRDIR/KIT', b'theirs')
+    before = tree(byhand)
+    drive = byhand
+    put(N, [*base, kit, move])
+    now = tree(byhand / 'game')
+    check('installed by hand: only what was lacking is added', (
+        now[f'{D}/USRDIR/KIT'], now[f'{D}/USRDIR/MOVE'], pi.installed(rec, drive, D)['managed']),
+        (b'theirs', b'MOVE', False))
+    pi.remove_own(drive, N, rec, running=lambda: False)
+    check('...and taken out again', {k: v for k, v in tree(byhand).items() if 'exdata' not in k}, before)
+
+
 def main():
     with tempfile.TemporaryDirectory() as td:
         for test in (reading, installing, by_hand, commands, while_it_runs, damaged, licences, one_of_two,
-                     kept_and_not, other_disks, archives, unwritable):
+                     kept_and_not, other_disks, archives, unwritable,
+                     two_editions):
             test(Path(td))
     print(f"\nFAILED: {', '.join(FAILURES)}" if FAILURES else '\nall passed')
     return 1 if FAILURES else 0
