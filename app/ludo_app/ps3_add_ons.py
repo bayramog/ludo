@@ -5,6 +5,7 @@ read and install packages. This finds the ones of a library game, fetches from R
 are missing -- never the game itself -- and has the user's choice installed.
 """
 import logging
+import os
 import threading
 from pathlib import Path
 
@@ -264,7 +265,14 @@ class Ps3AddOns:
              *ps3_packages.chain(have['updates'], version), *dlc],
             self._records, replace_foreign=replace, running=ra.ps3_running,
             env=ra._host_subprocess_env(),
-            progress=moved)
+            progress=moved, **self._windows_target(ra))
+
+    @staticmethod
+    def _windows_target(ra):
+        if os.name != 'nt':
+            return {}
+        from romm_sync_engine import windows_rpcs3
+        return {'selected': lambda: windows_rpcs3.target(ra)}
 
     def install_downloaded(self, rom_id, local, progress=None):
         """Install everything that came with a game: its newest update and all
@@ -276,6 +284,8 @@ class Ps3AddOns:
             have = self._scan(Path(local)) if exe else {}
             if not have.get('title_id') or not (have['updates'] or have['dlc'] or have['game']):
                 return ''
+            if os.name == 'nt' and self._backend._retroarch.ps3_running():
+                return 'Close RPCS3 and RetroArch before installing PS3 packages.'
             ps3_install.recover(drive, self._records)
             if not ps3_install.untouched(self._records, drive, have['title_id']):
                 return ''
@@ -307,7 +317,11 @@ class Ps3AddOns:
             return None, ("This copy of the disc is still encrypted, so no emulator can start "
                           "it. It has to be dumped again with a tool that decrypts it.")
         if not exe:
+            if os.name == 'nt' and no_rpcs3 not in ('none', 'too-old'):
+                return None, no_rpcs3
             return launch_path, None
+        if os.name == 'nt' and self._backend._retroarch.ps3_running():
+            return None, 'Close RPCS3 and RetroArch before starting a PS3 game.'
         ps3_install.recover(drive, self._records)
         local = Path(g['local_path'])
         if Path(launch_path or '').suffix.lower() != '.pkg':
@@ -334,6 +348,8 @@ class Ps3AddOns:
                 return None, why
         if not (folder / 'USRDIR' / 'EBOOT.BIN').is_file():
             return None, 'RPCS3 could not install this game.'
+        if os.name == 'nt' and ps3_games.read_sfo(folder / 'PARAM.SFO').get('TITLE_ID') != title:
+            return None, 'The installed PS3 game does not match its package.'
         return str(folder), None
 
     def forget(self, g):
@@ -347,6 +363,7 @@ class Ps3AddOns:
             title = self._scan(local)['title_id'] if drive and local.exists() else ''
             if title:
                 ps3_install.remove_own(drive, title, self._records,
-                                        running=self._backend._retroarch.ps3_running)
+                                        running=self._backend._retroarch.ps3_running,
+                                        **self._windows_target(self._backend._retroarch))
         except (PackageError, OSError) as e:
             logging.warning(f"[PS3] {local.name}: its updates stay installed: {e}")

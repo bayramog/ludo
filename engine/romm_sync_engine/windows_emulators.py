@@ -157,7 +157,7 @@ def executable(key, spec, settings=None, *, automatic=False):
         except (OSError, ValueError):
             # A detached portable console may have its own user and saves.
             # Keep the pin until the drive returns or the user chooses again.
-            if key in ('cemu', 'pcsx2', 'armsx2') or key in switch_emulators.KEYS:
+            if key in ('cemu', 'pcsx2', 'armsx2', 'rpcs3') or key in switch_emulators.KEYS:
                 return ''
     first = ''
     for exe in candidates(key, spec):
@@ -172,6 +172,9 @@ def data_dir(key, exe, settings=None):
     if exe and key in ('pcsx2', 'armsx2'):
         from . import windows_pcsx2
         return windows_pcsx2.data_root(exe, key, settings)[0]
+    if exe and key == 'rpcs3':
+        from . import windows_rpcs3
+        return windows_rpcs3.root_dir(exe, settings)
     custom = switch_emulators.setting(f'{key}_data_dir', settings)
     if custom and key != 'cemu':
         return Path(custom).expanduser()
@@ -186,8 +189,7 @@ def data_dir(key, exe, settings=None):
                 return portable
         if key == 'eden' and windows_retrobat.installation(exe):
             return beside / 'user'
-        if key == 'rpcs3' and windows_retrobat.installation(exe):
-            return beside / 'config'
+
         if key in READERS and windows_retrobat.installation(exe):
             return beside
         if key == 'xenia':
@@ -195,11 +197,11 @@ def data_dir(key, exe, settings=None):
                 return beside
             if windows_retrobat.installation(exe):
                 raise ValueError('Start Xenia in RetroBat first to initialize its portable profile.')
-        if key in ('ryujinx', 'cemu', 'rpcs3') and (beside / 'portable').is_dir():
+        if key in ('ryujinx', 'cemu') and (beside / 'portable').is_dir():
             return beside / 'portable'
         if key == 'eden' and (beside / 'user').is_dir():
             return beside / 'user'
-        if key == 'rpcs3' or (key == 'cemu' and (beside / 'settings.xml').is_file()):
+        if key == 'cemu' and (beside / 'settings.xml').is_file():
             return beside
         if key == 'ppsspp' and (beside / 'memstick').is_dir():
             return beside / 'memstick'
@@ -229,7 +231,8 @@ def pids(key, settings=None):
         info = proc.info
         name = (info['name'] or '').casefold()
         path = info['exe']
-        if name in names or (pinned and path and PureWindowsPath(path) == pinned):
+        if (name in names or (pinned and path and PureWindowsPath(path) == pinned)
+                or (key == 'rpcs3' and pinned and not path and name == pinned.name.casefold())):
             result.append(info['pid'])
     return result
 
@@ -246,10 +249,19 @@ def status(settings):
             from . import windows_pcsx2
             windows_pcsx2.status(rows[-1], settings)
             continue
+        if key == 'rpcs3' and not exe:
+            if rows[-1]['custom_path']:
+                rows[-1]['path_error'] = True
+            continue
         try:
             from . import windows_retrobat
             rows[-1]['data_directory'] = str(data_dir(key, exe, settings))
-            if exe and not rows[-1]['custom_data_directory'] and key in (*READERS, 'rpcs3', 'xenia'):
+            if exe and key == 'rpcs3':
+                from . import windows_rpcs3
+                inst = windows_rpcs3.installation(exe, settings)
+                rows[-1].update(save_directory=str(inst.drive), user=inst.user,
+                                firmware_directory=str(inst.flash))
+            elif exe and not rows[-1]['custom_data_directory'] and key in (*READERS, 'xenia'):
                 folder = windows_retrobat.storage(key, exe)
                 if folder:
                     rows[-1]['save_directory'] = str(folder)

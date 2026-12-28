@@ -10381,7 +10381,7 @@ class RetroArchInterface:
         Xbox, PS3 and Vita run on a core everywhere but RetroDECK, whose core set is
         fixed and lacks them; it has the emulators instead.
         """
-        if 'retrodeck' in (self.retroarch_executable or '').lower():
+        if not IS_WINDOWS and 'retrodeck' in (self.retroarch_executable or '').lower():
             for key, name, own in (('xemu', 'xemu', retrodeck_xemu),
                                    ('rpcs3', 'RPCS3', retrodeck_rpcs3),
                                    ('vita3k', 'Vita3K', retrodeck_vita3k)):
@@ -10401,6 +10401,19 @@ class RetroArchInterface:
         picker still shows the pin, marked as not found or too old.
         """
         pinned = self.get_core_override(platform_slug) if platform_slug else ''
+        if IS_WINDOWS and rpcs3_standalone.covers(platform_name, platform_slug):
+            pins = {self.get_core_override(slug) for slug in ps3_games.SLUGS} - {''}
+            pinned = pinned or next(iter(pins), '')
+            if (len(pins) > 1 or pinned == 'standalone:rpcs3'
+                    or (not pinned and (switch_emulators.setting('rpcs3_path', self.settings)
+                                        or ps3_games.CORE not in (self.get_available_cores() or {})))):
+                spec = rpcs3_standalone.SPEC
+                exe = find_standalone_executable('rpcs3', spec, self.settings)
+                if len(pins) > 1 or not standalone_usable(spec, exe):
+                    return {'key': 'rpcs3', 'name': 'RPCS3', 'executable': '',
+                            'installed': False, 'optional': True}
+                return {'key': 'rpcs3', 'name': 'RPCS3', 'executable': exe,
+                        'installed': True, 'optional': True}
         for key, spec in OPTIONAL_STANDALONE_EMULATORS.items():
             if pinned != f'standalone:{key}' \
                     or not spec['covers'](platform_name, platform_slug):
@@ -10734,6 +10747,8 @@ class RetroArchInterface:
                 return None, 'The selected PS2 emulator is missing or lacks -gamecfg support.'
         if standalone:
             if not standalone['installed']:
+                if IS_WINDOWS and standalone['key'] == 'rpcs3':
+                    return None, 'The selected RPCS3 build is missing or lacks headless package support.'
                 return None, (f"{standalone['name']} is not installed — "
                               f"{platform_name} needs it, no core can run it")
             key = standalone['key']
@@ -10743,8 +10758,11 @@ class RetroArchInterface:
             if key == 'rpcs3' and standalone.get('optional'):
                 exe = standalone['executable']
                 if IS_WINDOWS:
+                    from . import windows_rpcs3
                     try:
-                        rpcs3_standalone.dev_hdd0(exe)
+                        return windows_rpcs3.launch(
+                            exe, rom_path, getattr(self.bios_manager, 'system_dir', None),
+                            self.settings, self._host_subprocess_env())
                     except (OSError, ValueError) as exc:
                         return None, str(exc)
                 err = rpcs3_standalone.prepare(
@@ -12441,6 +12459,9 @@ class RetroArchInterface:
             exe = find_standalone_executable(rpcs3_standalone.KEY, spec, self.settings)
             if not standalone_usable(spec, exe):
                 return None, False
+        if IS_WINDOWS:
+            from . import windows_rpcs3
+            return windows_rpcs3.installation(exe, self.settings).drive, in_use
         return rpcs3_standalone.dev_hdd0(exe), in_use
 
     def ps3_installer(self):
@@ -12448,6 +12469,17 @@ class RetroArchInterface:
         plays PS3 games, why not). The core's drive too is filled by RPCS3; for
         want of one, or in RetroDECK, the first two are None and the last is
         'none', 'too-old' or 'retrodeck'."""
+        if IS_WINDOWS:
+            from . import windows_rpcs3
+            try:
+                selected = windows_rpcs3.target(self)
+            except (OSError, ValueError) as exc:
+                return None, None, str(exc)
+            exe = self.rpcs3_in_use() or find_standalone_executable(
+                'rpcs3', rpcs3_standalone.SPEC, self.settings)
+            if not standalone_usable(rpcs3_standalone.SPEC, exe):
+                return None, None, 'too-old' if exe else 'none'
+            return exe, selected.drive, ''
         if self._retrodeck_emulator_status('PlayStation 3', 'ps3'):
             return None, None, 'retrodeck'
         exe = self.rpcs3_in_use()
@@ -12464,6 +12496,10 @@ class RetroArchInterface:
 
     def ps3_running(self):
         """Is an emulator that may have a PS3 drive open running?"""
+        if IS_WINDOWS:
+            from . import windows_emulators
+            return bool(windows_emulators.pids('rpcs3', self.settings)
+                        or windows_emulators.pids('retroarch', self.settings))
         return ps3_games.is_running() or self.emulator_process_running()
 
     def ps3_link(self):
@@ -12473,11 +12509,11 @@ class RetroArchInterface:
         system = getattr(self.bios_manager, 'system_dir', None)
         exe = (self.retroarch_executable or '').lower()
         # A snap can't be given a folder from outside for one run.
-        if system and exe and 'snap' not in exe and 'retrodeck' not in exe:
+        if not IS_WINDOWS and system and exe and 'snap' not in exe and 'retrodeck' not in exe:
             drive = ps3_games.core_drive(system)
             if drive.is_dir() or drive.is_symlink() or ps3_games.CORE in self.get_available_cores():
                 core = drive
-        drive, in_use = self.rpcs3_drive()
+        drive, in_use = (None, False) if IS_WINDOWS else self.rpcs3_drive()
         records = ps3_install.records_dir()
         return ps3_link.Link(
             core, drive if in_use else None, machine_cache_dir() / 'ps3_link.json',
@@ -17900,6 +17936,9 @@ class AutoSyncManager:
         game = self._game_for_rom(rom_id) or {}
         local = Path(game.get('local_path') or '')
         if platform == 'ps3':
+            if IS_WINDOWS:
+                from . import windows_rpcs3
+                return windows_rpcs3.local_game(game.get('local_path'))
             found = ps3_games.game_root(local) if local.exists() else None
             discs = [found] if found else []
         elif platform == 'psvita':
@@ -18230,6 +18269,9 @@ class AutoSyncManager:
         if not games or not sigil_saves.available():
             return units
         with ps3_link.LOCK:
+            if IS_WINDOWS:
+                from . import windows_rpcs3
+                return windows_rpcs3.units(self, games)
             return self._read_ps3_units(games)
 
     def _read_ps3_units(self, games):
@@ -18262,8 +18304,12 @@ class AutoSyncManager:
             units.append(('ps3', rom_id, title_id.lower(), pack, float(when)))
         return units
 
-    def _restore_ps3_save(self, rom_id, data, backups):
-        """Write a server save into every RPCS3 here; what was restored."""
+    def _restore_ps3_save(self, rom_id, data, backups, before=None):
+        """Write a server save into the active RPCS3 on Windows, all linked drives on Linux."""
+        if IS_WINDOWS:
+            from . import windows_rpcs3
+            with ps3_link.LOCK:
+                return windows_rpcs3.restore(self, rom_id, data, backups, before)
         found = self._disc_game(rom_id, 'ps3')
         if not found:
             raise ValueError('the game is not here to identify it')
@@ -18809,7 +18855,15 @@ class AutoSyncManager:
             self.log("ℹ️ Save-sync: xemu is running; the save will restore "
                      "once it is closed.")
             return False
-        if platform == 'ps3' and ps3_games.is_running():
+        ps3_before = None
+        if platform == 'ps3' and IS_WINDOWS:
+            from . import windows_rpcs3
+            try:
+                ps3_before = windows_rpcs3.snapshot(self, rom_id)
+            except (OSError, ValueError) as exc:
+                self.log(f"Save-sync: PS3 restore deferred: {exc}")
+                return False
+        elif platform == 'ps3' and ps3_games.is_running():
             self.log("ℹ️ Save-sync: RPCS3 is running; the save will restore "
                      "once it is closed.")
             return False
@@ -18831,7 +18885,7 @@ class AutoSyncManager:
             if not _zipfile.is_zipfile(staged):
                 raise ValueError('not a zip')
             if platform == 'ps3':
-                what = self._restore_ps3_save(rom_id, staged.read_bytes(), backups)
+                what = self._restore_ps3_save(rom_id, staged.read_bytes(), backups, ps3_before)
             elif platform == 'psvita':
                 what = self._restore_vita_save(rom_id, staged.read_bytes(), backups)
             elif platform == 'xbox360':
@@ -23876,6 +23930,7 @@ def _platform_of(game):
             'n3ds': '3ds', 'nintendo-3ds': '3ds', 'wii-u': 'wiiu',
             'xbox-360': 'xbox360', 'x360': 'xbox360',
             'microsoft-xbox-360': 'xbox360',
+            **dict.fromkeys(ps3_games.SLUGS, 'ps3'),
             **dict.fromkeys(vita_games.SLUGS, 'psvita')}.get(slug, slug)
 
 

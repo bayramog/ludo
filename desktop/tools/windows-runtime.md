@@ -51,6 +51,32 @@ folder mismatch before syncing. PPSSPP, xemu and Vita3K use existing save
 readers. shadPS4 has path discovery only. Ludo never treats an entire disk
 image, shared memory card or NAND as a single game's save.
 
+### PlayStation 3 on Windows
+
+Select RPCS3 for PS3 and choose the installed or portable executable. A missing
+pinned build suspends sync. Windows reads `config/vfs.yml` below the data
+root, in order of precedence `portable/`, the directory portion of
+`RPCS3_CONFIG_DIR` (include a trailing separator for a directory), then the
+executable directory. Default `dev_hdd0` and `dev_flash` live under that root.
+A custom data folder must match the active root or its config folder.
+For RetroBat, run a game there first so the generated VFS matches the
+configured PS3 storage. Ludo leaves that file intact.
+
+Use RPCS3’s active player, or specify an existing eight-digit `rpcs3_user`
+in the Ludo profile's `[Emulators]` settings. With multiple Ludo profiles,
+set a separate RPCS3 user per profile. Ludo passes `--user-id` and syncs only
+that user's matching save folders. The RetroArch core keeps its own drive.
+Close RPCS3 and RetroArch before restore or package installation.
+
+The embedded runtime runs `test_windows_rpcs3.py` with synthetic data and
+the packaged Sigil DLL. For device acceptance, use a disposable profile,
+an owned disc dump and a supported package. Check the firmware location,
+the selected user, a moved drive, offline USB, and a RomM restore while
+RPCS3 is open and after closing it. Verify a second profile and a different
+title remain untouched.
+
+### RetroBat device checks
+
 The embedded runtime suite runs `test_windows_retrobat.py` with synthetic
 folders. For device acceptance, use a disposable profile and two same-named
 games on different systems. Alternate launches, change the selected core,

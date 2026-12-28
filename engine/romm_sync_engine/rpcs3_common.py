@@ -3,10 +3,12 @@
 Where it keeps its drives (vfs.yml) and how its firmware goes in.
 """
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
 
+IS_WINDOWS = os.name == 'nt'
 FIRMWARE = 'PS3UPDAT.PUP'
 _EMULATOR_DIR = '$(EmulatorDir)'
 
@@ -54,7 +56,9 @@ def run_headless(cmd, run, timeout, env=None):
     Without a core dump: the system would save its memory to disk, gigabytes of
     it, and RPCS3 would not end for minutes.
     """
-    run(['sh', '-c', 'ulimit -c 0; exec "$@"', 'sh', *cmd],
+    if not IS_WINDOWS:
+        cmd = ['sh', '-c', 'ulimit -c 0; exec "$@"', 'sh', *cmd]
+    run(cmd,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL, timeout=timeout, env=env)
 

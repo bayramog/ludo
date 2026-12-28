@@ -265,6 +265,10 @@ def saves_in(unit):
 
 def is_running():
     """Is a standalone RPCS3 running a game, or showing its window?"""
+    from . import sync_core
+    if sync_core.IS_WINDOWS:
+        from . import windows_emulators
+        return bool(windows_emulators.pids('rpcs3'))
     try:
         import psutil
     except ImportError:

@@ -93,14 +93,8 @@ def config_dir(executable):
 def dev_hdd0(executable):
     """The emulated hard drive the RPCS3 at ``executable`` uses, existing or not."""
     if os.name == 'nt':
-        from . import windows_retrobat, switch_emulators
-        if not switch_emulators.setting('rpcs3_data_dir'):
-            expected = windows_retrobat.storage('rpcs3', executable)
-            if expected:
-                active = rpcs3_common.drive(config_dir(executable), 'dev_hdd0')
-                if active.resolve() != expected.resolve():
-                    raise ValueError('RPCS3 drive differs from RetroBat. Start the game in RetroBat first.')
-                return expected
+        from . import windows_rpcs3
+        return windows_rpcs3.installation(executable).drive
     return rpcs3_common.drive(config_dir(executable), 'dev_hdd0')
 
 
@@ -121,9 +115,13 @@ def argv(executable, args, grants=(), env=()):
     return [*(['env', *setting] if env else []), exe, *args]
 
 
-def command(executable, target):
-    """argv that boots ``target``: a disc image, or a dump's folder."""
+def command(executable, target, *, user=None):
+    """argv that boots a disc image, dump or installed title."""
     target = Path(target)
+    if os.name == 'nt' or user is not None:
+        from . import windows_rpcs3
+        user = user or windows_rpcs3.installation(executable).user
+        return argv(executable, [*SPEC['args'], '--user-id', user, str(target)])
     # The drive too: vfs.yml, or a link, can put it anywhere.
     drive = Path(os.path.realpath(dev_hdd0(executable)))
     return argv(executable, [*SPEC['args'], str(target)],
@@ -132,6 +130,11 @@ def command(executable, target):
 
 def prepare(executable, bios_dir, run=subprocess.run, env=None):
     """Install the PS3 firmware if it isn't yet. An error message, or None."""
+    if os.name == 'nt':
+        from . import windows_rpcs3
+        flash = windows_rpcs3.installation(executable).flash
+    else:
+        flash = rpcs3_common.drive(config_dir(executable), 'dev_flash')
     return rpcs3_common.install_firmware(
-        rpcs3_common.drive(config_dir(executable), 'dev_flash'), bios_dir,
+        flash, bios_dir,
         lambda folder, args: argv(executable, args, [(folder, 'ro')]), run, env)

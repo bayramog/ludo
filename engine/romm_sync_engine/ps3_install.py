@@ -175,7 +175,22 @@ def _set_out(packages, folder, tmp):
 
 
 def _run_rpcs3(exe, packages, work, run, env):
-    """Install ``packages`` in a drive under ``work``; that drive."""
+    """Install packages only into this run's private drive."""
+    if rpcs3_common.IS_WINDOWS:
+        # The portable folder wins over all environment variables. Copy
+        # just the selected build and its DLLs, never the live VFS or profile.
+        source = Path(exe)
+        private = work / 'rpcs3.exe'
+        shutil.copyfile(source, private)
+        for dll in source.parent.iterdir():
+            if dll.suffix.lower() == '.dll' and dll.is_file():
+                shutil.copyfile(dll, work / dll.name)
+        _set_out(packages, work / 'in', work)
+        env = {k: v for k, v in (os.environ if env is None else env).items()
+               if k.upper() != 'RPCS3_CONFIG_DIR'}
+        cmd = [str(private), '--headless', '--installpkg', str(work / 'in')]
+        _install_packages(cmd, run, env, work / 'log' / 'RPCS3.log', packages)
+        return work / 'dev_hdd0'
     config, cache = work / 'config', work / 'cache'
     for d in (config, cache):
         d.mkdir(parents=True)
@@ -194,12 +209,17 @@ def _run_rpcs3(exe, packages, work, run, env):
     cmd = rpcs3_standalone.argv(
         exe, ['--headless', '--installpkg', str(work / 'in')], grants,
         [('XDG_CONFIG_HOME', config), ('XDG_CACHE_HOME', cache)])
+    _install_packages(cmd, run, env, cache / 'rpcs3' / 'RPCS3.log', packages)
+    return config / 'rpcs3' / 'dev_hdd0'
+
+
+def _install_packages(cmd, run, env, log_path, packages):
     try:
         rpcs3_common.run_headless(cmd, run, 4 * 3600, env)
     except (OSError, subprocess.SubprocessError) as e:
         raise PackageError('failed', f'RPCS3 could not install the files: {e}') from e
     try:
-        said = (cache / 'rpcs3' / 'RPCS3.log').read_text(encoding='utf-8', errors='replace')
+        said = log_path.read_text(encoding='utf-8', errors='replace').replace('\\', '/')
     except OSError:
         said = ''
     done = set(re.findall(r'Successfully installed .*?/(\d{3})\.pkg', said))
@@ -207,7 +227,6 @@ def _run_rpcs3(exe, packages, work, run, env):
         if f'{n:03d}' not in done:
             raise PackageError('failed', f'RPCS3 could not install {p.file_name}.',
                                file_name=p.file_name)
-    return config / 'rpcs3' / 'dev_hdd0'
 
 
 def _carry_over(old, new, keep, copy):
@@ -238,7 +257,8 @@ def _own_files(records, drive, title_id, version):
 
 
 def install(exe, drive, title_id, packages, records, *, replace_foreign=False,
-            running=ps3_games.is_running, run=subprocess.run, env=None, progress=None):
+            running=ps3_games.is_running, run=subprocess.run, env=None, progress=None,
+            selected=None):
     """Make ``title_id``'s folder in ``drive`` from ``packages``, in order.
 
     With none, what Ludo installed is taken out. Raises PackageError; the game
@@ -247,11 +267,41 @@ def install(exe, drive, title_id, packages, records, *, replace_foreign=False,
     """
     given, drive = drive, Path(os.path.realpath(drive))
 
+    user = ps3_games.USER
+    if rpcs3_common.IS_WINDOWS:
+        from . import windows_rpcs3
+        if (not re.fullmatch('[A-Z]{4}[0-9]{5}', title_id)
+                or any(p.title_id != title_id or not re.fullmatch('[A-Za-z0-9_.-]+', p.content_id)
+                       for p in packages)):
+            raise PackageError('invalid', 'PS3 package title mismatch.')
+        if selected is None:
+            raise PackageError('failed', 'No verified Windows PS3 drive.')
+        try:
+            original = selected()
+            user = original.user
+        except (OSError, ValueError) as exc:
+            raise PackageError('failed', str(exc)) from exc
+
+    def verify():
+        if running():
+            raise PackageError('running', 'Quit the PS3 game that is running first.')
+        if rpcs3_common.IS_WINDOWS:
+            try:
+                if original.drive != drive or selected() != original:
+                    raise ValueError('The chosen PS3 drive or player changed.')
+                windows_rpcs3.checked(drive, 'game', title_id, 'PARAM.SFO')
+                windows_rpcs3.checked(drive, 'home', user, 'exdata')
+                windows_rpcs3.checked(drive.parent, _WORK)
+                owner = manifest(records, drive, title_id)
+                if owner.get('licences') and owner.get('user', ps3_games.USER) != user:
+                    raise ValueError('These licences belong to a different RPCS3 user.')
+            except (OSError, ValueError) as exc:
+                raise PackageError('failed', str(exc)) from exc
+
     def look():
         """What is there now, and whether it is not Ludo's. Asked again before
         the folder is replaced: RPCS3 can take an hour to get there."""
-        if running():
-            raise PackageError('running', 'Quit the PS3 game that is running first.')
+        verify()
         if Path(os.path.realpath(given)) != drive:
             raise PackageError('failed', 'The PS3 folder was linked to another one meanwhile.')
         now = installed(records, drive, title_id)
@@ -261,19 +311,25 @@ def install(exe, drive, title_id, packages, records, *, replace_foreign=False,
                                version=now['version'])
         return now, foreign
 
+    if rpcs3_common.IS_WINDOWS:
+        verify()
     with _alone(records):
         try:
             with ps3_link.LOCK:
                 drive.mkdir(parents=True, exist_ok=True)
                 _recover(drive)
                 _now, foreign = look()
+                if rpcs3_common.IS_WINDOWS:
+                    existing = drive / 'game' / title_id
+                    previous = tuple(windows_rpcs3.versions(existing)) if existing.is_dir() else ()
                 if not packages:
                     _remove(records, drive, title_id, foreign)
                     # Kept as a choice: nothing is not the same as never installed.
                     _write_manifest(records, drive, title_id, _manifest())
                     return
             work = _beside(drive) / _WORK
-            _check_room(drive, work.parent, packages, drive / 'game' / title_id if foreign else None)
+            _check_room(drive, work.parent, packages, drive / 'game' / title_id if foreign else None,
+                        user=user)
             work.mkdir(exist_ok=True)
             total = sum(p.size for p in packages)
             from .sync_core import _unpack_progress
@@ -282,43 +338,63 @@ def install(exe, drive, title_id, packages, records, *, replace_foreign=False,
                 # writing in the one it was given.
                 staged = _run_rpcs3(exe, packages, Path(tempfile.mkdtemp(dir=work)), run, env)
             new = staged / 'game' / title_id
-            version = ps3_games.read_sfo(new / 'PARAM.SFO').get('APP_VER', '')
+            if rpcs3_common.IS_WINDOWS:
+                windows_rpcs3.checked(staged.parent, 'dev_hdd0', 'game', title_id)
+                if new.is_dir():
+                    # Never import a link to another title or to the installer's scratch tree.
+                    for _ in windows_rpcs3.versions(new):
+                        pass
+                for other in (staged / 'game').iterdir():
+                    if other != new and re.fullmatch('[A-Z]{4}[0-9]{5}', other.name):
+                        raise PackageError('failed', 'RPCS3 installed more than one title.')
+            sfo = ps3_games.read_sfo(new / 'PARAM.SFO')
+            if rpcs3_common.IS_WINDOWS:
+                base_game = any(p.kind == 'game' for p in packages)
+                if sfo.get('TITLE_ID', title_id) != title_id or (
+                        base_game and (sfo.get('TITLE_ID') != title_id
+                                       or not (new / 'USRDIR' / 'EBOOT.BIN').is_file())):
+                    raise PackageError('failed', 'The installed PS3 title does not match its package.')
+            version = sfo.get('APP_VER', '')
             last = next((p.version for p in reversed(packages) if p.kind == 'update'), '')
             if not new.is_dir() or (last and version != last):
                 raise PackageError('failed', 'RPCS3 did not install this version.')
             placed = _files(new)
             with ps3_link.LOCK:
                 now, foreign = look()
+                if rpcs3_common.IS_WINDOWS:
+                    current = tuple(windows_rpcs3.versions(existing)) if existing.is_dir() else ()
+                    if current != previous:
+                        raise PackageError('failed', 'The installed PS3 game changed.')
                 known = manifest(records, drive, title_id)
                 if now:
                     _carry_over(drive / 'game' / title_id, new,
                                 _own_files(records, drive, title_id, version), copy=foreign)
-                licences = _place_licences(drive, staged, known, packages)
+                licences = _place_licences(drive, staged, known, packages, user)
                 if not foreign:
                     # Both sets until the swap is done, so none passes for the
                     # game's own if it is cut short.
                     _write_manifest(records, drive, title_id, _manifest(
                         placed | set(known.get('files', [])),
                         {*licences, *known.get('licences', [])},
-                        known.get('dlc', []), known.get('update', '')))
+                        known.get('dlc', []), known.get('update', ''), user))
                 _swap(drive / 'game' / title_id, new, work, foreign)
                 _write_manifest(records, drive, title_id, _manifest(
-                    placed, licences, [p.content_id for p in packages if p.kind != 'update'], last))
+                    placed, licences, [p.content_id for p in packages if p.kind != 'update'], last, user))
                 for name in set(known.get('licences', [])) - set(licences):
-                    (_exdata(drive) / name).unlink(missing_ok=True)
+                    (_exdata(drive, user) / name).unlink(missing_ok=True)
             log.info("PS3: installed %s, version %s, %d package(s)",
                      title_id, version or 'as released', len(packages))
-        except OSError as e:
+        except (OSError, ValueError) as e:
             raise PackageError('failed', f'The files could not be installed: {e}') from e
         finally:
             _tidy(drive)
 
 
-def _check_room(drive, disk, packages, copied=None):
+def _check_room(drive, disk, packages, copied=None, user=ps3_games.USER):
     """Raise unless ``disk`` has room for ``packages``, and for the files taken
     over from the folder ``copied``, and each package has its licence."""
     for p in packages:
-        if p.licensed and not p.licence and not _licence_here(drive, p):
+        if p.licensed and not p.licence and not _licence_here(drive, p, user):
             raise PackageError('licence', f'{p.file_name} has no licence (.rap).',
                                file_name=p.file_name)
     # What is in an archive is taken out first; a .7z whole, then what is wanted.
@@ -354,22 +430,28 @@ def _keep_aside(folder, beside):
     return ps3_link.free_name(kept / folder.name)
 
 
-def _exdata(drive):
-    return Path(drive) / 'home' / ps3_games.USER / 'exdata'
+def _exdata(drive, user=ps3_games.USER):
+    return Path(drive) / 'home' / user / 'exdata'
 
 
-def _licence_here(drive, package):
-    return any((_exdata(drive) / f'{package.content_id}{s}').is_file() for s in LICENCES)
+def _licence_here(drive, package, user):
+    return any((_exdata(drive, user) / f'{package.content_id}{s}').is_file() for s in LICENCES)
 
 
-def _place_licences(drive, staged, before, packages):
+def _place_licences(drive, staged, before, packages, user):
     """Copy the staged licences the drive lacks. The names of those Ludo has
     put there, now or before, that ``packages`` need."""
-    target, ours = _exdata(drive), set(before.get('licences', []))
+    target, ours = _exdata(drive, user), set(before.get('licences', []))
     target.mkdir(parents=True, exist_ok=True)
     needed = {p.content_id for p in packages}
     now = {name for name in ours if Path(name).stem in needed}
     for src in ps3_link.children(_exdata(staged), Path.is_file):
+        if rpcs3_common.IS_WINDOWS:
+            from . import windows_rpcs3
+            if src.stem not in needed:
+                continue
+            windows_rpcs3.checked(staged, 'home', ps3_games.USER, 'exdata', src.name)
+            windows_rpcs3.checked(target, src.name)
         if src.name.lower().endswith(LICENCES) and (
                 src.name in ours or not (target / src.name).exists()):
             shutil.copyfile(src, target / src.name)
@@ -385,9 +467,9 @@ def untouched(records, drive, title_id):
     return not known and (now is None or now['managed'])
 
 
-def _manifest(files=(), licences=(), dlc=(), update=''):
+def _manifest(files=(), licences=(), dlc=(), update='', user=ps3_games.USER):
     return {'files': sorted(files), 'licences': list(licences), 'dlc': list(dlc),
-            'update': update}
+            'update': update, **({'user': user} if user != ps3_games.USER else {})}
 
 
 # ── Packages on the disc itself ─────────────────────────────────────────────
@@ -452,13 +534,13 @@ def _remove(records, drive, title_id, foreign):
         with contextlib.suppress(OSError):
             os.rmdir(top)       # only the empty ones go
     for name in known.get('licences', []):
-        (_exdata(drive) / name).unlink(missing_ok=True)
+        (_exdata(drive, known.get('user', ps3_games.USER)) / name).unlink(missing_ok=True)
     _manifest_path(records, drive, title_id).unlink(missing_ok=True)
     log.info("PS3: took out what Ludo had installed of %s", title_id)
 
 
-def remove_own(drive, title_id, records, running=ps3_games.is_running):
+def remove_own(drive, title_id, records, running=ps3_games.is_running, selected=None):
     """Take out what Ludo installed of a game being deleted, and nothing else."""
     if drive and manifest(records, drive, title_id):
-        install(None, drive, title_id, [], records, running=running)
+        install(None, drive, title_id, [], records, running=running, selected=selected)
         _manifest_path(records, drive, title_id).unlink(missing_ok=True)
