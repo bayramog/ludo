@@ -299,6 +299,24 @@ export type HostEvents = {
   subscribe(fn: (topic: string) => void): () => void;
 };
 
+/**
+ * Putting Ludo in front of a running game, for the in-game menu. Only a shell
+ * that owns its window has this.
+ */
+export type HostInGame = {
+  /** Select + Start were held while a game had the screen. Returns unsubscribe. */
+  onCombo(cb: () => void): () => void;
+  /** Come in front of the game; the controllers are Ludo's until hide/back. */
+  show(port: number | null): void;
+  /** Give the screen and the controllers back to the game. */
+  hide(): void;
+  /** Fires every second while hidden behind the game. The page's own timers
+   *  can't be used for that: a hidden page gets as few as one a minute. */
+  onTick(cb: () => void): () => void;
+  /** The game is over: be on screen as before it. */
+  back(): void;
+};
+
 /** The shell, as the shared UI sees it. */
 export type HostShell = {
   /** Short identifier for logs and bug reports — never for branching. */
@@ -309,6 +327,8 @@ export type HostShell = {
   readonly launcher: HostLauncher;
   readonly focus: HostFocus;
   readonly events: HostEvents;
+  /** undefined where a game never shares the screen with this window. */
+  readonly ingame: HostInGame | undefined;
 
   /**
    * The document the UI's focused element actually lives in.

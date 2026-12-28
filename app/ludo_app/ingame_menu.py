@@ -1,0 +1,232 @@
+"""The in-game menu's calls: what the running game is, and what to do to it.
+
+The work on the emulator is romm_sync_engine.ingame; this knows which game was
+launched, turns pictures into something the page can show, and hands new states
+to sync.
+"""
+import asyncio
+import base64
+import io
+import json
+import logging
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+
+class InGameMenu:
+    def __init__(self, plugin, folder):
+        self._plugin = plugin
+        self._folder = Path(folder)
+        self._session = None
+        self._start = None      # what to make the session from
+        self._game = None
+        self._thumbs = {}
+
+    # ── Around a launch ─────────────────────────────────────────────────────
+
+    def launched(self, game, launch_path, core, platform_name):
+        """A game is about to start. Returns the way back, for a launch that
+        failed: the game before it may still be there."""
+        before = (self._session, self._start, self._game, self._thumbs)
+        ra = self._plugin._retroarch
+        emulator = getattr(ra, 'launched_emulator', None)
+
+        def undo():
+            self._session, self._start, self._game, self._thumbs = before
+            if ra:
+                ra.launched_emulator = emulator
+        if ra:
+            ra.launched_emulator = None
+        self._session, self._start, self._game, self._thumbs = None, None, None, {}
+        if not ra or not getattr(ra, 'ingame_menu', False):
+            return undo
+        self._start = (launch_path, core)
+        self._game = {'rom_id': game.get('rom_id'),
+                      'name': game.get('display_name') or game.get('name') or '',
+                      'platform': platform_name or ''}
+        return undo
+
+    def _current(self):
+        """The session, made when first needed: a RetroArch that had never run
+        writes its folders into its config only as this game starts."""
+        if self._session is None and self._start:
+            try:
+                self._session = self._plugin._retroarch.ingame_session(
+                    *self._start, self._folder / 'states.json')
+            except Exception as e:
+                logging.warning(f"in-game menu not available for this game: {e}")
+        return self._session
+
+    def _resume_file(self):
+        return self._folder / 'resume.json'
+
+    def _resumes(self):
+        try:
+            return set(json.loads(self._resume_file().read_text(encoding='utf-8')))
+        except (OSError, ValueError, TypeError):
+            return set()
+
+    def _set_resume(self, rom_id, on):
+        ids = self._resumes()
+        if (rom_id in ids) == on:
+            return
+        (ids.add if on else ids.discard)(rom_id)
+        try:
+            self._folder.mkdir(parents=True, exist_ok=True)
+            self._resume_file().write_text(json.dumps(sorted(ids)), encoding='utf-8')
+        except OSError as e:
+            logging.warning(f"could not note where to continue: {e}")
+
+    def take_resume(self, rom_id):
+        """True once after Save and exit: the next launch continues there."""
+        if rom_id not in self._resumes():
+            return False
+        self._set_resume(rom_id, False)
+        return True
+
+    # ── Pictures ────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _picture(raw, width):
+        try:
+            from PIL import Image
+            im = Image.open(io.BytesIO(raw))
+            if im.width > width:
+                im = im.resize((width, round(im.height * width / im.width)))
+            out = io.BytesIO()
+            im.convert('RGB').save(out, format='JPEG', quality=86)
+            raw, mime = out.getvalue(), 'image/jpeg'
+        except Exception:
+            mime = 'image/png'
+        return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+
+    def _thumb(self, path):
+        try:
+            p = Path(path)
+            key = (path, p.stat().st_mtime)
+            if key not in self._thumbs:
+                self._thumbs[key] = self._picture(p.read_bytes(), 640)
+            return self._thumbs[key]
+        except OSError:
+            return None
+
+    # ── Calls ───────────────────────────────────────────────────────────────
+
+    async def _run(self, fn, *args):
+        """Off the loop. A failure is an answer: the game stays paused behind
+        the menu, and the page has to be able to say so."""
+        if self._current() is None:
+            return {'success': False}
+        try:
+            return await asyncio.to_thread(fn, self._session, *args)
+        except Exception as e:
+            logging.error(f"in-game menu: {fn.__name__}: {e}", exc_info=True)
+            return {'success': False}
+
+    def _open(self, s):
+        if not s.status():
+            return {'success': False}
+        raw = s.screenshot()
+        s.freeze()
+        states = s.states()
+        saved = next((x['time'] for x in states if not x['before_loading']), None)
+        return {'success': True, **self._game,
+                'picture': self._picture(raw, 1920) if raw else None,
+                'last_saved': saved, 'can_save': s.can_save, 'port': s.port, 'discs': s.discs, 'disc': s.disc}
+
+    def _states(self, s):
+        states = s.states()
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            shots = list(pool.map(
+                lambda x: self._thumb(x['picture']) if x['picture'] else None, states))
+        return {'success': True, 'states': [
+            {k: x[k] for k in ('slot', 'time', 'before_loading', 'other_core')}
+            | {'picture': shot} for x, shot in zip(states, shots)]}
+
+    def _upload(self, path):
+        """Send a state now. One that can't go is retried by sync on connect."""
+        auto = self._plugin._auto_sync
+        if auto is None or not getattr(auto, 'upload_enabled', False):
+            return
+        threading.Thread(target=auto.process_save_upload, args=(str(path),),
+                         daemon=True, name='ludo-menu-upload').start()
+
+    def _keep_local(self, s):
+        """The position kept before a load is this device's undo, not a save."""
+        auto = self._plugin._auto_sync
+        if auto is None:
+            return
+        for x in s.states():
+            if x['before_loading'] and auto._record_synced(x['path']):
+                auto._save_upload_fingerprints()
+
+    def _save(self, s):
+        path = s.save()
+        if path is None:
+            return {'success': False}
+        self._upload(path)
+        return {'success': True, 'time': path.stat().st_mtime}
+
+    def _load(self, s, slot):
+        ok = s.load(slot)
+        self._keep_local(s)
+        return {'success': ok}
+
+    def _exit(self, s, save):
+        if save:
+            path = s.save()
+            if path is None:
+                return {'success': False, 'saved': False}
+            self._upload(path)
+            self._set_resume(self._game['rom_id'], True)
+        return {'success': s.quit(), 'saved': bool(save)}
+
+    async def open(self):
+        return await self._run(self._open)
+
+    async def running(self):
+        """Whether the game's RetroArch is still there; cheap enough to ask
+        every second. A busy one can miss the question, hence the process."""
+        s, ra = self._current(), self._plugin._retroarch
+        if s is None or ra is None:
+            return {'running': False}
+        try:
+            return {'running': await asyncio.to_thread(
+                lambda: s.answers() or (s.can_save and ra.emulator_process_running()))}
+        except Exception as e:
+            logging.debug(f"in-game menu: {e}")
+            return {'running': True}
+
+    async def states(self):
+        return await self._run(self._states)
+
+    async def save(self):
+        return await self._run(self._save)
+
+    async def load(self, slot):
+        return await self._run(self._load, int(slot))
+
+    async def restart(self):
+        return await self._run(lambda s: {'success': s.restart()})
+
+    async def disc(self, index):
+        return await self._run(lambda s: {'success': s.change_disc(index)})
+
+    async def pause(self):
+        """Once the menu covers the game: RetroArch marks a paused game with
+        an icon, and has no setting against it. The desktop fades the menu in,
+        so it stays frozen a little longer."""
+        await asyncio.sleep(0.3)
+        return await self._run(lambda s: {'success': s.pause()})
+
+    async def resume(self, settled=False):
+        """Asked twice: just before the menu goes, for the same reason, and
+        when `settled` once the game has the focus, should it have paused.
+        Waited for here: the page is hidden by then and its timers crawl."""
+        if settled:
+            await asyncio.sleep(0.12)
+        return await self._run(lambda s: {'success': s.resume()})
+
+    async def exit(self, save):
+        return await self._run(self._exit, bool(save))

@@ -432,6 +432,12 @@ def test_channel_sync():
         out = ChannelSync(api, store).sync(7, SaveHashes('m3', 'm3'), unit,
                                            choose=lambda cur: seen.append(cur['device']['name']) or 'server')
         check('chooser sees the other device', seen, ['Odin'])
+        known = []
+        for st, held in ((store, 'held'), (ChannelStore(Path(tempfile.mkdtemp()) / 's.json'), 'none')):
+            ChannelSync(FakeApi([{'id': 'c1', 'label': 'default', 'current': _snap(9, 'theirs')}]), st).sync(
+                7, SaveHashes('m4', 'm4'), unit,
+                choose=lambda cur: known.append((held, cur['untracked'])) or 'skip')
+        check('chooser is told when nothing says who changed', known, [('held', False), ('none', True)])
         check('keep server downloads with backup', (out.kind, out.backup, out.snapshot['id']),
               ('download', True, 4))
         check('nothing held before the write', store.get(7).held_snapshot_id, 3)

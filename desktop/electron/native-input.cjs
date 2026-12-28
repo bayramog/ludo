@@ -203,9 +203,7 @@ function normalizeTrigger(seen, code, value) {
 // One open pad: its evdev fd plus the state needed to emit only CHANGES.
 class PadReader {
   constructor(node, emit, python, pad) {
-    this.node = node;
-    this.emit = emit;
-    this.keyMap = keyMapFor(pad);
+    this.setup(node, emit, pad);
     // The kernel's own axis ranges, so a stick at rest normalises to ~0 whatever
     // scale the pad uses. null when the query could not run — normalizeStick
     // falls back to its guesses then.
@@ -216,12 +214,28 @@ class PadReader {
     // Non-blocking turns "nothing queued" into an EAGAIN we skip over.
     this.fd = fs.openSync(node, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
     this.buf = Buffer.alloc(EVENT_SIZE * 64);
+  }
+
+  setup(node, emit, pad) {
+    this.node = node;
+    this.emit = emit;
+    this.keyMap = keyMapFor(pad);
     this.axisSeen = new Map();  // per-axis observed range, for the scalers above
     this.held = new Set();     // GamepadButtonIds currently down
     this.dir = null;           // last emitted direction
     this.axis = { x: 0, y: 0 };   // left stick, normalized
     this.hat = { x: 0, y: 0 };    // d-pad
     this.dpad = { up: false, down: false, left: false, right: false };
+  }
+
+  // One whose events are handed to it (ingame.cjs) instead of read here.
+  // `device` is the evdev node to ask about the axes.
+  static fed(name, emit, python, pad, device) {
+    const r = Object.create(PadReader.prototype);
+    r.setup(name, emit, pad);
+    r.abs = absInfoFor(device, python);
+    r.fd = null;
+    return r;
   }
 
   close() {
@@ -233,7 +247,7 @@ class PadReader {
     // buttons above is not enough on its own: a node that disappears while the
     // UI still carries its direction would leave that direction pinned forever.
     this.emit.gone(this.node);
-    try { fs.closeSync(this.fd); } catch { /* already gone */ }
+    if (this.fd !== null) try { fs.closeSync(this.fd); } catch { /* already gone */ }
     this.fd = null;
   }
 

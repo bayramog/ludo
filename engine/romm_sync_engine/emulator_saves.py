@@ -1346,27 +1346,39 @@ def firmware_user_running():
     return next((name for process, name in _EDEN_RELATIVES.items() if _pids_named(process)), '')
 
 
+def switch_save_roots(extra_data_dir=None):
+    """The folders with every game's saves of the active Switch emulator."""
+    if ryujinx_active():
+        base = ryujinx.data_dir()
+        return [base.joinpath(*ryujinx.SAVE_ROOT)] if base else []
+    return [d.joinpath(*_EDEN_SAVE_ROOT) for d in eden_data_dirs(extra_data_dir)]
+
+
 def close_switch_emulator(timeout=10.0):
     """close_eden for whichever Switch emulator is active."""
     if ryujinx_active():
-        return _close(ryujinx_pids, 'Ryujinx', timeout)
+        return _close(ryujinx_pids, 'Ryujinx', timeout, signal.SIGTERM)
     return close_eden(timeout)
 
 
 def close_eden(timeout=10.0):
-    """Ask Eden to quit and wait for it. Returns True once no Eden is left.
+    """Quit Eden and wait for it. Returns True once no Eden is left.
 
-    SIGTERM, not SIGKILL: Eden gets to quit the way it would from its own
-    menu. Whatever game it was running loses unsaved progress either way,
-    which is why callers ask the user first.
+    SIGINT, which ends it at once: SIGTERM only brings up its own "Are you
+    sure?" and leaves it open. Whatever game it was running loses unsaved
+    progress either way, which is why callers ask the user first.
     """
-    return _close(eden_pids, 'Eden', timeout)
+    return _close(eden_pids, 'Eden', timeout, signal.SIGINT)
 
 
-def _close(pids, name, timeout):
+def _close(pids, name, timeout, sig):
+    from . import ingame_standalone
+    if pids():
+        # Not in the middle of a save.
+        ingame_standalone.wait_quiet(switch_save_roots())
     for pid in pids():
         try:
-            os.kill(pid, signal.SIGTERM)
+            os.kill(pid, sig)
         except OSError as e:
             log.debug("could not signal %s (%s): %s", name, pid, e)
     deadline = time.monotonic() + timeout

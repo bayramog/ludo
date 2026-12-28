@@ -12,6 +12,7 @@ import type {
   HostApp,
   HostCapabilities,
   HostEvents,
+  HostInGame,
   HostKeyboard,
   HostShell,
   LaunchSpec,
@@ -32,6 +33,7 @@ type DesktopBridge = {
   restart?: () => void;
   reloadBackend?: () => void;
   launchSpec?: () => LaunchSpec | null;
+  ingame?: HostInGame;
 };
 
 function bridge(): DesktopBridge | undefined {
@@ -122,6 +124,7 @@ export const host: HostShell = {
   launcher,
   focus,
   events,
+  get ingame() { return bridge()?.ingame; },
   // One window, one document — the UI renders straight into it.
   uiDocument: () => document,
 };

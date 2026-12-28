@@ -11,6 +11,7 @@ other two shapes savedata_factory can produce.
 
 import hashlib
 import os
+import signal
 import sys
 import tempfile
 import time
@@ -20,6 +21,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from romm_sync_engine import emulator_saves as E  # noqa: E402
+from romm_sync_engine import ingame_standalone  # noqa: E402
 from romm_sync_engine.sync_core import RomMClient  # noqa: E402
 
 FAILURES = []
@@ -169,7 +171,8 @@ def main():
         fake = d / 'edenfake'
         # A shell script, not a renamed copy of a binary: the copy exited at
         # once on GitHub's runners. The process name is the script's name.
-        fake.write_text('#!/bin/sh\nwhile :; do sleep 1; done\n')
+        # `wait`, since a shell puts off a SIGINT while a command runs in front.
+        fake.write_text('#!/bin/sh\nwhile :; do sleep 1 & wait; done\n')
         fake.chmod(0o755)
         proc = subprocess.Popen([str(fake)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
@@ -196,17 +199,23 @@ def main():
             proc.wait()
 
         # --- closing Eden so its settings can change --------------------
-        # SIGTERM, then wait for it to go. Scoped to the fake alone: a real
-        # Eden open on the machine running the tests must not be closed.
+        # SIGINT (SIGTERM makes it ask), then wait for it to go. Scoped to the
+        # fake alone: a real Eden open on the machine running the tests must
+        # not be closed.
+        # From a background job it would be born deaf to SIGINT.
         proc = subprocess.Popen([str(fake), '30'],
+                                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        # Its wait for the saves has its own tests. Here it would keep an "Eden"
+        # up that the tests running beside this one take for real.
+        ingame_standalone.wait_quiet = lambda roots: True
         every_eden = E.eden_pids
         E.eden_pids = lambda: [p for p in every_eden() if p == proc.pid]
         try:
             time.sleep(0.5)
             check('the fake Eden is seen', E.eden_pids(), [proc.pid])
             check('close_eden reports it gone', E.close_eden(timeout=5), True)
-            check('and it went by SIGTERM', proc.wait(timeout=5), -15)
+            check('and it went by SIGINT', proc.wait(timeout=5), -2)
         finally:
             E.eden_pids = every_eden
             if proc.poll() is None:
