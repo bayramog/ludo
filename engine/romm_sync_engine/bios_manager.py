@@ -52,6 +52,30 @@ FLYCAST_ARCADE_NAMES = {
     'Atomiswave': ('atomiswave', 'sammy atomiswave'),
 }
 
+# What some cores keep in the system folder besides firmware: installed games,
+# the console's drives, saves and caches. Tens of thousands of files, no BIOS.
+_CORE_DATA = {
+    'rpcs3': {'dev_hdd0', 'dev_hdd1', 'dev_flash', 'cache', 'captures'},
+    'shadPS4': {'cache', 'captures', 'download', 'game_data', 'home', 'log',
+                'screenshots', 'shader', 'temp'},
+    'vita3k': {'ux0', 'cache'},
+}
+
+
+def system_entries(system_dir):
+    """(path, is a folder) of everything in the system folder, a folder's own
+    entries before those of its subfolders. The core data above is named, but
+    not looked into."""
+    root = str(system_dir)
+    for folder, dirs, names in os.walk(root):
+        for name in names:
+            yield os.path.join(folder, name), False
+        for name in dirs:
+            yield os.path.join(folder, name), True
+        if os.path.dirname(folder) == root:
+            skip = _CORE_DATA.get(os.path.basename(folder), ())
+            dirs[:] = [d for d in dirs if d not in skip]
+
 
 class BiosManager:
     """Manages BIOS files for RetroArch cores"""
@@ -306,8 +330,9 @@ class BiosManager:
             # cost a third of a second on a full RetroDECK bios folder, paid on
             # every backend start.
             root = str(self.system_dir)
-            for file_path in self.system_dir.rglob('*'):
-                path = str(file_path)
+            for path, is_dir in system_entries(root):
+                if is_dir:
+                    continue
                 try:
                     st = os.stat(path)
                 except OSError:

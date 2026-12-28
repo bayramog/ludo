@@ -6251,6 +6251,38 @@ class RomMClient:
         if not self.ensure_authenticated():
             return False, "Not authenticated"
 
+        made, ok = [], False
+        try:
+            ok, message = self._download_rom(
+                rom_id, rom_name, download_path, progress_callback,
+                cancellation_checker, file_ids, made)
+            return ok, message
+        finally:
+            if not ok:
+                # A game's folder is made before its first byte arrives: one
+                # that was cancelled or failed must not leave it empty. rmdir
+                # refuses a folder that holds anything.
+                for folder in made:
+                    try:
+                        folder.rmdir()
+                    except OSError:
+                        pass
+
+    def _download_rom(self, rom_id, rom_name, download_path, progress_callback,
+                      cancellation_checker, file_ids, made):
+        """download_rom's work. The game folders it creates are added to
+        ``made``, innermost first; the platform's own folder is not one."""
+        platform_dir = download_path.parent
+
+        def _make_folder(folder):
+            missing = []
+            for f in (folder, *folder.parents):
+                if f == platform_dir or f.exists():
+                    break
+                missing.append(f)
+            folder.mkdir(parents=True, exist_ok=True)
+            made[:0] = missing
+
         try:
             # First, get detailed ROM info to find the filename
             rom_details_response = self.session.get(
@@ -6331,7 +6363,7 @@ class RomMClient:
             if is_folder:
                 folder_name = rom_details.get('fs_name', filename)
                 folder_path = download_path.parent / folder_name
-                folder_path.mkdir(parents=True, exist_ok=True)
+                _make_folder(folder_path)
 
                 # When downloading specific files (file_ids), save inside the folder
                 # When downloading entire folder, use the folder as download_path
@@ -6403,7 +6435,7 @@ class RomMClient:
                 progress = DownloadProgress(total_size, rom_name)
             
             # Ensure download directory exists
-            download_path.parent.mkdir(parents=True, exist_ok=True)
+            _make_folder(download_path.parent)
             
             # Download with progress tracking
             actual_downloaded = 0
