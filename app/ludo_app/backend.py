@@ -8053,7 +8053,7 @@ class LudoBackend:
                     logging.debug(f"could not name the restored save locally: {e}")
             # Where a sync would download it, for when there's no copy on
             # disk yet to restore over.
-            default_dir = None
+            default_dir = game = None
             if self._auto_sync:
                 try:
                     auto = self._auto_sync
@@ -8065,7 +8065,7 @@ class LudoBackend:
                 except Exception as e:
                     logging.debug(f"could not resolve the restore folder: {e}")
             result = self._retroarch.restore_save_version(
-                self._romm_client, None, entry, save_type, as_copy,
+                self._romm_client, game, entry, save_type, as_copy,
                 log=lambda m: logging.info(m), local_name=local_name,
                 default_dir=default_dir)
             if result.get('success'):

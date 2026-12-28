@@ -9495,6 +9495,10 @@ class RetroArchInterface:
 
         Returns a repair record like repair_emulator_paths' entries, or None.
         """
+        if IS_WINDOWS:
+            from . import windows_retrobat
+            if windows_retrobat.installation(getattr(self, 'retroarch_executable', None)):
+                return None  # Never pin the console that RetroBat last launched.
         expected = self.expected_save_dir()
         if not expected:
             return None
@@ -10851,7 +10855,7 @@ class RetroArchInterface:
         overlay = self._launch_overlay_config(
             None if is_retrodeck else core_path,
             load_auto_state=entry_slot == self.AUTO_STATE_SLOT,
-            **({'ps2_card_dir': card.parent} if ps2_windows else {}))
+            **({'ps2_card_dir': card.parent, 'ps2_game': (rom_path, core_name)} if ps2_windows else {}))
         if overlay:
             cmd.extend(['--appendconfig', overlay])
         elif IS_WINDOWS:
@@ -10986,7 +10990,7 @@ class RetroArchInterface:
         want = self._ps2_disc_region(rom_path, regions)
         if not want:
             return
-        bios = self._pick_ps2_bios(want)
+        bios = self._pick_ps2_bios(want, rom_path) if IS_WINDOWS else self._pick_ps2_bios(want)
         if not bios:
             return
         # RetroArch keys per-game options by the core's DISPLAY name, which for
@@ -11037,6 +11041,11 @@ class RetroArchInterface:
         `core_key` is the core whose folder a new card goes in when saves are
         sorted by core; see ps2_card_by_core.
         """
+        if IS_WINDOWS:
+            from . import windows_retrobat
+            layout = windows_retrobat.ps2(self)
+            if layout:
+                return layout.cards / (Path(rom_path).stem + '.ps2')
         # Looked up again when there was none: the emulator may have been
         # picked since the folders were last resolved.
         saves = ((getattr(self, 'save_dirs', None) or {}).get('saves')
@@ -11079,16 +11088,19 @@ class RetroArchInterface:
         """
         if 'pcee2' not in Path(core_path).name.lower():
             return
-        if not self.bios_manager or not self.bios_manager.system_dir:
+        system = getattr(self.bios_manager, 'system_dir', None)
+        if IS_WINDOWS:
+            from . import windows_pcsx2
+            system = windows_pcsx2.retrobat_system(self, rom_path)
+        if not system:
             return
         card = self._pcee2_card_home(rom_path, 'pcee2')
         if not card:
             return
-        memcards = Path(self.bios_manager.system_dir) / 'pcsx2' / 'memcards'
+        memcards = Path(system) / 'pcsx2' / 'memcards'
         memcards.mkdir(parents=True, exist_ok=True)
         link = memcards / card.name
         if IS_WINDOWS:
-            from . import windows_pcsx2
             windows_pcsx2.link_pcee2(card, link)
         else:
             if link.exists() and not link.is_symlink():
@@ -11172,7 +11184,7 @@ class RetroArchInterface:
                 return region
         return ''
 
-    def _pick_ps2_bios(self, want_region):
+    def _pick_ps2_bios(self, want_region, rom=None):
         """An installed PS2 BIOS image whose console region is `want_region`.
 
         The region comes out of the image itself, not its filename: a dump can
@@ -11183,7 +11195,8 @@ class RetroArchInterface:
         or ''.
         """
         import re
-        for entry in self._ps2_bios_images():
+        images = self._ps2_bios_images(rom) if rom else self._ps2_bios_images()
+        for entry in images:
             try:
                 with open(entry, 'rb') as f:
                     head = f.read(0x10000)
@@ -11194,11 +11207,15 @@ class RetroArchInterface:
                 return entry.name
         return ''
 
-    def _ps2_bios_images(self):
+    def _ps2_bios_images(self, rom=None):
         """Every 4 MB file in Ludo's PS2 BIOS folders: the candidates."""
-        if not self.bios_manager or not self.bios_manager.system_dir:
+        system = getattr(self.bios_manager, 'system_dir', None)
+        if IS_WINDOWS and rom:
+            from . import windows_pcsx2
+            system = windows_pcsx2.retrobat_system(self, rom)
+        if not system:
             return []
-        system_dir = Path(self.bios_manager.system_dir)
+        system_dir = Path(system)
         # Ludo installs PS2 firmware under pcsx2/bios; RetroDECK symlinks that
         # back to the system root, so the same file can be seen twice. Keep the
         # first spelling of each name.
@@ -11428,7 +11445,8 @@ class RetroArchInterface:
         """RetroArch's (or RetroDECK's) own savestate_auto_save, off if unset."""
         return self._retroarch_cfg_value('savestate_auto_save').lower() == 'true'
 
-    def _launch_overlay_config(self, core_path=None, load_auto_state=False, *, ps2_card_dir=None):
+    def _launch_overlay_config(self, core_path=None, load_auto_state=False, *,
+                               ps2_card_dir=None, ps2_game=None):
         """Write the per-launch config overlay and return its path, or ''.
 
         `load_auto_state` boots into the state saved on quit, for a launch
@@ -11463,6 +11481,21 @@ class RetroArchInterface:
                      'network_cmd_enable = "true"',
                      f'network_cmd_port = "{self.port}"']
             system_dir = getattr(getattr(self, 'bios_manager', None), 'system_dir', None)
+            layout = None
+            if IS_WINDOWS and ps2_game:
+                from . import windows_retrobat
+                rom, core = ps2_game
+                layout = windows_retrobat.ps2(self, core)
+                if layout:
+                    if layout.cards != ps2_card_dir:
+                        raise ValueError('RetroBat PS2 save location changed during launch.')
+                    system_dir = layout.system_dir(rom)
+                    lines += [f'rgui_config_directory = "{cache_dir() / "retrobat"}"',
+                              'game_specific_options = "true"',
+                              'savefiles_in_content_dir = "false"',
+                              'savestates_in_content_dir = "false"',
+                              'sort_savestates_enable = "false"',
+                              'sort_savestates_by_content_enable = "false"']
             if system_dir:
                 lines.append(f'system_directory = "{system_dir}"')
             core_dir = self._core_dir_override(core_path)
@@ -11482,7 +11515,9 @@ class RetroArchInterface:
             if load_auto_state:
                 lines.append('savestate_auto_load = "true"')
             own = self._profile_save_dirs()
-            if not own and IS_WINDOWS:
+            if layout:
+                own = {'saves': layout.cards, 'states': layout.states}
+            elif not own and IS_WINDOWS:
                 # Use the very same destinations as the save watcher, even on
                 # first run. The overlay is restored after this session.
                 own = self.save_dirs
@@ -11545,7 +11580,10 @@ class RetroArchInterface:
             for line in lines:
                 key = line.split('=', 1)[0].strip()
                 if key in self.OVERLAY_RESTORE_KEYS or (restore_sort and key in (
-                        'sort_savefiles_enable', 'sort_savefiles_by_content_enable')):
+                        'sort_savefiles_enable', 'sort_savefiles_by_content_enable',
+                        'rgui_config_directory', 'game_specific_options',
+                        'savefiles_in_content_dir', 'savestates_in_content_dir',
+                        'sort_savestates_enable', 'sort_savestates_by_content_enable')):
                     overlaid[key] = self._cfg_line_value(line)
             record = Path(cfg_dir) / self.OVERLAY_RESTORE_FILE
             originals = self._cfg_raw_lines(Path(cfg_dir) / 'retroarch.cfg', overlaid)
@@ -12022,6 +12060,10 @@ class RetroArchInterface:
         run, while writing one before it ever has suppresses its first-run setup
         (which is how the menu font got broken). Nothing to migrate then anyway.
         """
+        if IS_WINDOWS:
+            from . import windows_retrobat
+            if windows_retrobat.installation(getattr(self, 'retroarch_executable', None)):
+                return False
         cfg_dir = self.find_retroarch_config_dir()
         if not cfg_dir:
             return False
@@ -14046,9 +14088,16 @@ class RetroArchInterface:
                            '.ps2', '.mcd', '.raw', '.gci'}
         state_extensions = {'.state', '.state1', '.state2', '.state3', '.state4', '.state5', '.state6', '.state7', '.state8', '.state9'}
         
-        for save_type, directory in self.save_dirs.items():
+        retrobat = slots = None
+        if IS_WINDOWS:
+            from . import windows_pcsx2
+            retrobat = windows_pcsx2.retrobat_dirs(self)
+        roots = [(kind, path, False) for kind, path in self.save_dirs.items()]
+        roots += [(kind, path, True) for kind, path in (retrobat or {}).items()
+                  if self.save_dirs.get(kind) != path]
+        for save_type, directory, dedicated in roots:
             if directory.exists():
-                files = []
+                files = save_files.setdefault(save_type, [])
                 
                 # Scan the root and the folders below it. One level covered
                 # the usual "<saves>/<core or game>/" layouts, but not every
@@ -14059,11 +14108,27 @@ class RetroArchInterface:
                 # Bounded rather than unlimited: the depth that exists is small
                 # and known, while an unbounded walk would follow a save folder
                 # someone pointed at a whole drive.
-                directories_to_scan = self._save_scan_dirs(directory)
+                directories_to_scan = [directory] if dedicated else self._save_scan_dirs(directory)
                 
                 root_real = directory.resolve()
                 for scan_dir in directories_to_scan:
+                    if (not dedicated and retrobat and directory != retrobat.get(save_type)
+                            and scan_dir == retrobat.get(save_type)):
+                        continue
                     for file_path in scan_dir.glob('*'):
+                        if dedicated and save_type == 'saves' and file_path.suffix.lower() != '.ps2':
+                            continue
+                        if retrobat is not None and file_path.suffix.lower() == '.ps2':
+                            if save_type != 'saves' or scan_dir != retrobat.get('saves'):
+                                continue
+                            try:
+                                windows_pcsx2.check_card(file_path)
+                                if slots is None:
+                                    slots = windows_pcsx2.assigned_slots(self)
+                                if file_path.resolve() in slots:
+                                    continue
+                            except (OSError, ValueError):
+                                continue
                         # A link to a file that is itself in this save folder
                         # is the same save twice: Ludo's link for PCEE2 (see
                         # _ensure_pcee2_card) lands inside the saves tree on
@@ -14105,8 +14170,6 @@ class RetroArchInterface:
                                     'relative_path': str(file_path.relative_to(directory))
                                 })
 
-                save_files[save_type] = files
-        
         return save_files
 
     def resolve_restore_dest(self, game, entry, save_type, as_copy=False, local_name=None,
@@ -14130,7 +14193,14 @@ class RetroArchInterface:
         local = (self.get_save_files() or {}).get(save_type, [])
         candidates = [f for f in local if f.get('name', '').startswith(base)]
         exact = [f for f in candidates if f.get('name') == tgt_name]
-        if exact:
+        layout = None
+        if IS_WINDOWS and _platform_of(game) == 'ps2':
+            from . import windows_retrobat
+            layout = windows_retrobat.ps2(self)
+        if layout:
+            dest_dir = layout.states if save_type == 'states' else layout.cards
+            local = [f for f in local if Path(f['path']).parent == dest_dir]
+        elif exact:
             dest_dir = Path(exact[0]['path']).parent
         elif candidates:
             dest_dir = Path(candidates[0]['path']).parent
@@ -14183,6 +14253,10 @@ class RetroArchInterface:
             dest_dir, tgt_name = self.resolve_restore_dest(game, entry, save_type, as_copy,
                                                            local_name=local_name,
                                                            default_dir=default_dir)
+            if IS_WINDOWS and save_type == 'saves' and str(tgt_name).lower().endswith('.ps2'):
+                from . import windows_pcsx2
+                if windows_pcsx2.retrobat_dirs(self) is not None:
+                    raise ValueError('Use PS2 save sync to restore a private RetroBat card.')
             if not dest_dir or not tgt_name:
                 return {'success': False, 'dest': None, 'tgt_name': None,
                         'error': 'Could not determine restore location (download the game first).'}
@@ -15249,7 +15323,12 @@ class AutoSyncManager:
 
     def start_file_monitoring(self):
         """Start monitoring RetroArch save directories for file changes"""
-        if not self.retroarch.save_dirs:
+        roots = list(self.retroarch.save_dirs.items())
+        if IS_WINDOWS:
+            from . import windows_pcsx2
+            self._retrobat_dirs = windows_pcsx2.retrobat_dirs(self.retroarch)
+            roots.extend(item for item in (self._retrobat_dirs or {}).items() if item not in roots)
+        if not roots:
             self.log("⚠️ No RetroArch save directories found")
             return
 
@@ -15259,12 +15338,15 @@ class AutoSyncManager:
 
         self.observer = Observer()
         
-        for save_type, directory in self.retroarch.save_dirs.items():
+        for save_type, directory in roots:
             # Create directory if it doesn't exist
             try:
                 directory.mkdir(parents=True, exist_ok=True)
                 handler = SaveFileHandler(self.on_save_file_changed, save_type)
-                self.observer.schedule(handler, str(directory), recursive=True)
+                # An extra RetroBat root is flat. PCSX2's shared slots below
+                # it have no game owner and are never Ludo save candidates.
+                recursive = self.retroarch.save_dirs.get(save_type) == directory
+                self.observer.schedule(handler, str(directory), recursive=recursive)
                 self.log(f"📁 Monitoring {save_type}: {directory}")
             except Exception as e:
                 self.log(f"❌ Failed to create/monitor {save_type} directory {directory}: {e}")
@@ -16175,6 +16257,11 @@ class AutoSyncManager:
             if not file_path.exists():
                 return
 
+            if IS_WINDOWS and file_path.suffix.lower() == '.ps2':
+                from . import windows_pcsx2
+                if windows_pcsx2.retrobat_dirs(self.retroarch) is not None:
+                    windows_pcsx2.managed_card(self.retroarch, file_path)
+
             # Skip if file hasn't changed since last successful upload
             stat = file_path.stat()
             current_fingerprint = (stat.st_size, stat.st_mtime)
@@ -16646,6 +16733,12 @@ class AutoSyncManager:
 
         Returns a short description of what it did, or '' for nothing.
         """
+        if IS_WINDOWS and _platform_of(game) == 'ps2':
+            from . import windows_pcsx2
+            # No migration from a generated last-console path, even if a
+            # same-named file is newer. Includes unavailable RetroBat roots.
+            if windows_pcsx2.retrobat_dirs(self.retroarch) is not None:
+                return ''
         # Flip sorting BEFORE deciding where the save belongs: this runs ahead
         # of build_launch_command, so reading the mode first would file the
         # save for the old layout and RetroArch would then read the new one.
@@ -16790,6 +16883,12 @@ class AutoSyncManager:
         also have to recognise the other names this game's existing states may
         carry, which is _state_stems_for_game.
         """
+        if IS_WINDOWS and _platform_of(game) == 'ps2':
+            from . import windows_retrobat
+            layout = windows_retrobat.ps2(self.retroarch, core_name)
+            if layout:
+                stems = self._state_stems_for_game(game)
+                return layout.states, layout.states, stems[0] if stems else ''
         base = (getattr(self.retroarch, 'save_dirs', {}) or {}).get('states')
         if not base:
             return None, None, ''
@@ -16826,7 +16925,7 @@ class AutoSyncManager:
         to the user's own RetroArch setting.
         """
         try:
-            _, target_dir, _ = self.state_location_for_game(game, core_name)
+            base, target_dir, _ = self.state_location_for_game(game, core_name)
             if not target_dir or not target_dir.is_dir():
                 return None, None
             stems = self._state_stems_for_game(game)
@@ -16834,7 +16933,8 @@ class AutoSyncManager:
             # Only a game in a folder of its own gets a folder of its own; a flat
             # ROM's parent is the platform folder, so its states share states/snes
             # with every other game there.
-            own_folder = (self.retroarch.get_save_subdir_mode('states') == 'content'
+            own_folder = (target_dir != base
+                          and self.retroarch.get_save_subdir_mode('states') == 'content'
                           and self._content_dir_for_game(game) is not None)
             newest, newest_mtime, slot = None, -1.0, None
             for f in target_dir.glob('*.state*'):
@@ -16898,6 +16998,10 @@ class AutoSyncManager:
         Returns a short description of what it did, or '' for nothing.
         """
         try:
+            if IS_WINDOWS and _platform_of(game) == 'ps2':
+                from . import windows_pcsx2
+                if windows_pcsx2.retrobat_dirs(self.retroarch) is not None:
+                    return ''
             base, target_dir, _ = self.state_location_for_game(game, core_name)
             if not target_dir or not base.is_dir():
                 return ''
@@ -16969,7 +17073,12 @@ class AutoSyncManager:
         try:
             before = dict(self.retroarch.save_dirs or {})
             found = self.retroarch.find_retroarch_dirs() or {}
-            if not found or found == before:
+            changed = False
+            if IS_WINDOWS:
+                from . import windows_pcsx2
+                roots = windows_pcsx2.retrobat_dirs(self.retroarch)
+                changed = roots != getattr(self, '_retrobat_dirs', None)
+            if not changed and (not found or found == before):
                 return False
             self.retroarch.save_dirs = found
             self.log(f"📁 Save directories moved: "
@@ -17482,16 +17591,21 @@ class AutoSyncManager:
     def _ps2_card_path(self, op, saves_dir, saves=None):
         if not IS_WINDOWS:
             return self._ps2_card_candidate(op, saves_dir, saves)
-        from . import windows_pcsx2
+        from . import windows_pcsx2, windows_retrobat
         try:
-            card = self._ps2_card_candidate(op, saves_dir, saves)
+            layout = windows_retrobat.ps2(self.retroarch)
+            if layout:
+                # The last console can have the very same ROM filename.
+                # Derive the target from this game's launch stem, never that scan.
+                saves_dir, saves = layout.cards, ()
+            card = self._ps2_card_candidate(op, saves_dir, saves, flat=bool(layout))
             if card and saves_dir and card.resolve().is_relative_to(Path(saves_dir).resolve()):
                 return windows_pcsx2.managed_card(self.retroarch, card)
         except (OSError, ValueError) as exc:
             self.log(f'⚠️ Save-sync: cannot select a private PS2 card: {exc}')
         return None
 
-    def _ps2_card_candidate(self, op, saves_dir, saves):
+    def _ps2_card_candidate(self, op, saves_dir, saves, *, flat=False):
         """Where this game's LRPS2 card is, or would be created.
 
         An existing card already matched to the game wins. Otherwise the core
@@ -17521,7 +17635,7 @@ class AutoSyncManager:
         if not stem or not saves_dir:
             return None
         folder = Path(saves_dir)
-        mode = self.retroarch.get_save_subdir_mode('saves')
+        mode = 'flat' if flat else self.retroarch.get_save_subdir_mode('saves')
         if mode == 'core':
             # Where the core the game launches on will look, not whichever
             # core's folder happens to exist.
@@ -18250,7 +18364,8 @@ class AutoSyncManager:
 
     def is_packed_save_op(self, op):
         """A server save that unpacks into an emulator's tree, not a plain file."""
-        return (self._is_ps2_zip_op(op) or self._is_gci_op(op) or self._is_folder_op(op)
+        return (self._is_ps2_zip_op(op) or (IS_WINDOWS and self._is_ps2_card_op(op))
+                or self._is_gci_op(op) or self._is_folder_op(op)
                 or self._is_standalone_emulator(op.get('emulator'))
                 or bool(standalone_emulator_for_platform(
                     None, _platform_of(self._game_for_rom(op.get('rom_id'))))))
@@ -22339,6 +22454,11 @@ class AutoSyncManager:
         `content_dir` is _content_dir_for_game(game), when the caller already
         has it. None when there is no save root or no core folder to use.
         """
+        if IS_WINDOWS and _platform_of(game) == 'ps2':
+            from . import windows_retrobat
+            layout = windows_retrobat.ps2(self.retroarch, core_name)
+            if layout:
+                return layout.states if save_type == 'states' else layout.cards
         base_dir = self.retroarch.save_dirs.get(save_type)
         if not base_dir:
             return None

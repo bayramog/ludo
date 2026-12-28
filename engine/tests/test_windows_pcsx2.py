@@ -409,32 +409,236 @@ class WindowsPCSX2(unittest.TestCase):
             self.assertNotEqual(self.root.resolve().drive.lower(), other.drive.lower())
             self.assertNotEqual(self.root.stat().st_dev, other.stat().st_dev)
             self.check_separate_saves(other)
+            self.retrobat()
+            target = other / 'RetroBat Saves'
+            target.mkdir()
+            self.launcher.write_text(f'saves={target}\n', encoding='utf-8')
+            self.assertIsNone(self.play()[1])
+            self.assertTrue((target / 'ps2/Game.ps2').is_file())
+            self.assertFalse(self.wrong.exists())
             print(f'PS2 card restore verified across volumes {self.root.drive} and {other.drive}')
 
-    def test_retrobat_last_system_cannot_receive_ps2_progress(self):
-        base = self.root / 'RetroBat'
+    def retrobat(self):
+        base = self.root.resolve() / 'RetroBat'
         write(base / 'retrobat.exe')
-        ra = base / 'emulators/retroarch'
-        self.ra.retroarch_executable = str(write(ra / 'retroarch.exe'))
-        wrong = base / 'saves/gba'
-        cfg = write(ra / 'retroarch.cfg',
-                    (f'savefile_directory = "{wrong}"\n'
-                     'game_specific_options = "false"\n').encode('utf-8'))
-        previous = cfg.read_bytes()
-        self.ra.save_dirs['saves'] = wrong
-        cmd, error = self.play()
-        self.assertIsNone(cmd)
-        self.assertIn('RetroBat', error)
+        self.home = base / 'emulationstation/.emulationstation'
+        self.launcher = write(self.home.parent / 'emulatorLauncher.cfg',
+                              b'\xef\xbb\xbf# Portable\nhome=.\\.emulationstation\n'
+                              b'saves=.\\..\\saves\nbios=.\\..\\bios\n')
+        self.templates = write(self.home / 'es_savestates.cfg',
+                               b'<savestates><emulator name="libretro">'
+                               b'<directory>{{system}}/libretro.{{core}}</directory>'
+                               b'</emulator></savestates>')
+        (base / 'bios').mkdir()
+        self.ps2 = base / 'saves/ps2'
+        self.ps2.mkdir(parents=True)
+        self.card = self.ps2 / 'Game.ps2'
+        self.wrong = base / 'saves/gba'
+        ra = self.ra
+        self.cfg = write(base / 'emulators/retroarch/retroarch.cfg',
+                         (f'savefile_directory = "{self.wrong}"\n'
+                          f'savestate_directory = "{self.wrong / "libretro.mgba"}"\n'
+                          'sort_savefiles_by_content_enable = "true"\n'
+                          'sort_savestates_enable = "true"\n'
+                          'game_specific_options = "false"\n').encode())
+        ra.retroarch_executable = str(write(self.cfg.parent / 'retroarch.exe'))
+        ra.cores_dir = self.cfg.parent / 'cores'
+        self.dll = write(ra.cores_dir / 'pcsx2_libretro.dll')
+        ra.save_dirs = {'saves': self.wrong, 'states': self.wrong / 'libretro.mgba'}
+        ra.save_state_on_quit = None
+        ra._core_dir_override = ra._info_dir_override = lambda *args: ''
+        ra._menu_toggle_combo = lambda: None
+        ra._profile_save_dirs = lambda: None
+        return base
+
+    def test_retrobat_last_system_cannot_receive_ps2_progress(self):
+        self.retrobat()
+        cfg = self.cfg.read_bytes()
+        cmd, err = self.play()
+        self.assertIsNone(err)
+        gamecfg = Path(cmd[cmd.index('-gamecfg') + 1]).read_text(encoding='utf-8')
+        slot = next(v for s, k, v, _ in pcsx2._ini_lines(gamecfg) if k == 'slot1_filename')
+        self.assertTrue((self.shared.parent / slot).samefile(self.card))
+        self.assertEqual(self.cfg.read_bytes(), cfg)
+        self.assertFalse(self.wrong.exists())
+
+        self.cfg.write_bytes(cfg.replace(b'gba', b'snes'))
+        old = write(self.wrong / self.card.name, b'foreign')
+        shared = write(self.ps2 / 'pcsx2/memcards/Mcd001.ps2', b'family')
+        write(self.ps2 / 'Mcd002.ps2', b'another')
+        state = write(self.ps2 / 'libretro.pcsx2/Game.state1')
+        scan = self.ra.get_save_files
+        found = scan()
+        self.assertEqual([Path(f['path']) for f in found['saves']], [self.card])
+        self.assertEqual([Path(f['path']) for f in found['states']], [state])
+        m = self.manager(save_zip())
+        op = {'rom_id': 7, 'save_id': 8, 'file_name': 'Game.zip'}
+        self.assertEqual(m._ps2_card_path(op, self.wrong, [{'path': str(old)}]), self.card)
+        self.assertTrue(m._restore_ps2_save(op, 'device', None))
+        self.assertEqual(ps2_memcard.save_contents(self.card.read_bytes()),
+                         ps2_memcard.save_contents(save_zip()))
+        self.assertEqual(old.read_bytes(), b'foreign')
+        self.assertEqual(shared.read_bytes(), b'family')
+        self.assertEqual(self.cfg.read_bytes(), cfg.replace(b'gba', b'snes'))
+
+    def test_retrobat_per_game_bios_and_core_state_template_are_session_only(self):
+        base = self.retrobat()
+        custom = self.root.resolve() / 'Custom Saves'
+        custom.mkdir()
+        self.launcher.write_text(f'; comment\nSAVES = "{custom}"\n', encoding='utf-8')
+        self.settings.config['Download'] = {'save_directory': str(self.wrong)}
+        self.templates.write_text('<savestates><emulator name="libretro" '
+                                  'directory="{{system}}/States/{{emulator}}.{{core}}"/>'
+                                  '</savestates>', encoding='utf-8')
+        bios = base / 'Special BIOS'
+        bios.mkdir()
+        settings = write(self.home / 'es_settings.cfg',
+                         (f'<config><string name="global.bios_overrides" value="{base}"/>'
+                          f'<string name="ps2.bios_overrides" value="{base / "bios"}"/>'
+                          f'<string name="ps2[&quot;Game.m3u&quot;].bios_overrides" value="{bios}"/>'
+                          '</config>').encode())
+        before = {p: p.read_bytes() for p in (self.cfg, settings, self.templates, self.launcher)}
+        self.settings.config['CoreOverrides']['ps2'] = 'pcsx2'
+        cmd, err = self.ra.build_launch_command(
+            str(self.rom), 'PlayStation 2', core_name='pcsx2', platform_slug='ps2')
+        self.assertIsNone(err)
+        overlay = Path(cmd[cmd.index('--appendconfig') + 1]).read_text(encoding='utf-8')
+        folder = custom / 'ps2'
+        states = folder / 'States/libretro.pcsx2'
+        self.assertIn(f'savefile_directory = "{folder}"', overlay)
+        self.assertIn(f'savestate_directory = "{states}"', overlay)
+        self.assertIn(f'system_directory = "{bios}"', overlay)
+        self.assertIn('sort_savestates_enable = "false"', overlay)
+        self.assertIn('game_specific_options = "true"', overlay)
+        opt = sync_core.cache_dir() / 'retrobat/LRPS2/Game.opt'
+        self.assertIn('pcsx2_shared_memory_cards = "disabled"', opt.read_text())
+        self.assertIn(f'rgui_config_directory = "{opt.parent.parent}"', overlay)
+        self.assertEqual({p: p.read_bytes() for p in before}, before)
+        self.assertFalse(self.wrong.exists())
+        m = self.manager(save_zip())
+        game = m.get_games()[0]
+        m._state_stems_for_game = lambda game: ['Game']
+        self.assertEqual(m.state_location_for_game(game), (states, states, 'Game'))
+        self.assertEqual(m._download_dir('states', game, 'mgba'), states)
+        self.assertEqual(m._download_dir('saves', game, 'mgba'), folder)
+        self.cfg.write_text('game_specific_options = "true"\n'
+                            'sort_savestates_enable = "false"\n', encoding='utf-8')
+        self.ra.restore_overlaid_settings()
+        self.assertIn('game_specific_options = "false"', self.cfg.read_text())
+        self.assertIn('sort_savestates_enable = "true"', self.cfg.read_text())
+
+    def test_retrobat_changed_root_during_download_never_confirms(self):
+        self.retrobat()
+        m = self.manager(save_zip())
+        download = m.romm_client.download_save_by_id.side_effect
+        other = self.root / 'Other'
+        other.mkdir()
+
+        def move(*args, **kwargs):
+            self.launcher.write_text(f'saves={other}\n', encoding='utf-8')
+            return download(*args, **kwargs)
+
+        m.romm_client.download_save_by_id.side_effect = move
+        op = {'rom_id': 7, 'save_id': 8, 'file_name': 'Game.zip'}
+        self.assertFalse(m._restore_ps2_save(op, 'device', None))
+        m.romm_client.confirm_save_downloaded.assert_not_called()
+        self.assertFalse(self.card.exists())
+        self.assertFalse((other / 'ps2').exists())
+
+    def test_retrobat_offline_configuration_never_uses_last_console(self):
+        self.retrobat()
+        self.launcher.write_bytes(b'saves=..\\Offline\\Saves\n')
+        self.assertIn('RetroBat', self.play()[1])
         m = self.manager(save_zip())
         op = {'rom_id': 7, 'save_id': 8, 'file_name': 'Game.zip'}
         self.assertFalse(m._restore_ps2_save(op, 'device', None))
         m.romm_client.download_save_by_id.assert_not_called()
-        self.assertFalse(wrong.exists())
-        self.assertEqual(cfg.read_bytes(), previous)
-        # A dedicated folder overrides the last platform's generated value.
-        self.ra.save_dirs['saves'] = self.saves
+        self.assertFalse(self.wrong.exists())
+
+    def test_retrobat_only_pcsx2_and_explicit_ludo_paths(self):
+        base = self.retrobat()
+        self.ra.retroarch_executable = ''
+        exe = write(base / 'emulators/pcsx2/pcsx2-qt.exe', b'MZ -gamecfg')
+        write(exe.parent / 'portable.ini')
+        write(exe.parent / 'inis/PCSX2.ini',
+              f'[Folders]\nBios={self.bios.parent}\nMemoryCards={self.ps2 / "pcsx2/memcards"}\n'.encode())
+        self.settings.config['Emulators']['pcsx2_path'] = str(exe)
         self.assertIsNone(self.play()[1])
-        self.assertEqual(cfg.read_bytes(), previous)
+        self.assertTrue(self.card.is_file())
+        self.settings.config['Download'] = {'save_directory': str(self.saves)}
+        self.assertIsNone(self.play()[1])
+        self.assertTrue((self.saves / self.card.name).is_file())
+        self.settings.config['Download']['save_directory'] = str(self.wrong)
+        self.assertEqual(self.ra._pcee2_card_home(self.rom, 'pcsx2'), self.card)
+        self.ra._profile_save_dirs = lambda: {'saves': base / 'User2', 'states': base / 'User2/States'}
+        self.assertIsNone(self.play()[1])
+        self.assertTrue((base / 'User2/ps2/Game.ps2').is_file())
+        self.assertFalse(self.wrong.exists())
+
+    def test_retrobat_watch_reconcile_and_version_restore_ignore_foreign_names(self):
+        self.retrobat()
+        self.settings.config['Download'] = {
+            'save_directory': str(sync_core.library_dir() / 'saves'),
+            'state_directory': str(self.wrong / 'libretro.mgba')}
+        self.assertIsNone(self.ra.align_saves_with_emulator())
+        foreign = write(self.wrong / 'Game.ps2', b'other console')
+        state = write(self.wrong / 'libretro.mgba/Game.state1', b'other state')
+        states = self.ps2 / 'libretro.pcsx2'
+        write(self.ps2 / 'pcsx2/memcards/Mcd001.ps2', b'family')
+        m = self.manager(save_zip())
+        game = m.get_games()[0]
+        with patch.object(sync_core, 'Observer', create=True) as observer:
+            m.start_file_monitoring()
+            watched = {(args[0].save_type, Path(args[1]), kw['recursive'])
+                       for args, kw in observer.return_value.schedule.call_args_list}
+        self.assertIn(('saves', self.ps2, False), watched)
+        self.assertIn(('states', states, False), watched)
+        cfg = self.cfg.read_bytes()
+        self.assertEqual(m.reconcile_game_saves(game), '')
+        self.assertEqual(m.reconcile_game_states(game), '')
+        self.assertEqual(self.cfg.read_bytes(), cfg)
+        self.ra.get_save_files = lambda: {'states': [{'path': str(state), 'name': state.name}]}
+        entry = {'id': 8, 'file_name': state.name}
+        dest, _ = self.ra.resolve_restore_dest(game, entry, 'states')
+        self.assertEqual(dest, states)
+        incoming = self.root / 'private.ps2'
+        ps2_memcard.restore_zip(str(incoming), save_zip(), 'SCUS-97490')
+        m = self.manager(incoming.read_bytes())
+        op = {'rom_id': 7, 'save_id': 8, 'file_name': 'Game.ps2'}
+        self.assertTrue(m.is_packed_save_op(op))
+        self.assertTrue(m._restore_standalone_save(op, 'device', None))
+        self.assertEqual(self.card.read_bytes(), incoming.read_bytes())
+        self.assertEqual(foreign.read_bytes(), b'other console')
+        self.assertEqual(state.read_bytes(), b'other state')
+
+    def test_retrobat_default_core_and_invalid_configurations(self):
+        base = self.retrobat()
+        self.templates.write_bytes(b'<savestates><emulator name="libretro" '
+                                   b'directory="{{system}}/libretro.{{core}}" '
+                                   b'defaultCoreDirectory="{{system}}"/></savestates>')
+        write(self.home / 'es_systems.cfg',
+              b'<systemList><system><name>ps2</name><emulators><emulator name="libretro">'
+              b'<cores><core default="true">pcsx2</core></cores></emulator>'
+              b'</emulators></system></systemList>')
+        m = self.manager(save_zip())
+        game = m.get_games()[0]
+        self.assertEqual(m._download_dir('states', game, 'LRPS2'), self.ps2)
+        self.assertEqual(m._download_dir('states', game, 'PCEE2', 'pcee2'),
+                         self.ps2 / 'libretro.pcee2')
+        self.settings.config['Download'] = {'save_directory': str(self.ps2 / 'pcsx2/memcards')}
+        self.assertIn('RetroBat', self.play()[1])
+        self.settings.config.pop('Download')
+        self.templates.write_bytes(b'<savestates><emulator name="libretro" '
+                                   b'directory="gba/libretro.mgba"/></savestates>')
+        self.assertIn('RetroBat', self.play()[1])
+        self.templates.write_bytes(b'<savestates>')
+        self.assertIn('es_savestates.cfg', self.play()[1])
+        self.assertFalse(self.card.exists())
+        other = base.parent / 'Another RetroBat'
+        write(other / 'retrobat.exe')
+        exe = write(other / 'emulators/pcsx2/pcsx2-qt.exe', b'MZ -gamecfg')
+        self.settings.config['Emulators']['pcsx2_path'] = str(exe)
+        self.assertIn('same RetroBat', self.play()[1])
 
     def test_restore_zip_then_raw_card_and_retry_locked_replace(self):
         op = {'rom_id': 7, 'save_id': 8, 'file_name': 'a.zip'}

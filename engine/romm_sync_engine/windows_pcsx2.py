@@ -7,7 +7,8 @@ import re
 import shutil
 import tempfile
 
-from . import emulator_build, pcsx2_standalone as pcsx2, ps2_memcard, switch_emulators, windows_emulators
+from . import (emulator_build, pcsx2_standalone as pcsx2, ps2_memcard, switch_emulators,
+               windows_emulators, windows_retrobat)
 
 
 @lru_cache(maxsize=64)
@@ -83,6 +84,12 @@ def status(row, settings):
         row['path_error'] = True
 
 
+def _slot_paths(memory, text):
+    for section, key, value, _ in pcsx2._ini_lines(text):
+        if section == 'memorycards' and key and key.endswith('_filename') and value:
+            yield (memory / value).resolve()
+
+
 def check_card(card, memory=None, text=''):
     """Refuse common/shared names, links and slots owned by the user's INI."""
     card = Path(card)
@@ -91,42 +98,49 @@ def check_card(card, memory=None, text=''):
             or card.is_symlink() or (card.exists() and
                                      (not card.is_file() or card.stat().st_nlink > 1))):
         raise ValueError(f'Not a private PS2 game card: {card.name}')
-    if memory:
-        for section, key, value, _ in pcsx2._ini_lines(text):
-            if section == 'memorycards' and key and key.endswith('_filename') and value:
-                if (memory / value).resolve() == card.resolve():
-                    raise ValueError('This PS2 card is assigned to a PCSX2 slot.')
+    if memory and card.resolve() in _slot_paths(memory, text):
+        raise ValueError('This PS2 card is assigned to a PCSX2 slot.')
     return card
 
 
-def check_retrobat_folder(ra, card):
-    """RetroBat rewrites retroarch.cfg for the last system it launched."""
-    executable = getattr(ra, 'retroarch_executable', None)
-    if not executable:
-        return
-    emulators = Path(executable).parent.parent
-    root = emulators.parent
-    if emulators.name.casefold() != 'emulators' or not (root / 'retrobat.exe').is_file():
-        return
-    configured = ra.get_retroarch_config_setting('savefile_directory', '')
-    if not configured:
-        return
-    folder = Path(configured)
-    if (folder.parent == root / 'saves' and folder.name.casefold() != 'ps2'
-            and folder in card.parents):
-        raise ValueError('RetroBat has selected another system. Choose a separate PS2 save folder.')
+def retrobat_dirs(ra):
+    """Additional flat scan/watch roots. Never substitute the last console on error."""
+    try:
+        layout = windows_retrobat.ps2(ra)
+    except (OSError, ValueError):
+        return {}
+    if layout is None:
+        return None
+    return {'saves': layout.cards, 'states': layout.states}
 
 
-def managed_card(ra, card):
-    """Check active standalone slots for core launches and restores too."""
+def retrobat_system(ra, rom):
+    layout = windows_retrobat.ps2(ra)
+    if layout:
+        return layout.system_dir(rom)
+    return getattr(getattr(ra, 'bios_manager', None), 'system_dir', None)
+
+
+def assigned_slots(ra):
+    """Read each standalone configuration once per scan."""
     settings = getattr(ra, 'settings', None)
-    check_retrobat_folder(ra, card)
-    check_card(card)
+    slots = set()
     for key, spec in pcsx2.specs().items():
         exe = windows_emulators.executable(key, spec, settings)
         if exe:
             _, folders, _, text = configuration(exe, key, settings)
-            check_card(card, folders['MemoryCards'], text)
+            slots.update(_slot_paths(folders['MemoryCards'], text))
+    return slots
+
+
+def managed_card(ra, card):
+    """Check active standalone slots for core launches and restores too."""
+    layout = windows_retrobat.ps2(ra)
+    if layout and card.parent.resolve() != layout.cards.resolve():
+        raise ValueError('The RetroBat PS2 save directory changed.')
+    check_card(card)
+    if card.resolve() in assigned_slots(ra):
+        raise ValueError('This PS2 card is assigned to a PCSX2 slot.')
     return card
 
 
@@ -201,32 +215,38 @@ def launcher(ra, rom, executable, platform_name, slug, key, regions=None):
     disc = pcsx2.disc_to_boot(rom)
     if not disc.is_file() or disc.suffix.lower() in ('.m3u', '.cue'):
         raise ValueError('The PS2 disc image is unavailable.')
-    core = (ra._ps2_core_for_card(rom, platform_name, slug)
-            if ra.get_save_subdir_mode('saves') == 'core' else None)
-    card = ra._pcee2_card_home(rom, core)
-    if not card:
-        raise ValueError('Choose a PS2 save folder.')
-    check_retrobat_folder(ra, card)
+    layout = windows_retrobat.ps2(ra, executable=exe)
+    if layout:
+        card = layout.cards / (rom.stem + '.ps2')
+    else:
+        core = (ra._ps2_core_for_card(rom, platform_name, slug)
+                if ra.get_save_subdir_mode('saves') == 'core' else None)
+        card = ra._pcee2_card_home(rom, core)
+        if not card:
+            raise ValueError('Choose a PS2 save folder.')
     memory = folders['MemoryCards']
     check_card(card, memory, text)
+    if layout:
+        managed_card(ra, card)
     bios = folders['Bios']
     if not pcsx2.has_bios(bios):
         region = ra._ps2_disc_region(disc, regions)
-        preferred = ra._pick_ps2_bios(region) if region else ''
-        images = ra._ps2_bios_images()
+        preferred = ra._pick_ps2_bios(region, rom) if region else ''
+        images = ra._ps2_bios_images(rom)
         pcsx2.provide_bios(bios, [p for p in images if not preferred or p.name == preferred])
         if not pcsx2.has_bios(bios):
             raise ValueError('No usable PS2 BIOS. Check the PCSX2 BIOS folder.')
 
-    earlier = library_dir() / 'saves' / rom.parent.name / card.name
+    earlier = None if layout else library_dir() / 'saves' / rom.parent.name / card.name
     if card.exists():
         private_image(card)
-    elif earlier.is_file():
+    elif earlier and earlier.is_file():
         private_image(check_card(earlier, memory, text))
     card.parent.mkdir(parents=True, exist_ok=True)
     slot = slot_path(card, memory)
     if not card.exists():
-        image = earlier.read_bytes() if earlier.is_file() else ps2_memcard.format_card()
+        image = (earlier.read_bytes() if earlier and earlier.is_file()
+                 else ps2_memcard.format_card())
         create_card(card, image)
     try:
         serial = title_ids.title_id_from_rom(disc, platform='ps2')
@@ -254,6 +274,10 @@ def content(rom):
 
 
 def option_files(ra, rom, names):
+    if windows_retrobat.ps2(ra):
+        from .sync_core import cache_dir
+        # RetroBat deletes/rebuilds its own core overrides before launching.
+        return [cache_dir() / 'retrobat' / name / (Path(rom).stem + '.opt') for name in names]
     cfg = ra.find_retroarch_config_dir() or ra._unconfigured_tree()
     if not cfg:
         return []
@@ -275,7 +299,7 @@ def core_ready(ra, rom, key):
     if card.is_file():
         private_image(card)
     if key == 'pcee2':
-        system = getattr(ra.bios_manager, 'system_dir', None)
+        system = retrobat_system(ra, rom)
         if not system:
             raise ValueError('Choose a RetroArch system directory for PCEE2.')
         link = Path(system) / 'pcsx2' / 'memcards' / card.name
