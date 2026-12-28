@@ -143,13 +143,14 @@ def test_only_the_one_ludo_started():
 
 def test_an_appimage_is_its_emulator_not_its_helper():
     """As PCSX2's: the emulator is called AppRun, the helper after the file."""
-    sleep, exes = shutil.which('sleep'), {}
+    # Not a copy of sleep: where coreutils are one program, it goes by its name.
+    bash, exes = shutil.which('bash'), {}
     for name in ('ludofake-a', 'ludofake-a.AppImage'):
         exes[name] = TMP / 'apps' / name
         exes[name].parent.mkdir(exist_ok=True)
-        shutil.copy(sleep, exes[name])
-    real = subprocess.Popen(['bash', '-c', f'exec {exes["ludofake-a"]} 30'])
-    helper = subprocess.Popen([str(exes['ludofake-a.AppImage']), '30'])
+        shutil.copy(bash, exes[name])
+    real = subprocess.Popen([str(exes['ludofake-a']), '-c', IDLE])
+    helper = subprocess.Popen([str(exes['ludofake-a.AppImage']), '-c', IDLE])
     was = W._read_stat
     try:
         assert until(lambda: 'ludofake' in W.read_exe(real.pid))
