@@ -52,6 +52,19 @@ describe("screen reader", { skip: SKIP }, () => {
     } finally { await r.close(); }
   });
 
+  test("each row of Home is a group with the row's title", async () => {
+    const r = await openRoute(browser, server.origin, "/romm-sync-library");
+    try {
+      const rows = await r.page.locator("section:has(.romm-cardrow-track)").evaluateAll((all) => all
+        .map((e) => [e.querySelector("h2").textContent, !!e.querySelector(".desk-focusable")]));
+      assert.ok(rows.length > 1, "Home shows no rows");
+      for (const [title, tiles] of rows) {
+        assert.ok(tiles, `"${title}" has no tiles`);
+        assert.equal(await r.page.getByRole("group", { name: title, exact: true }).count(), 1, title);
+      }
+    } finally { await r.close(); }
+  });
+
   test("the library and game pages say which tab is selected", async () => {
     const r = await openRoute(browser, server.origin, "/romm-sync-library");
     const selected = (controls) => controls.filter((c) => c.role === "tab" && c.states.selected).map((c) => c.name);

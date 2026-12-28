@@ -1758,7 +1758,9 @@ export function CardRow({ icon, title, count, onNearEnd, children }:
   });
 
   return (
-    <section style={{ marginBottom: '22px' }}>
+    // A named group: a screen reader says the title on entering the row, and
+    // not again for each tile in it.
+    <section role="group" aria-label={title} style={{ marginBottom: '22px' }}>
       <header style={{
         display: 'flex', alignItems: 'center', gap: '10px',
         padding: '0 16px', marginBottom: '12px', color: V2.fg2,
