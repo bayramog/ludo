@@ -85,7 +85,7 @@ export async function openMenu(combo = false) {
     setTimeout(() => {
       if (_mounted || !_open) return;
       _open = false;
-      void _paused.then(() => ingameResume()).catch(() => { /* it is gone */ });
+      void _paused.then(() => ingameResume(true)).catch(() => { /* it is gone */ });
       shell.hide();
     }, 2500);
   } else showModal(<InGameMenu info={menu} />);
@@ -234,7 +234,7 @@ function InGameMenu({ info, closeModal }: { info: InGameInfo; closeModal?: () =>
       here.current = false;
       if (host.ingame?.present) setTimeout(() => {
         if (here.current || !finish()) return;
-        void _paused.then(() => ingameResume()).catch(() => { /* it is gone */ });
+        void _paused.then(() => ingameResume(true)).catch(() => { /* it is gone */ });
         host.ingame?.hide();
       }, 0);
     };

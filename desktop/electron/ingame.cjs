@@ -3,15 +3,20 @@
 //
 // Coming to the front: GNOME and KDE both refuse focus() from behind a
 // fullscreen game, and both accept a window that is shown anew. So: hide, show.
-// It must not be minimized first, which comes back without focus.
+// It must not be minimized first, which comes back without focus. KDE animates a
+// window that appears, though, so there KWin is asked to change over (kwin.cjs),
+// and this is only for when that doesn't work.
 
 const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 const { PadReader } = require("./native-input.cjs");
+const kwin = require("./kwin.cjs");
 
 const START = 5, SELECT = 6;
 const HOLD_MS = 900;
+// How long KWin gets to change over before it is done the other way.
+const KWIN_MS = 400;
 
 // Fires `onHold` once per press-and-hold of Select + Start on one device.
 class ComboWatch {
@@ -92,8 +97,11 @@ class PadGrab {
 class InGameWindow {
   // `getWin` → the window; `python` and `listPads` for holding the pads;
   // `send(kind, payload)` reaches the page.
-  constructor({ getWin, python, listPads, emit, send }) {
+  // `wm`: how to change over without hiding (kwin.cjs), null where there is no way.
+  constructor({ getWin, python, listPads, emit, send, wm = kwin.isKde() ? kwin : null }) {
     this.getWin = getWin;
+    this.wm = wm;
+    this.turn = 0;             // the latest change of windows
     this.listPads = listPads;
     this.send = send;
     this.up = false;
@@ -113,11 +121,13 @@ class InGameWindow {
     this.untick();
     if (!this.moved) this.wasFullscreen = win.isFullScreen();
     this.up = this.moved = true;
+    const anew = () => { win.hide(); win.show(); win.focus(); };
+    // From these it changes shape on the way, or has no place behind the game.
+    const plain = win.isMinimized() || !win.isVisible() || !win.isFullScreen();
     if (win.isMinimized()) win.restore();
     if (!win.isFullScreen()) win.setFullScreen(true);
-    win.hide();
-    win.show();
-    win.focus();
+    if (this.wm && !plain) this.change(this.wm.front, () => win.isFocused(), anew);
+    else { this.turn++; anew(); }
     this.grab.start(Number(port) || 55355, this.listPads() || []);
   }
   // Back to the game. Hidden, not lowered: only that hands focus over.
@@ -125,22 +135,43 @@ class InGameWindow {
     this.grab.release();
     this.up = false;
     const win = this.getWin();
-    if (win) win.hide();
+    if (win) {
+      if (this.wm) this.change(this.wm.under, () => !win.isFocused(), () => win.hide());
+      else win.hide();
+    }
     // The page looks for the game's end on these. Its own timers can't be
     // used: Chromium slows a hidden page's down to one a minute.
     this.untick();
     this.tick = setInterval(() => this.send("romm:ingame", "tick"), 1000);
+  }
+  // Ask the window manager; when it isn't `done` in time, `otherwise`.
+  change(ask, done, otherwise) {
+    const turn = ++this.turn;
+    const end = Date.now() + KWIN_MS;
+    const look = () => {
+      const win = this.getWin();
+      if (turn !== this.turn || !win || win.isDestroyed?.() || done()) return;
+      if (Date.now() < end) { setTimeout(look, 20); return; }
+      console.error("[ingame] KWin was too slow to change windows");
+      otherwise();
+    };
+    ask().then(look, (e) => {
+      console.error("[ingame] KWin didn't change windows:", e.message);
+      if (turn === this.turn && this.getWin()) otherwise();
+    });
   }
   untick() { clearInterval(this.tick); this.tick = null; }
   // The game is over: this window is what the player should be looking at.
   back() {
     this.grab.release();
     this.untick();
+    this.turn++;
     const win = this.getWin();
     const moved = this.moved;
     this.up = this.moved = false;
     if (!win || !moved) return;
     if (!win.isVisible()) { win.show(); win.focus(); }
+    else if (this.wm) this.change(this.wm.alone, () => win.isFocused(), () => win.focus());
     if (!this.wasFullscreen) win.setFullScreen(false);
   }
   stop() { this.combo.stop(); this.grab.release(); this.untick(); }

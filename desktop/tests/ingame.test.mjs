@@ -37,8 +37,54 @@ function fakeWindow() {
     focus: () => { w.focused = true; w.log.push("focus"); },
   });
 }
-const make = (win, sent = []) => new InGameWindow({
-  getWin: () => win, python: null, listPads: () => [], emit: {}, send: (...a) => sent.push(a),
+const make = (win, sent = [], wm = null) => new InGameWindow({
+  getWin: () => win, python: null, listPads: () => [], emit: {}, send: (...a) => sent.push(a), wm,
+});
+// A window manager that changes over by itself, or fails to.
+const manager = (win, works = true) => {
+  const act = (name, focused) => async () => {
+    win.log.push(name);
+    if (works === "throws") throw new Error("no busctl");
+    if (works) win.focused = focused;
+  };
+  return { front: act("front", true), under: act("under", false), alone: act("alone", true) };
+};
+
+test("on KDE the windows change places, and none appears", async () => {
+  const win = fakeWindow();
+  const m = make(win, [], manager(win));
+  m.show(1); await wait(30); assert.equal(win.focused, true);
+  m.hide(); await wait(30); assert.equal(win.focused, false);
+  m.show(1); await wait(30); m.back(); await wait(30);
+  assert.deepEqual(win.log, ["front", "under", "front", "alone"]);
+});
+
+test("when KWin can't, or doesn't in time, it is done the other way", async () => {
+  for (const works of ["throws", false]) {
+    const win = fakeWindow();
+    const m = make(win, [], manager(win, works));
+    m.show(1); await wait(600);
+    assert.deepEqual(win.log, ["front", "hide", "show", "focus"]);
+    m.hide(); await wait(600);
+    assert.equal(win.visible, false);
+    m.back();
+    assert.equal(win.visible && win.focused, true);
+  }
+});
+
+test("a change that was overtaken by the next does nothing more", async () => {
+  const win = fakeWindow();
+  const m = make(win, [], manager(win, false));
+  m.show(1); m.back(); await wait(100); win.focused = true; await wait(500);
+  assert.ok(!win.log.includes("hide"), win.log.join());
+});
+
+test("a minimized or windowed Ludo is still shown anew", () => {
+  for (const change of [{ min: true }, { full: false }, { visible: false }]) {
+    const win = Object.assign(fakeWindow(), change);
+    make(win, [], manager(win)).show(1);
+    assert.ok(win.log.includes("hide") && !win.log.includes("front"), win.log.join());
+  }
 });
 
 test("comes forward by being shown anew, and never from minimized", () => {

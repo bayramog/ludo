@@ -344,7 +344,7 @@ class Standalone:
                 self.thaw()
             return self._guard is not None
 
-    def resume(self):
+    def resume(self, covered=False):
         self.thaw()
         return True
 

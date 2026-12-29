@@ -300,7 +300,7 @@ class InGameMenu:
         Waited for here: the page is hidden by then and its timers crawl."""
         if settled:
             await asyncio.sleep(0.12)
-        return await self._run(lambda s: {'success': s.resume()})
+        return await self._run(lambda s: {'success': s.resume(covered=not settled)})
 
     async def exit(self, save):
         return await self._run(self._exit, bool(save))
