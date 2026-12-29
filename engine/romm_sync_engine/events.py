@@ -21,12 +21,14 @@ Topics:
     game           an emulator started or closed  -> game_running
     downloads      a download started, changed phase or ended
                                                   -> get_downloads
+    ingame         Select + Start were held in a game (pad_combo.py, a shell
+                   inside Steam only)             -> ingame_open
 """
 import logging
 import threading
 import time
 
-TOPICS = ('notifications', 'conflicts', 'session', 'connection', 'game', 'downloads')
+TOPICS = ('notifications', 'conflicts', 'session', 'connection', 'game', 'downloads', 'ingame')
 
 _sinks = []
 _lock = threading.Lock()

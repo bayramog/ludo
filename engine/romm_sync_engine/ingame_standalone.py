@@ -14,12 +14,11 @@ import logging
 import os
 import signal
 import subprocess
-import sys
 import threading
 import time
 from pathlib import Path
 
-from . import proc_watch
+from . import proc_watch, shell
 
 # Saves untouched for this long are finished ones; the game runs meanwhile.
 QUIET = 1.5
@@ -230,7 +229,7 @@ class Standalone:
     """The running game, as the menu sees it. Same calls as ingame.InGame,
     without states: these emulators can't be asked for one."""
 
-    can_save = False
+    can_save = can_restart = synced = False
     port = None
     discs = ()
     disc = 0
@@ -262,8 +261,9 @@ class Standalone:
             if not pids or online(pids):
                 return False
             try:
+                exe, env = shell.python()
                 guard = subprocess.Popen(
-                    [sys.executable, '-I', '-S', '-c', _GUARD, *map(str, pids)],
+                    [exe, '-I', '-S', '-c', _GUARD, *map(str, pids)], env=env,
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             except OSError as e:
                 logging.warning(f"[ingame] could not pause {self.kind}: {e}")
@@ -308,9 +308,10 @@ class Standalone:
         very moment the game carries on from."""
         self.freeze()
         try:
+            exe, env = shell.python()
             shot = subprocess.run(
-                [sys.executable, '-I', '-S', str(Path(__file__).with_name('window_shot.py')),
-                 self.kind], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
+                [exe, '-I', '-S', str(Path(__file__).with_name('window_shot.py')),
+                 self.kind], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
             return shot.stdout if shot.returncode == 0 and shot.stdout else None
         except (OSError, subprocess.SubprocessError) as e:
             logging.debug(f"[ingame] no picture: {e}")

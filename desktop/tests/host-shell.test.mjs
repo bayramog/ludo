@@ -61,6 +61,10 @@ async function loadShell(entry, { deckyUi } = {}) {
               };
               export const removeEventListener = (e, fn) => {
                 globalThis.__deckyListeners?.[e]?.delete(fn);
+              };
+              export const routerHook = {
+                addRoute: (p, page) => { (globalThis.__routes ??= {})[p] = page; },
+                removeRoute: (p) => { delete globalThis.__routes?.[p]; },
               };`,
             loader: "js",
           }));
@@ -179,6 +183,44 @@ test("decky: as a plugin, it owns no process and updates in place", async () => 
   assert.equal(host.capabilities.toastPlacement, false);
   assert.equal(host.app.launchSpec(), null);
   assert.doesNotThrow(() => host.app.quit());
+});
+
+test("decky: the in-game menu is a page over the game, and takes all of itself away", async () => {
+  stubSteam();
+  const asked = [];
+  const win = globalThis.__stubRouter.WindowStore.GamepadUIMainWindowInstance;
+  win.m_history = { location: { pathname: "/apprunning" } };
+  win.Navigate = (p) => { win.m_history.location.pathname = p; };
+  win.CompositionStateStore = {
+    AddMinimumCompositionStateRequest: (s) => asked.push(s),
+    RemoveMinimumCompositionStateRequest: (s) => asked.splice(asked.indexOf(s), 1),
+  };
+  const { host } = await loadShell(DECKY, { deckyUi: true });
+  let combos = 0;
+  const off = host.ingame.onCombo(() => combos++);
+  for (const f of globalThis.__deckyListeners.ludo_changed) { f("game"); f("ingame"); }
+  assert.equal(combos, 1);
+  off();
+  const page = () => null;
+  host.ingame.present(page);
+  await host.ingame.show(1);
+  // Below Steam's own path for a running game, or it is drawn opaque.
+  const at = win.m_history.location.pathname;
+  assert.match(at, /^\/apprunning\/./);
+  assert.equal(globalThis.__routes[at], page);
+  assert.deepEqual(asked, [2]);
+  host.ingame.hide();
+  host.ingame.hide();
+  assert.equal(win.m_history.location.pathname, "/apprunning");
+  assert.deepEqual(asked, []);
+  assert.deepEqual(globalThis.__routes, {});
+  // The player went elsewhere from Steam's menu: they stay there.
+  host.ingame.present(page);
+  await host.ingame.show(1);
+  win.m_history.location.pathname = "/library/home";
+  host.ingame.back();
+  assert.equal(win.m_history.location.pathname, "/library/home");
+  assert.deepEqual(asked, []);
 });
 
 test("decky: the on-screen keyboard is Steam's, and it is reachable", async () => {

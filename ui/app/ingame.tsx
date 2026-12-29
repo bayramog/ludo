@@ -27,6 +27,8 @@ const calm = () => !!window.matchMedia?.('(prefers-reduced-motion: reduce)').mat
 // ── Opening, and watching for the end ───────────────────────────────────────
 
 let _open = false;
+export const menuOpen = () => _open;
+let _mounted = false;   // the page of a shell with present()
 // Whether the game stood still: an online one refuses to.
 let _paused: Promise<boolean> = Promise.resolve(true);
 let _stopWatch: (() => void) | null = null;
@@ -50,7 +52,8 @@ function watchForEnd() {
   _stopWatch = stop;
 }
 
-async function openMenu() {
+/** Open the menu over the running game, if there is one. */
+export async function openMenu() {
   if (_open) return;
   _open = true;
   let info: InGameInfo | null = null;
@@ -64,12 +67,27 @@ async function openMenu() {
     try { await im.decode(); } catch { /* shown without it */ }
   }
   // Paused once covered, so RetroArch's pause icon is never seen.
+  let shown: () => void = () => {};
   _paused = new Promise<void>((covered) => {
+    shown = covered;
     window.addEventListener('focus', () => covered(), { once: true });
     setTimeout(covered, 1500);
   }).then(() => ingamePause()).then((r) => !!r?.success, () => false);
-  showModal(<InGameMenu info={info} />);
-  host.ingame?.show(info.port);
+  const shell = host.ingame!, menu = info;
+  if (shell.present) {
+    _mounted = false;
+    shell.present(() => <InGameMenu info={menu} />);
+    // A page that was refused must not leave the game standing.
+    setTimeout(() => {
+      if (_mounted || !_open) return;
+      _open = false;
+      void _paused.then(() => ingameResume()).catch(() => { /* it is gone */ });
+      shell.hide();
+    }, 2500);
+  } else showModal(<InGameMenu info={menu} />);
+  // Only a shell that shows a page says when it is there.
+  const there: any = shell.show(info.port);
+  if (typeof there?.then === 'function') there.then(shown);
 }
 
 /** Start listening for the combination. Returns stop. */
@@ -131,6 +149,21 @@ function Tile({ order, className, label, hint, onPress, onBack, focusRef, childr
   );
 }
 
+// The menu as a page over the game itself. Steam's own bar is at the bottom.
+// Steam scales its pages (1.5 on a Deck, 854 wide): this undoes it, so that the
+// menu is laid out on the same 1280 as the desktop's.
+function Page({ children, onCancel }: { children: any; onCancel: () => void }) {
+  const zoom = (uiDoc().defaultView?.innerWidth || 1280) / 1280;
+  return (
+    <Focusable noFocusRing className="ig" flow-children="vertical" style={{ position: 'absolute', inset: 0, zoom, '--desk-legend-h': '52px' } as any}
+      onCancelButton={(e: any) => { e?.stopPropagation?.(); onCancel(); }}>
+      {children}
+    </Focusable>
+  );
+}
+
+function uiDoc(): Document { return host.uiDocument() ?? document; }
+
 function InGameMenu({ info, closeModal }: { info: InGameInfo; closeModal?: () => void }) {
   const [up, setUp] = useState(false);
   const [paused, setPaused] = useState(true);
@@ -160,13 +193,14 @@ function InGameMenu({ info, closeModal }: { info: InGameInfo; closeModal?: () =>
     const rise = () => { if (done) return; done = true; setUp(true); };
     // Then a beat: KDE zooms a shown window in, and the bar must not rise in that.
     let beat: any;
-    const f = requestAnimationFrame(() => { beat = setTimeout(rise, calm() ? 0 : 150); });
+    const win = uiDoc().defaultView ?? window;
+    const f = win.requestAnimationFrame(() => { beat = setTimeout(rise, calm() ? 0 : 150); });
     const fallback = setTimeout(rise, 700);
     document.body.classList.add('ig-up');
     const list = timers.current;
     return () => {
       done = true;
-      cancelAnimationFrame(f); clearTimeout(beat); clearTimeout(fallback); list.forEach(clearTimeout);
+      win.cancelAnimationFrame(f); clearTimeout(beat); clearTimeout(fallback); list.forEach(clearTimeout);
       document.body.classList.remove('ig-up', 'ig-legend', 'ig-fade');
     };
   }, []);
@@ -178,13 +212,29 @@ function InGameMenu({ info, closeModal }: { info: InGameInfo; closeModal?: () =>
     // window's own focus can arrive after this and land elsewhere.
     if (!up) return undefined;
     const tries = [0, 80, 250].map((ms) => setTimeout(() => {
-      if (!root.current?.contains(document.activeElement)
-        || !(document.activeElement as HTMLElement).dataset?.ig) focusOn('continue');
+      const at = uiDoc().activeElement as HTMLElement | null;
+      if (!root.current?.contains(at) || !at?.dataset?.ig) focusOn('continue');
     }, ms));
     return () => tries.forEach(clearTimeout);
   }, [up]);
 
   useEffect(() => { let on = true; void _paused.then((p) => { if (on) setPaused(p); }); return () => { on = false; }; }, []);
+
+  // Steam's menu can lead away from the page. The game then runs on, as it
+  // does behind any other of Steam's pages. Not at once: a page can be taken
+  // off and put back in one go.
+  const here = useRef(false);
+  useEffect(() => {
+    here.current = _mounted = true;
+    return () => {
+      here.current = false;
+      if (host.ingame?.present) setTimeout(() => {
+        if (here.current || !finish()) return;
+        void _paused.then(() => ingameResume()).catch(() => { /* it is gone */ });
+        host.ingame?.hide();
+      }, 0);
+    };
+  }, []);
 
   const refresh = async () => {
     try { const r = await ingameStates(); if (r?.success) setStates(r.states ?? []); } catch { /* keeps the old list */ }
@@ -262,7 +312,7 @@ function InGameMenu({ info, closeModal }: { info: InGameInfo; closeModal?: () =>
     }
     busy.current = true;
     // The chosen picture grows into the game's place while the state loads.
-    const a = el?.querySelector('img')?.getBoundingClientRect();
+    const a = inPage(el?.querySelector('img')?.getBoundingClientRect());
     const b = pictureBox();
     if (a && b && s.picture && !calm()) setFly({ img: s.picture, from: a, to: b });
     setUp(false);
@@ -277,9 +327,15 @@ function InGameMenu({ info, closeModal }: { info: InGameInfo; closeModal?: () =>
     void toGame(0);
   }
 
+  // On-screen measures as the page's own pixels, which its zoom sets apart.
+  function inPage(r?: DOMRect) {
+    const z = (root.current as any)?.currentCSSZoom || 1;
+    return r && { left: r.left / z, top: r.top / z, width: r.width / z, height: r.height / z };
+  }
+
   // Where the paused picture is drawn: object-fit leaves bars around it.
   function pictureBox() {
-    const im = picture.current, r = root.current?.getBoundingClientRect();
+    const im = picture.current, r = inPage(root.current?.getBoundingClientRect());
     if (!im?.naturalWidth || !r) return null;
     const k = Math.min(r.width / im.naturalWidth, r.height / im.naturalHeight);
     const width = im.naturalWidth * k, height = im.naturalHeight * k;
@@ -321,8 +377,13 @@ function InGameMenu({ info, closeModal }: { info: InGameInfo; closeModal?: () =>
     toaster.toast({ title: t(noSave ? 'ingame.saveFailed' : 'ingame.exitFailed'), body: noSave ? t('ingame.saveFailedExit') : '' });
   }
 
+  // Over the game itself there is no need for a picture of it.
+  const live = !!host.ingame?.present;
+  const Frame: any = live ? Page : ModalRoot;
   const status = [info.platform, paused ? t('ingame.paused') : t('ingame.running'),
     saved ? t('ingame.lastSaved', { when: when(saved) }) : ''].filter(Boolean).join(' · ');
+  // States that aren't synced are an emulator's own, bound to its version.
+  const otherMaker = t(info.synced ? 'ingame.otherCore' : 'ingame.otherVersion');
   const quit = sec ? t('common.back') : t('ingame.continue');
   const saveFace = {
     '': [<FaRegSave size={21} />, t('ingame.save')], saving: [<span className="ig-spin" />, t('ingame.saving')],
@@ -334,11 +395,11 @@ function InGameMenu({ info, closeModal }: { info: InGameInfo; closeModal?: () =>
   );
 
   return (
-    <ModalRoot bHideCloseIcon className="ig" onCancel={back} closeModal={back}>
+    <Frame {...(live ? {} : { bHideCloseIcon: true, className: 'ig', closeModal: back }) as any} onCancel={back}>
       <style>{CSS}</style>
-      <div ref={root} className={`ig-root${up ? ' ig-shown' : ''}${sec ? ` ig-sec-${sec}` : ''}${leaving ? ' ig-leaving' : ''}`}>
+      <div ref={root} className={`ig-root${live && !info.picture ? ' ig-live' : ''}${up ? ' ig-shown' : ''}${sec ? ` ig-sec-${sec}` : ''}${leaving ? ' ig-leaving' : ''}`}>
         {info.picture ? <img ref={picture} className="ig-game" src={info.picture} alt="" />
-          : <div className="ig-art"><GameCover romId={info.rom_id} hasCover radius="0px" /></div>}
+          : live ? null : <div className="ig-art"><GameCover romId={info.rom_id} hasCover radius="0px" /></div>}
         <Backdrop picture={info.picture} deep={false} />
         <Backdrop picture={info.picture} deep />
         <div className="ig-ui">
@@ -349,15 +410,15 @@ function InGameMenu({ info, closeModal }: { info: InGameInfo; closeModal?: () =>
             </div>
           </div>
           {sec === 'load' && (
-            <div className="ig-sec ig-states">
+            <Focusable noFocusRing flow-children="horizontal" className="ig-sec ig-states">
               {(states ?? []).map((s, i) => (
                 <Tile key={s.slot} order={Math.min(i, 4)} className="ig-card" focusRef={ref(`load${i}`)} hint={t('ingame.load')}
-                  label={`${when(s.time)}${s.other_core ? `, ${t('ingame.otherCore')}` : ''}`}
+                  label={`${when(s.time)}${s.other_core ? `, ${otherMaker}` : ''}`}
                   onPress={() => { void load(s, i); }} onBack={back}>
                   <div className={s.other_core ? 'ig-off' : undefined}>
                     {s.picture ? <img src={s.picture} alt="" /> : <div className="ig-nopic"><FaRegSave size={26} /></div>}
                     <div className="ig-cap">{when(s.time)}
-                      <span>{s.other_core ? t('ingame.otherCore') : s.before_loading ? t('ingame.beforeLoading') : s.slot ? t('ingame.slot', { n: s.slot }) : t('ingame.quick')}</span></div>
+                      <span>{s.other_core ? otherMaker : s.before_loading ? t('ingame.beforeLoading') : s.slot ? t('ingame.slot', { n: s.slot }) : t('ingame.quick')}</span></div>
                   </div>
                 </Tile>
               ))}
@@ -366,54 +427,54 @@ function InGameMenu({ info, closeModal }: { info: InGameInfo; closeModal?: () =>
                   <FaFolderOpen size={20} /><div>{t('ingame.noStates')}<span>{t('ingame.noStatesHint')}</span></div>
                 </Tile>
               )}
-            </div>
+            </Focusable>
           )}
           {sec === 'disc' && (
-            <div className="ig-sec ig-right">
+            <Focusable noFocusRing flow-children="horizontal" className="ig-sec ig-right">
               {info.discs.map((name, i) => (
                 <Tile key={name + i} order={i} className="ig-choice ig-disc" focusRef={ref(`disc${i}`)} label={t('ingame.disc', { n: i + 1 })}
                   hint={t('ingame.insert')} onPress={() => { void changeDisc(i); }} onBack={back}>
                   <FaCompactDisc size={20} /><div>{t('ingame.disc', { n: i + 1 })}<span>{i === disc ? t('ingame.discIn') : t('ingame.insert')}</span></div>
                 </Tile>
               ))}
-            </div>
+            </Focusable>
           )}
           {sec === 'exit' && !info.can_save && (
-            <div className="ig-sec ig-right">
+            <Focusable noFocusRing flow-children="horizontal" className="ig-sec ig-right">
               <Tile order={0} className="ig-choice" focusRef={ref('exit0')} label={t('ingame.exitGame')} hint={t('ingame.exit')}
                 onPress={() => { void exit(false); }} onBack={back}>
                 {exiting ? <span className="ig-spin" /> : <FaSignOutAlt size={19} />}
                 <div>{t('ingame.exitGame')}<span>{t('ingame.exitGameHint')}</span></div>
               </Tile>
-            </div>
+            </Focusable>
           )}
           {sec === 'exit' && info.can_save && (
-            <div className="ig-sec ig-right">
+            <Focusable noFocusRing flow-children="horizontal" className="ig-sec ig-right">
               <Tile order={0} className="ig-choice" focusRef={ref('exit0')} label={t('ingame.saveExit')} hint={t('ingame.saveExit')}
                 onPress={() => { void exit(true); }} onBack={back}>
-                {exiting ? <span className="ig-spin" /> : <FaCloudUploadAlt size={20} />}
-                <div>{t('ingame.saveExit')}<span>{t('ingame.saveExitHint')}</span></div>
+                {exiting ? <span className="ig-spin" /> : info.synced ? <FaCloudUploadAlt size={20} /> : <FaRegSave size={20} />}
+                <div>{t('ingame.saveExit')}<span>{t(info.synced ? 'ingame.saveExitHint' : 'ingame.saveExitHere')}</span></div>
               </Tile>
               <Tile order={1} className="ig-choice" focusRef={ref('exit1')} label={t('ingame.exitNoSave')} hint={t('ingame.exit')}
                 onPress={() => { void exit(false); }} onBack={back}>
                 <FaSignOutAlt size={19} /><div>{t('ingame.exitNoSave')}<span>{t('ingame.exitNoSaveHint')}</span></div>
               </Tile>
-            </div>
+            </Focusable>
           )}
-          <div className={`ig-row${info.can_save ? '' : ' ig-ends'}`}>
+          <Focusable noFocusRing flow-children="horizontal" className={`ig-row${info.can_save ? '' : ' ig-ends'}`}>
             {button('continue', <FaPlay size={21} />, t('ingame.continue'), 1, () => { if (!busy.current) void toGame(); }, { tone: 'main' })}
             {info.can_save && button('save', saveFace[0], saveFace[1], 2, () => { void save(); })}
             {info.can_save && button('load', <FaFolderOpen size={21} />, t('ingame.load'), 3, () => { if (!busy.current) openSec('load'); }, { open: sec === 'load' })}
             {info.discs.length > 1 && button('disc', <FaCompactDisc size={21} />, t('ingame.changeDisc'), 4, () => { if (!busy.current) openSec('disc'); }, { open: sec === 'disc' })}
-            {info.can_save && button('restart', <FaRedoAlt size={21} />, armed ? t('ingame.pressAgain') : t('ingame.restart'), 5, () => { void restart(); },
+            {info.can_restart && button('restart', <FaRedoAlt size={21} />, armed ? t('ingame.pressAgain') : t('ingame.restart'), 5, () => { void restart(); },
               { onBlur: () => setArmed(false), children: armed ? <span className="ig-arm" /> : null })}
             {button('exit', <FaSignOutAlt size={21} />, t('ingame.exit'), 6, () => { if (!busy.current) openSec('exit'); }, { tone: 'exit', open: sec === 'exit' })}
-          </div>
+          </Focusable>
         </div>
         {fly && <Fly {...fly} />}
         <div className={`ig-black${black ? ' ig-on' : ''}`} />
       </div>
-    </ModalRoot>
+    </Frame>
   );
 }
 
@@ -468,7 +529,8 @@ const CSS = `
 body.ig-up .desk-legend { opacity: 0; transition: none; }
 body.ig-fade .desk-legend { transition: opacity 0.16s ease-in; }
 body.ig-up.ig-legend .desk-legend { opacity: 1; transition: opacity 0.3s ease-out; }
-.ig-root { position: absolute; inset: 0; overflow: hidden; background: #000; color: ${V2.fg}; font-family: ${V2.font}; }
+.ig-root { position: absolute; inset: 0; overflow: clip; background: #000; color: ${V2.fg}; font-family: ${V2.font}; }
+.ig-root.ig-live { background: none; }
 .ig-leaving { opacity: 0; transition: opacity 0.3s ease-out; pointer-events: none; }
 .ig-fill { position: absolute; inset: 0; }
 .ig-game { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }

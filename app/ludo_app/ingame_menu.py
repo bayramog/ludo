@@ -10,6 +10,7 @@ import io
 import json
 import logging
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -22,6 +23,7 @@ class InGameMenu:
         self._start = None      # what to make the session from
         self._game = None
         self._thumbs = {}
+        self._combo = None
 
     # ── Around a launch ─────────────────────────────────────────────────────
 
@@ -47,6 +49,57 @@ class InGameMenu:
                       'platform': platform_name or ''}
         return undo
 
+    def steam_starts(self, key):
+        """Steam is about to start the game `launched` announced: in emulator
+        `key`, or RetroArch when ''. Its pid is never ours to know, and its
+        controller has to be listened to from here."""
+        from romm_sync_engine import events, pad_combo
+        ra = self._plugin._retroarch
+        if self._start is None:
+            return
+        ra.launched_emulator = (key, None)
+        self.stop()
+        self._combo = pad_combo.ComboWatch(
+            lambda: events.publish('ingame'), lambda: self._playing(key)).start()
+
+    def continue_there(self):
+        """The game just announced is to go on where the player left it. For
+        an emulator that can't be started there: ask it once it runs. (RetroArch
+        can, and has been told.)"""
+        start = self._start
+
+        def wait():
+            end = time.monotonic() + 120
+            while time.monotonic() < end and self._start is start:
+                try:
+                    # None until it is started, then (which, pid), '' = RetroArch.
+                    emulator = self._plugin._retroarch.launched_emulator
+                    if emulator and not emulator[0]:
+                        return
+                    s = self._current() if emulator else None
+                    if s is not None:
+                        load = getattr(s, 'load_newest', None)
+                        if load is None or load():
+                            return
+                except Exception as e:
+                    logging.warning(f"could not continue from the state: {e}")
+                    return
+                time.sleep(0.25)
+        if start is not None:
+            threading.Thread(target=wait, daemon=True, name='ludo-menu-continue').start()
+
+    def _playing(self, key):
+        from romm_sync_engine import ingame_standalone, pcsx2_standalone
+        if not key:
+            return self._plugin._retroarch.emulator_process_running()
+        return bool(ingame_standalone.processes(
+            'pcsx2' if key in pcsx2_standalone.KEYS else key))
+
+    def stop(self):
+        watch, self._combo = self._combo, None
+        if watch:
+            watch.stop()
+
     def _current(self):
         """The session, made when first needed: a RetroArch that had never run
         writes its folders into its config only as this game starts."""
@@ -54,6 +107,8 @@ class InGameMenu:
             try:
                 self._session = self._plugin._retroarch.ingame_session(
                     *self._start, self._folder / 'states.json')
+                if self._session and self._combo:
+                    self._session.keeper = True
             except Exception as e:
                 logging.warning(f"in-game menu not available for this game: {e}")
         return self._session
@@ -101,12 +156,12 @@ class InGameMenu:
             mime = 'image/png'
         return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
 
-    def _thumb(self, path):
+    def _thumb(self, path, read):
         try:
             p = Path(path)
             key = (path, p.stat().st_mtime)
             if key not in self._thumbs:
-                self._thumbs[key] = self._picture(p.read_bytes(), 640)
+                self._thumbs[key] = self._picture(read(path), 640)
             return self._thumbs[key]
         except OSError:
             return None
@@ -133,21 +188,23 @@ class InGameMenu:
         saved = next((x['time'] for x in states if not x['before_loading']), None)
         return {'success': True, **self._game,
                 'picture': self._picture(raw, 1920) if raw else None,
-                'last_saved': saved, 'can_save': s.can_save, 'port': s.port, 'discs': s.discs, 'disc': s.disc}
+                'last_saved': saved, 'can_save': s.can_save,
+                'can_restart': s.can_restart, 'synced': s.synced,
+                'port': s.port, 'discs': s.discs, 'disc': s.disc}
 
     def _states(self, s):
         states = s.states()
         with ThreadPoolExecutor(max_workers=4) as pool:
             shots = list(pool.map(
-                lambda x: self._thumb(x['picture']) if x['picture'] else None, states))
+                lambda x: self._thumb(x['picture'], s.read_picture) if x['picture'] else None, states))
         return {'success': True, 'states': [
             {k: x[k] for k in ('slot', 'time', 'before_loading', 'other_core')}
             | {'picture': shot} for x, shot in zip(states, shots)]}
 
-    def _upload(self, path):
+    def _upload(self, s, path):
         """Send a state now. One that can't go is retried by sync on connect."""
         auto = self._plugin._auto_sync
-        if auto is None or not getattr(auto, 'upload_enabled', False):
+        if not s.synced or auto is None or not getattr(auto, 'upload_enabled', False):
             return
         threading.Thread(target=auto.process_save_upload, args=(str(path),),
                          daemon=True, name='ludo-menu-upload').start()
@@ -155,7 +212,7 @@ class InGameMenu:
     def _keep_local(self, s):
         """The position kept before a load is this device's undo, not a save."""
         auto = self._plugin._auto_sync
-        if auto is None:
+        if auto is None or not s.synced:
             return
         for x in s.states():
             if x['before_loading'] and auto._record_synced(x['path']):
@@ -165,7 +222,7 @@ class InGameMenu:
         path = s.save()
         if path is None:
             return {'success': False}
-        self._upload(path)
+        self._upload(s, path)
         return {'success': True, 'time': path.stat().st_mtime}
 
     def _load(self, s, slot):
@@ -178,7 +235,7 @@ class InGameMenu:
             path = s.save()
             if path is None:
                 return {'success': False, 'saved': False}
-            self._upload(path)
+            self._upload(s, path)
             self._set_resume(self._game['rom_id'], True)
         return {'success': s.quit(), 'saved': bool(save)}
 
@@ -193,7 +250,7 @@ class InGameMenu:
             return {'running': False}
         try:
             return {'running': await asyncio.to_thread(
-                lambda: s.answers() or (s.can_save and ra.emulator_process_running()))}
+                lambda: s.answers() or (s.port and ra.emulator_process_running()))}
         except Exception as e:
             logging.debug(f"in-game menu: {e}")
             return {'running': True}

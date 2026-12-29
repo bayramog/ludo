@@ -180,6 +180,35 @@ def test_pause_asks_before_toggling():
     assert s.resume() and not ra.paused
 
 
+def test_a_paused_game_goes_on_when_ludo_is_gone():
+    ra, s, _ = setup()
+    s.keeper = True
+    assert s.pause() and ra.paused
+    s._kept.stdin.close()           # what the end of Ludo's process does
+    s._kept.wait(5)
+    assert not ra.paused
+    s._kept = None
+    assert s.pause() and s.resume() and not ra.paused
+    assert s._kept is None
+    ra.log.clear()
+    time.sleep(0.3)
+    assert not ra.log               # let go, it has nothing to say
+
+
+def test_helpers_get_a_real_python_inside_deckys_bundle():
+    from romm_sync_engine import shell
+    assert shell.python() == (sys.executable, None)
+    was = dict(os.environ)
+    sys._MEIPASS = '/tmp/_MEI1'
+    os.environ['LD_LIBRARY_PATH'] = '/tmp/_MEI1'
+    try:
+        exe, env = shell.python()
+        assert exe == '/usr/bin/python3' and 'LD_LIBRARY_PATH' not in env and env['PATH']
+    finally:
+        del sys._MEIPASS
+        os.environ.clear(), os.environ.update(was)
+
+
 def test_a_frozen_game_is_let_go():
     import subprocess
     _, s, _ = setup()
@@ -226,6 +255,17 @@ def test_other_core_is_marked():
     s.save()
     s.core = 'bsnes'
     assert s.states()[0]['other_core']
+
+
+def test_a_state0_is_not_the_first_slot():
+    """RetroArch never reads one, and loads the bare .state instead."""
+    ra, s, _ = setup()
+    made = s.save()
+    stray = made.with_name(s.stem + '.state0')
+    stray.write_bytes(b'somebody else')
+    assert [x['path'] for x in s.states()] == [str(made)]
+    s.save()
+    assert stray.read_bytes() == b'somebody else'
 
 
 def test_quit_and_discs():

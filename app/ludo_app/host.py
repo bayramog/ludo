@@ -28,8 +28,9 @@ class HostProfile:
     name:          human-readable host, for logs.
     in_steam:      the shell runs inside Steam, so the language set there is
                    the one its user reads.
-    ingame_menu:   the shell can bring itself in front of a running game to
-                   show the in-game menu.
+    ingame_menu:   the shell can show the in-game menu over a running game:
+                   by coming in front of it on a desktop, or in Gaming Mode
+                   for one inside Steam (in_steam).
     """
 
     version: str
