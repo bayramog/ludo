@@ -336,9 +336,31 @@ class InGame(StateNotes):
                 if self._toggled:
                     self._toggle()
                 return bool(self.status())
-            ok = self._set_paused(False)
+            ok = self._run_on()
             self._toggled = False
             return ok
+
+    def _run_on(self, timeout=4.0):
+        """See to it that the game runs. RetroArch un-pauses by itself when it
+        gets the focus, and a toggle of ours in that same moment would pause it
+        again: it is given time for its own first, after each of ours too, and
+        believed only when it is seen running twice."""
+        end = time.monotonic() + timeout
+        while True:
+            patience, now = time.monotonic() + 0.25, self.status()
+            while now == 'PAUSED' and time.monotonic() < patience:
+                time.sleep(0.02)
+                now = self.status()
+            if now == 'PLAYING':
+                time.sleep(0.1)
+                now = self.status()
+                if now == 'PLAYING':
+                    return True
+            if now == '' or time.monotonic() > end:
+                logging.warning(f"[ingame] the game didn't go on: {now or 'no answer'}")
+                return False
+            if now == 'PAUSED':
+                self._toggle()
 
     def _let_keeper_go(self):
         kept, self._kept = self._kept, None
