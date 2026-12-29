@@ -52,10 +52,23 @@ def b(monkeypatch, tmp_path):
     return b
 
 
+async def answer(call, *args):
+    """Asked again while it runs, as the app does: a slow machine takes longer
+    than the one call waits."""
+    said = await call(*args)
+    while said.get("running"):
+        said = await call(*args, False)
+    return said
+
+
+async def check(b):
+    return await answer(b.check_bios_sync, "psvita")
+
+
 async def sync(b, changes=None):
     if changes is None:
-        changes = (await b.check_bios_sync("psvita"))["changes"]
-    return await b.sync_bios("psvita", changes)
+        changes = (await check(b))["changes"]
+    return await answer(b.sync_bios, "psvita", changes)
 
 
 def row(b):
@@ -66,21 +79,21 @@ async def test_a_rename_is_offered_then_done(b):
     (b.root / "vita3k").mkdir()
     (b.root / "vita3k/PSP2UPDAT.PUP").write_bytes(b"fonts!")
     b._server_firmware_cache = {}       # from before the change on RomM
-    said = await b.check_bios_sync("psvita")
+    said = await check(b)
     assert said == {"success": True, "checked": True, "changes": [
         {"kind": "renamed", "name": "font.pup", "old": "PSP2UPDAT.PUP", "size": 6}]}
     with mock.patch("ludo_app.backend._record_activity") as activity:
         assert await sync(b) == {"success": True, "done": 1, "failed": []}
     assert activity.call_args[0][1].key == "engine.activity.biosSynced"
     assert [p.name for p in (b.root / "vita3k").iterdir()] == ["font.pup"]
-    assert (await b.check_bios_sync("psvita"))["changes"] == []
+    assert (await check(b))["changes"] == []
     assert (row(b)[0]["missing_count"], row(b)[0]["changed_count"]) == (0, 0)
 
 
 async def test_a_platform_romm_emptied_keeps_its_row_until_synced(b):
     assert (await sync(b))["done"] == 1
     b.romm.clear()
-    assert [c["kind"] for c in (await b.check_bios_sync("psvita"))["changes"]] == ["removed"]
+    assert [c["kind"] for c in (await check(b))["changes"]] == ["removed"]
     assert [(r["slug"], r["changed_count"]) for r in row(b)] == [("psvita", 1)]
     assert (await sync(b))["success"]
     assert (row(b), list((b.root / "vita3k").iterdir())) == ([], [])
@@ -89,7 +102,7 @@ async def test_a_platform_romm_emptied_keeps_its_row_until_synced(b):
 async def test_romm_out_of_reach_offers_and_removes_nothing(b):
     await sync(b)
     b.offline = True
-    assert await b.check_bios_sync("psvita") == {"success": True, "checked": False, "changes": []}
+    assert await check(b) == {"success": True, "checked": False, "changes": []}
     assert await sync(b, [{"kind": "removed", "name": "font.pup", "old": ""}]) \
         == {"success": False, "done": 0, "failed": []}
     assert (b.root / "vita3k/font.pup").exists()
@@ -104,7 +117,7 @@ async def test_the_switch_has_its_own_installer(b):
 async def test_a_proxys_page_is_not_a_romm_without_firmware(b, page):
     await sync(b)
     b.answer = lambda: page
-    assert await b.check_bios_sync("psvita") == {"success": True, "checked": False, "changes": []}
+    assert await check(b) == {"success": True, "checked": False, "changes": []}
 
 
 async def test_nothing_is_done_that_was_not_shown(b):

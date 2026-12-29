@@ -524,8 +524,9 @@ def _load_registry():
     pending = data.get('pending_removal') if isinstance(data.get('pending_removal'), dict) else {}
     desktop = data.get('desktop_pending') if isinstance(data.get('desktop_pending'), dict) else {}
     collections = data.get('collections') if isinstance(data.get('collections'), dict) else {}
+    adds = data.get('pending_add') if isinstance(data.get('pending_add'), list) else []
     return {'shortcuts': shortcuts, 'pending_removal': pending, 'desktop_pending': desktop,
-            'collections': collections}
+            'collections': collections, 'pending_add': adds}
 
 
 def _save_registry(reg):
@@ -592,12 +593,52 @@ def pending_removals():
         return {int(k): v for k, v in _load_registry()['pending_removal'].items()}
 
 
+# Games downloaded with "add downloads to Steam" on. The shell adds them: the
+# plugin through Steam itself, the desktop app with its own launch command. Kept
+# on disk, so one downloaded as Ludo closes is added at the next start.
+
+def queue_add(rom_id):
+    """Ask the shell for this game's shortcut. False when it has one."""
+    rom_id = int(rom_id)
+    if rom_id in registry_rom_ids() | desktop_shortcut_rom_ids():
+        return False
+    with _registry_lock:
+        reg = _load_registry()
+        if rom_id not in reg['pending_add']:
+            reg['pending_add'].append(rom_id)
+            _save_registry(reg)
+    return True
+
+
+def pending_adds():
+    """The rom ids still to add, oldest first."""
+    with _registry_lock:
+        wanted = list(_load_registry()['pending_add'])
+    have = registry_rom_ids() | desktop_shortcut_rom_ids() if wanted else set()
+    drop_adds(have.intersection(wanted))
+    return [r for r in wanted if r not in have]
+
+
+def drop_adds(rom_ids=None):
+    """Forget these games' pending adds, or all of them."""
+    with _registry_lock:
+        reg = _load_registry()
+        left = [] if rom_ids is None else [r for r in reg['pending_add'] if r not in rom_ids]
+        if left != reg['pending_add']:
+            reg['pending_add'] = left
+            _save_registry(reg)
+
+
 def forget_games(rom_ids):
     """The single hook for "these games are gone" (deleted from the device, or
     from RomM): remove desktop shortcuts and queue the plugin's for removal."""
     rom_ids = list(rom_ids)
     if not rom_ids:
         return {'removed': 0, 'queued': 0}
+    try:
+        drop_adds({int(r) for r in rom_ids})
+    except Exception as e:
+        logging.warning(f"[Steam] dropping shortcuts to add failed: {e}")
     try:
         removed = remove_game_shortcuts(rom_ids).get('removed', 0)
     except Exception as e:

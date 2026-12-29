@@ -8,6 +8,7 @@
 import { Navigation, routerHook, host } from "@ludo/host";
 import { t } from "./i18n";
 import { startInGameMenu } from "./ingame";
+import { startSteamAutoAdd } from "./steamShortcut";
 import { watchTopic } from "./push";
 import { toaster, loadNotificationPrefs } from "./toast";
 import {
@@ -269,12 +270,14 @@ export function startApp(): { stop: () => void } {
   // Save conflicts the engine parked for the user (see saveConflict.tsx).
   const stopConflicts = watchSaveConflicts();
   const stopInGame = startInGameMenu();
+  const stopSteamAdds = startSteamAutoAdd();
 
   return {
     stop: () => {
       console.log('[PLUGIN] stop - Stopping background monitoring');
       stopConflicts();
       stopInGame();
+      stopSteamAdds();
       stopBackgroundMonitoring();
       try {
         window.removeEventListener('offline', onNetOffline);
