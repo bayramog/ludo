@@ -193,6 +193,30 @@ def test_only_our_own_pause_is_undone_behind_the_menu():
     assert ra.log.count('PAUSE_TOGGLE') == 2
 
 
+def test_the_focus_and_our_toggle_at_once_leave_no_game_paused():
+    """RetroArch un-pauses when it gets the focus, and until then ignores being
+    told to. Both in the same moment made it un-pause and pause again."""
+    for late in range(6):               # the focus comes with this toggle
+        ra, s, _ = setup()
+        ra.paused, toggles, send = True, [], s._send
+
+        def deliver(command):
+            if command != 'PAUSE_TOGGLE':
+                return send(command)
+            toggles.append(command)
+            if len(toggles) == late + 1:
+                ra.paused = False       # the focus, just before it
+            if len(toggles) > late:
+                send(command)
+        s._send = deliver
+        assert s.resume() and not ra.paused, late
+    # The focus alone is enough: nothing is toggled then.
+    ra, s, _ = setup()
+    ra.paused = True
+    threading.Timer(0.12, lambda: setattr(ra, 'paused', False)).start()
+    assert s.resume() and not ra.paused and 'PAUSE_TOGGLE' not in ra.log
+
+
 def test_a_paused_game_goes_on_when_ludo_is_gone():
     ra, s, _ = setup()
     s.keeper = True

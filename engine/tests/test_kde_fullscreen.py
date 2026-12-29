@@ -39,7 +39,7 @@ assert log.read_text() == '', 'KWin is not looked for on other desktops'
 kf.WATCH_S = 0.3
 assert kf.watch(env('KDE')) is True
 calls = log.read_text().splitlines()
-assert 'loadScript' in calls[0] and calls[1].endswith('/Scripting/Script7 org.kde.kwin.Script run'), calls
+assert 'loadScript' in calls[0] and calls[1].endswith('/Scripting org.kde.kwin.Scripting start'), calls
 js = (tmp / 'seen.js').read_text()
 assert 'windowAdded' in js and '[700, 1500, 3000]' in js
 assert '- born > 60000' in js, 'over by itself when Ludo is closed meanwhile'

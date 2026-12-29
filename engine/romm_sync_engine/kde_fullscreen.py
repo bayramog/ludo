@@ -68,23 +68,24 @@ def watch(env):
         with open(path, 'w') as f:
             f.write(SCRIPT)
         out = _call(env, '/Scripting', 'org.kde.kwin.Scripting', 'loadScript', 'ss', path, name)
-        number = re.fullmatch(r'i (\d+)', out.strip())
-        if not number:
+        if not re.fullmatch(r'i \d+', out.strip()):
             raise RuntimeError(f'not loaded: {out.strip()}')
-        _call(env, f'/Scripting/Script{number[1]}', 'org.kde.kwin.Script', 'run')
+        # Never by its number, which another script may have as well: see
+        # desktop/electron/kwin.cjs.
+        _call(env, '/Scripting', 'org.kde.kwin.Scripting', 'start')
     except Exception as e:
         logging.debug(f"KWin can't watch for the game's window: {e}")
-        _unload(env, name)
+        _unload(env, name, folder)
         return False
-    finally:
-        shutil.rmtree(folder, ignore_errors=True)
-    timer = threading.Timer(WATCH_S, _unload, (env, name))
+    # Its file too: it is read after the answer.
+    timer = threading.Timer(WATCH_S, _unload, (env, name, folder))
     timer.daemon = True
     timer.start()
     return True
 
 
-def _unload(env, name):
+def _unload(env, name, folder):
+    shutil.rmtree(folder, ignore_errors=True)
     try:
         _call(env, '/Scripting', 'org.kde.kwin.Scripting', 'unloadScript', 's', name)
     except Exception:

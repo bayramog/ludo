@@ -36,7 +36,8 @@ function desk(code) {
 
 test("Ludo comes to the front, and the game under it gets its place back", { skip: process.platform === "win32" }, async () => {
   let { calls, code } = await sent(() => kwin.front(10));
-  assert.match(calls, /\/Scripting\/Script7 org.kde.kwin.Script run/);
+  assert.match(calls, /\/Scripting org.kde.kwin.Scripting start/);
+  assert.doesNotMatch(calls, /Script\d/, "a number can be another script's");
   let d = desk(code);
   assert.equal(d.workspace.activeWindow, d.ludo);
   assert.ok(d.ludo.opacity < 1 && d.ludo.opacity > 0.999, "the game shows through");

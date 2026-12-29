@@ -26,6 +26,10 @@ function call(args) {
 }
 
 // Run `code` inside KWin, once.
+//
+// Not by the number loadScript answers with: that is how many are loaded, so
+// after one was taken out the next gets the number of one still there, and
+// running it does nothing. "start" runs whatever isn't running yet.
 function script(code) {
   const run = async () => {
     const name = `ludo-${process.pid}-${++count}`;
@@ -34,13 +38,13 @@ function script(code) {
     try {
       fs.writeFileSync(file, code);
       const out = await call(["/Scripting", "org.kde.kwin.Scripting", "loadScript", "ss", file, name]);
-      const id = Number(out.trim().split(/\s+/)[1]);
-      if (!(id >= 0)) throw new Error(`not loaded: ${out}`);
-      await call([`/Scripting/Script${id}`, "org.kde.kwin.Script", "run"]);
+      if (!(Number(out.trim().split(/\s+/)[1]) >= 0)) throw new Error(`not loaded: ${out}`);
+      await call(["/Scripting", "org.kde.kwin.Scripting", "start"]);
     } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-      // Not at once: its timer would go with it.
+      // Not at once: the file is read after the answer, and its timer would go
+      // with the script.
       setTimeout(() => {
+        fs.rmSync(dir, { recursive: true, force: true });
         call(["/Scripting", "org.kde.kwin.Scripting", "unloadScript", "s", name]).catch(() => {});
       }, 1000);
     }
