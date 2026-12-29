@@ -199,6 +199,7 @@ class InGameMenu:
         saved = next((x['time'] for x in states if not x['before_loading']), None)
         return {'success': True, **self._game,
                 'picture': self._picture(raw, 1920) if raw else None,
+                'game_size': getattr(s, 'game_size', None),
                 'last_saved': saved, 'can_save': s.can_save,
                 'can_restart': s.can_restart, 'synced': s.synced,
                 'port': s.port, 'discs': s.discs, 'disc': s.disc}

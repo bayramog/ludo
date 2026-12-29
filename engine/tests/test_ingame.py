@@ -209,27 +209,34 @@ def test_helpers_get_a_real_python_inside_deckys_bundle():
         os.environ.clear(), os.environ.update(was)
 
 
+def comes_to(pid, stopped, within=3.0):
+    """A signal is taken a moment after it was sent."""
+    end = time.monotonic() + within
+    while True:
+        now = Path(f'/proc/{pid}/stat').read_text().split()[2] == 'T'
+        if now == stopped or time.monotonic() > end:
+            return now == stopped
+        time.sleep(0.01)
+
+
 def test_a_frozen_game_is_let_go():
     import subprocess
     _, s, _ = setup()
     game = subprocess.Popen(['sleep', '30'])
-    state = lambda: Path(f'/proc/{game.pid}/stat').read_text().split()[2]
+    stopped = lambda want: comes_to(game.pid, want)
     s._find_pid = lambda: game.pid
     old = ingame._GUARD
     try:
-        assert s.freeze() and state() == 'T'
+        assert s.freeze() and stopped(True)
         s.thaw()
-        time.sleep(0.05)
-        assert state() != 'T'
-        assert s.freeze() and state() == 'T'
+        assert stopped(False)
+        assert s.freeze() and stopped(True)
         s._guard.stdin.close()             # as when Ludo dies
-        time.sleep(0.2)
-        assert state() != 'T'
+        assert stopped(False)
         s._guard = None
         ingame._GUARD = old.replace('[], 3)', '[], 0.2)')
         assert s.freeze()
-        time.sleep(0.5)
-        assert state() != 'T', 'nobody ever let go'
+        assert stopped(False), 'nobody ever let go'
         s.thaw()
     finally:
         ingame._GUARD = old
@@ -243,23 +250,24 @@ def test_gaming_modes_picture_shows_where_the_game_is():
     ra, s, _ = setup()
     s.screenshot_dir = s.states_dir / 'shots'
     game = subprocess.Popen(['sleep', '30'])
-    state = lambda: Path(f'/proc/{game.pid}/stat').read_text().split()[2]
+    stopped = lambda want: comes_to(game.pid, want)
     s._find_pid = lambda: game.pid
     seen, answer = [], [b'whole screen']
     kept = ingame.shutil.which, ingame_standalone.gamescope_picture
 
     def picture(pids, timeout):
-        seen.append((pids, state()))
+        seen.append((pids, stopped(True)))
         return answer[0]
     ingame.shutil.which = lambda n: '/bin/gamescopectl' if n == 'gamescopectl' else None
     ingame_standalone.gamescope_picture = picture
     try:
         assert s.screenshot() == b'whole screen'
-        assert seen == [([game.pid], 'T')], seen    # the moment the game goes on from
-        assert s.freeze() and state() == 'T' and 'SCREENSHOT' not in ra.log
+        assert s.game_size is None                  # it isn't the game alone
+        assert seen == [([game.pid], True)], seen    # the moment the game goes on from
+        assert s.freeze() and stopped(True) and 'SCREENSHOT' not in ra.log
         answer[0] = None                            # none to be had: ask RetroArch
         assert s.screenshot(timeout=0.2) is None
-        assert state() != 'T' and 'SCREENSHOT' in ra.log
+        assert stopped(False) and 'SCREENSHOT' in ra.log
     finally:
         ingame.shutil.which, ingame_standalone.gamescope_picture = kept
         s.thaw()
@@ -284,6 +292,7 @@ def test_the_games_shape_comes_from_its_own_picture():
     s._guard = None
     assert s.game_shape() == 4 / 3
     assert not list(s.screenshot_dir.iterdir())
+    assert s.screenshot() and s.game_size == (1440, 1080)
     s._send = None                      # and isn't asked for again
     assert s.game_shape() == 4 / 3
 
