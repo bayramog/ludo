@@ -201,6 +201,7 @@ class InGame(StateNotes):
         self.can_save = can_save
         self._guard = None
         self._kept = None
+        self._toggled = False       # paused by us, not for want of the focus
         self._shape = self._size = None
         # Of a picture with only the game in it: its size on the screen.
         self.game_size = None
@@ -249,9 +250,13 @@ class InGame(StateNotes):
             now = self.status()
             if now in ('', want):
                 break
-            self._send('PAUSE_TOGGLE')
-            time.sleep(0.08)
+            self._toggle()
         return now == want
+
+    def _toggle(self):
+        self._send('PAUSE_TOGGLE')
+        self._toggled = not self._toggled
+        time.sleep(0.08)
 
     def freeze(self):
         """Stop RetroArch's process where it is, until thaw(). For the moment
@@ -303,10 +308,19 @@ class InGame(StateNotes):
                     logging.warning(f"[ingame] nobody watches the paused game: {e}")
             return self._set_paused(True)
 
-    def resume(self):
+    def resume(self, covered=False):
+        """With "Pause when not in focus", RetroArch's default, it stays paused
+        while `covered` whatever it is told: only our own pause is undone then,
+        and the rest comes with the focus."""
         with self._lock:
             self._let_keeper_go()
-            return self._set_paused(False)
+            if covered:
+                if self._toggled:
+                    self._toggle()
+                return bool(self.status())
+            ok = self._set_paused(False)
+            self._toggled = False
+            return ok
 
     def _let_keeper_go(self):
         kept, self._kept = self._kept, None

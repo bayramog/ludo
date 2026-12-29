@@ -180,6 +180,19 @@ def test_pause_asks_before_toggling():
     assert s.resume() and not ra.paused
 
 
+def test_only_our_own_pause_is_undone_behind_the_menu():
+    ra, s, _ = setup()
+    ra.paused = True                # for want of the focus: it stays so
+    assert s.pause() and s.resume(covered=True)
+    assert 'PAUSE_TOGGLE' not in ra.log
+    ra.paused = False
+    assert s.pause() and ra.paused
+    assert s.resume(covered=True) and not ra.paused
+    assert ra.log.count('PAUSE_TOGGLE') == 2
+    s.resume(covered=True)
+    assert ra.log.count('PAUSE_TOGGLE') == 2
+
+
 def test_a_paused_game_goes_on_when_ludo_is_gone():
     ra, s, _ = setup()
     s.keeper = True
