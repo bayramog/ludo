@@ -23,7 +23,7 @@ import { V2_FOCUS_STYLE } from "./focus";
 import { _forceGamepadFocus, _gpFocusEl } from "./shell";
 import { GameActionButton, MODAL_SCRIM_INSET } from "./kit";
 import { gameRunning, getSaveConflicts, resolveSaveConflict } from "./rpc";
-import { menuOpen } from "./ingame";
+import { beforeMenu, menuOpen } from "./ingame";
 
 export type SaveSide = { updated_at: string; size_bytes?: number; device?: string };
 export type SaveConflict = {
@@ -188,7 +188,7 @@ export function SaveConflictPrompt({ conflict, sides, onAnswer, closeModal }: {
 // Held on globalThis so a second copy of this module (a hot reload in dev)
 // shares it: otherwise the old copy's watcher stacks its own prompt over a
 // launch's, the answer goes to that one, and the launch never resumes.
-const _shared: { deferred: Set<string>; open: boolean } =
+const _shared: { deferred: Set<string>; open: boolean; withdraw?: () => void } =
   ((globalThis as any).__ludoSaveConflict ??= { deferred: new Set<string>(), open: false });
 const _deferred = _shared.deferred;
 
@@ -196,12 +196,30 @@ const _deferred = _shared.deferred;
 export function askSaveConflict(conflict: SaveConflict, sides?: ConflictSides): Promise<ConflictAnswer> {
   _shared.open = true;
   return new Promise((resolve) => {
-    showModal(<SaveConflictPrompt conflict={conflict} sides={sides} onAnswer={(a) => {
+    const shown = showModal(<SaveConflictPrompt conflict={conflict} sides={sides} onAnswer={(a) => {
       _shared.open = false;
+      _shared.withdraw = undefined;
       if (a === 'later') _deferred.add(conflict.id);
       resolve(a);
     }} />);
+    _shared.withdraw = () => {
+      _shared.open = false;
+      _shared.withdraw = undefined;
+      shown?.Close?.();
+      resolve('later');
+    };
   });
+}
+
+// Never while something is played, paused or not: over a game, or its menu,
+// the next press would answer it. A question left open when a game starts is
+// taken back unanswered; the end of the game asks again (watchSaveConflicts).
+let _asking = false;   // the open question is the watcher's, not a launch's
+beforeMenu.add(() => _shared.withdraw?.());
+
+async function playing(): Promise<boolean> {
+  if (menuOpen()) return true;
+  return !!(await gameRunning())?.running;
 }
 
 async function pollOnce() {
@@ -210,12 +228,13 @@ async function pollOnce() {
   try { list = (await getSaveConflicts()) || []; } catch { return; }
   const next = list.find((c) => c.prompt && !_deferred.has(c.id));
   if (!next || _shared.open) return;
-  // Not while something is played: over a game, or its menu, the next press
-  // would answer it. The end of the game asks again (watchSaveConflicts).
-  if (menuOpen()) return;
-  try { if ((await gameRunning())?.running) return; } catch { return; }
+  try { if (await playing()) return; } catch { return; }
   if (_shared.open || menuOpen()) return;
-  const a = await askSaveConflict(next);
+  _asking = true;
+  const watch = setInterval(async () => {
+    try { if ((await playing()) && _asking) _shared.withdraw?.(); } catch { /* looked at again */ }
+  }, 2000);
+  const a = await askSaveConflict(next).finally(() => { _asking = false; clearInterval(watch); });
   if (a !== 'later') resolveSaveConflict(next.id, a).catch(() => { });
 }
 

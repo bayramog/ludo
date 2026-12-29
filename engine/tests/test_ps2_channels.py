@@ -49,6 +49,7 @@ class Server:
 
     def __init__(self):
         self.current, self.saves, self.n = None, {}, 0
+        self.history, self.history_asked = [], 0
         self.op, self.legacy, self.manifests = None, None, []
         self.client = self
         self.authenticated = True
@@ -66,10 +67,20 @@ class Server:
         self.n += 1
         self.saves[self.n] = data
         self.current = {'id': self.n, 'channel': {'id': 'c1', 'label': 'default'},
-                        'created_at': '2026-12-01T10:00:00+00:00', 'device': {'name': 'Odin'},
+                        'kind': 'channel', 'device': {'name': 'Odin'},
+                        'created_at': f'2026-12-01T10:{self.n:02}:00+00:00',
                         'save': {'id': self.n, 'identity_hash': ihash,
                                  'content_hash': chash or hashlib.md5(data).hexdigest()}}
+        self.history.insert(0, self.current)
         return self.current
+
+    def channel_history(self, channel_id):
+        self.history_asked += 1
+        return self.history
+
+    def get_save_history(self, rom_id):
+        return [{**s['save'], 'channel_id': s['channel']['id'], 'created_at': s['created_at'],
+                 'updated_at': s['created_at']} for s in self.history], []
 
     def push(self, manifest, save=None, **kw):
         self.manifests.append(manifest)
@@ -308,6 +319,19 @@ def test_conflicts():
               ((0, 1, 0, 0), b'other' * 100))
         check('with the local card kept', len(list(a.card.parent.glob('*.local-*'))), 1)
         check('and settles too', counts(a.sync()), (0, 0, 0, 0))
+
+
+def test_out_of_date():
+    with world() as (tmp, server):
+        a = pushed(tmp, server)
+        a.play(NEWER)
+        a.sync()
+        b = Device(tmp, 'b', server)
+        b.play(SAVE)
+        check('a card RomM had before is updated without asking',
+              (counts(b.sync()), b.asked, b.save()), ((0, 1, 0, 0), 0, a.save()))
+        check('and kept beside it', len(list(b.card.parent.glob('*.local-*'))), 1)
+        check('and settles', counts(b.sync()), (0, 0, 0, 0))
 
 
 def test_while_running():

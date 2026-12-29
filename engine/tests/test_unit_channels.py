@@ -657,6 +657,33 @@ def test_conflicts():
             check(f'{cls.slug}: and settles too', counts(a.sync()), (0, 0, 0, 0))
 
 
+def test_out_of_date():
+    """Nothing says what this device held, but RomM had its save before."""
+    for cls in KINDS:
+        with world() as (tmp, server):
+            a = pushed(cls, tmp, server, cls.TWO)
+            a.play(cls.NEWER)
+            a.sync()
+            b = cls(tmp, 'b', server)
+            b.play(cls.TWO)
+            check(f'{cls.slug}: an older version is updated without asking',
+                  (counts(b.sync()), b.asked, b.files()), ((0, 1, 0, 0), 0, a.files()))
+            check(f'{cls.slug}: keeping what it had',
+                  any(p.is_file() for p in (b.root / 'cache' / 'save_backups').rglob('*')), True)
+            check(f'{cls.slug}: and settles', counts(b.sync()), (0, 0, 0, 0))
+        with world() as (tmp, server):
+            a = pushed(cls, tmp, server, cls.TWO)
+            a.play(cls.NEWER)
+            a.sync()
+            server.history[1]['kind'] = 'branch'
+            b = cls(tmp, 'b', server)
+            b.play(cls.TWO)
+            check(f'{cls.slug}: one that lost a race is still asked about',
+                  (counts(b.sync()), b.asked), ((0, 0, 1, 0), 1))
+            b.sync()
+            check(f'{cls.slug}: RomM is not asked again', server.history_asked, 1)
+
+
 def test_wrong_saves():
     for cls in KINDS:
         with world() as (tmp, server):

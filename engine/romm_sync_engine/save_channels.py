@@ -17,6 +17,7 @@ and the HTTP calls. Wiring into AutoSyncManager lives in sync_core.
 """
 
 import contextlib
+import datetime
 import json
 import logging
 from dataclasses import dataclass, field
@@ -300,6 +301,42 @@ def snapshot_point(snapshot):
     return SnapshotPoint(int(snapshot['id']), hashes)
 
 
+def _when(value):
+    try:
+        t = datetime.datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=datetime.timezone.utc)
+
+
+def channel_of(snapshot):
+    return (snapshot or {}).get('channel_id') or ((snapshot or {}).get('channel') or {}).get('id')
+
+
+def is_older_version(saves, snapshots, content_hash, current):
+    """Is ``content_hash`` a save its channel held before the snapshot
+    ``current``? The rule RomM's own negotiate follows.
+
+    ``saves`` are the game's as the ROM detail lists them, which is where the
+    ones from before channels are. They don't say which lost a race and were
+    kept as a branch, still waiting for the user; ``snapshots`` do.
+    """
+    channel, pushed = channel_of(current), _when((current or {}).get('created_at'))
+    if not channel or not pushed or not content_hash or not (current.get('save') or {}):
+        return False
+    if any(s.get('kind') == 'branch'
+           and (s.get('save') or {}).get('content_hash') == content_hash
+           for s in snapshots):
+        return False
+    for save in saves:
+        if (save.get('content_hash') == content_hash
+                and save.get('channel_id') in (None, channel)):
+            times = [_when(save.get(k)) for k in ('created_at', 'updated_at') if save.get(k)]
+            if times and None not in times and max(times) < pushed:
+                return True
+    return False
+
+
 def pick_channel(channels, state):
     """The channel this device syncs a file through, or None to create one.
 
@@ -469,6 +506,29 @@ class SnapshotApi:
             logging.warning(f"List channels failed: HTTP {r.status_code}: {r.text[:200]}")
         except Exception as e:
             logging.warning(f"Error listing channels: {e}")
+        return None
+
+    HISTORY_PAGE = 100  # the most RomM lists at once
+
+    def channel_history(self, channel_id):
+        """Every snapshot of a channel, or None if not all could be read."""
+        found = []
+        try:
+            for _page in range(5):
+                params = [('channel_id', channel_id), ('limit', self.HISTORY_PAGE)]
+                if found:
+                    params.append(('cursor', found[-1]['id']))
+                r = self.client.session.get(self._url('/api/snapshots'), params=params,
+                                            timeout=20)
+                if r.status_code != 200:
+                    logging.warning(f"Channel history failed: HTTP {r.status_code}: {r.text[:200]}")
+                    return None
+                page = r.json() or []
+                found += page
+                if len(page) < self.HISTORY_PAGE:
+                    return found
+        except Exception as e:
+            logging.warning(f"Error listing channel {channel_id}: {e}")
         return None
 
     def save_content(self, save_id):

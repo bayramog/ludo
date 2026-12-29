@@ -28,6 +28,8 @@ const calm = () => !!window.matchMedia?.('(prefers-reduced-motion: reduce)').mat
 
 let _open = false;
 export const menuOpen = () => _open;
+/** Run as the menu opens: what must not lie over it. */
+export const beforeMenu = new Set<() => void>();
 let _mounted = false;   // the page of a shell with present()
 // Whether the game stood still: an online one refuses to.
 let _paused: Promise<boolean> = Promise.resolve(true);
@@ -59,6 +61,7 @@ export async function openMenu() {
   let info: InGameInfo | null = null;
   try { info = await ingameOpen(); } catch { /* no backend: leave the game be */ }
   if (!info?.success) { _open = false; return; }
+  beforeMenu.forEach((f) => f());
   _stopWatch?.();
   _stopWatch = null;
   if (info.picture) {
@@ -400,8 +403,8 @@ function InGameMenu({ info, closeModal }: { info: InGameInfo; closeModal?: () =>
       <div ref={root} className={`ig-root${live && !info.picture ? ' ig-live' : ''}${up ? ' ig-shown' : ''}${sec ? ` ig-sec-${sec}` : ''}${leaving ? ' ig-leaving' : ''}`}>
         {info.picture ? <img ref={picture} className="ig-game" src={info.picture} alt="" />
           : live ? null : <div className="ig-art"><GameCover romId={info.rom_id} hasCover radius="0px" /></div>}
-        <Backdrop picture={info.picture} deep={false} />
-        <Backdrop picture={info.picture} deep />
+        <Backdrop picture={info.picture} bare={live} deep={false} />
+        <Backdrop picture={info.picture} bare={live} deep />
         <div className="ig-ui">
           <div className="ig-title">
             <div className="ig-in" style={{ '--i': 0, display: 'flex', alignItems: 'center', gap: 16 } as any}>
@@ -494,7 +497,7 @@ function Fly({ img, from, to }: { img: string; from: any; to: any }) {
 // Blur that grows downwards, handing over to a full-width blurred copy so a 4:3
 // picture leaves no edges behind the buttons. Two fixed layers that only fade:
 // animating the blur itself drops frames.
-function Backdrop({ picture, deep }: { picture: string | null; deep: boolean }) {
+function Backdrop({ picture, bare, deep }: { picture: string | null; bare: boolean; deep: boolean }) {
   const mask = (a: number, b: number) => {
     const m = `linear-gradient(180deg, transparent ${a}%, #000 ${b}%)`;
     return { maskImage: m, WebkitMaskImage: m };
@@ -511,7 +514,12 @@ function Backdrop({ picture, deep }: { picture: string | null; deep: boolean }) 
         </div>
       )}
       <div className="ig-fill" style={{
-        background: deep
+        // Right over the game nothing can be blurred, and Gaming Mode mixes the
+        // two in linear light, where the same black dims much less.
+        background: bare && !picture ? (deep
+          ? 'linear-gradient(180deg, rgba(7,7,15,0.4) 0%, rgba(7,7,15,0.88) 45%, rgba(7,7,15,0.98) 100%)'
+          : 'linear-gradient(180deg, rgba(7,7,15,0.15) 0%, rgba(7,7,15,0.2) 40%, rgba(7,7,15,0.9) 66%, rgba(7,7,15,0.97) 100%)')
+          : deep
           ? 'linear-gradient(180deg, rgba(7,7,15,0.2) 0%, rgba(7,7,15,0.62) 45%, rgba(7,7,15,0.86) 100%)'
           : 'linear-gradient(180deg, rgba(7,7,15,0.08) 0%, rgba(7,7,15,0.1) 48%, rgba(7,7,15,0.6) 72%, rgba(7,7,15,0.8) 100%)',
       }} />

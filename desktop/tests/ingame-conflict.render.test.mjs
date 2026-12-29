@@ -62,6 +62,48 @@ test("a save question waits for the game to end", { skip: SKIP }, async () => {
   });
 });
 
+test("a question still open when a game starts makes way, and comes back after it", { skip: SKIP }, async () => {
+  const ok = { success: true };
+  const fixtures = { ...conflict(false), game_running: { running: false },
+    ingame_open: { ...ok, rom_id: 1, name: "Home Alone", platform: "SNES", picture: null, last_saved: null, can_save: true, can_restart: true, synced: true, port: 55355, discs: [], disc: 0 },
+    ingame_states: { ...ok, states: [] }, ingame_running: { running: true }, ingame_pause: ok, ingame_resume: ok };
+  await withPage(fixtures, () => {
+    let combo;
+    window.__combo = () => combo();
+    window.__asked = [];
+    window.__rommDesktop = { ingame: {
+      onCombo: (cb) => { combo = cb; return () => {}; }, onTick: () => () => {},
+      show: () => window.dispatchEvent(new Event("focus")), hide() {}, back() {},
+    } };
+    const real = window.fetch;
+    window.fetch = (u, ...a) => {
+      if (/api\/resolve_save_conflict/.test(String(u?.url ?? u))) window.__asked.push(1);
+      return real(u, ...a);
+    };
+  }, async (page) => {
+    await page.getByText("Save conflict").first().waitFor({ timeout: 20000 });
+    fixtures.game_running.running = true;
+    await page.evaluate(() => window.__combo());
+    await page.locator('[data-ig="continue"]').waitFor({ timeout: 5000 });
+    await page.waitForTimeout(900);
+    assert.equal(await page.getByText("Save conflict").count(), 0);
+    assert.equal(await page.evaluate(() => document.activeElement?.dataset?.ig), "continue");
+    await page.locator('[data-ig="continue"]').click();
+    fixtures.game_running.running = false;
+    await page.getByText("Save conflict").first().waitFor({ timeout: 35000 });
+    assert.deepEqual(await page.evaluate(() => window.__asked), []);
+  });
+});
+
+test("an open question goes within seconds of a game starting", { skip: SKIP }, async () => {
+  const fixtures = { ...conflict(false), game_running: { running: false } };
+  await withPage(fixtures, () => {}, async (page) => {
+    await page.getByText("Save conflict").first().waitFor({ timeout: 20000 });
+    fixtures.game_running.running = true;
+    await page.getByText("Save conflict").first().waitFor({ state: "detached", timeout: 5000 });
+  });
+});
+
 test("the in-game menu pauses once in front, and un-pauses before it goes", { skip: SKIP }, async () => {
   const ok = { success: true };
   await withPage({

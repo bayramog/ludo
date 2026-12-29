@@ -210,6 +210,30 @@ def test_a_game_that_never_stops_writing():
     assert S.wait_quiet([folder, TMP / 'none'], quiet=0.3) is True
 
 
+def test_gaming_mode_takes_the_picture():
+    """Asked where the game is shown; the file is written after the answer."""
+    with tempfile.TemporaryDirectory() as d:
+        ctl = Path(d) / 'gamescopectl'
+        ctl.write_text('#!/bin/sh\n[ "$1 $GAMESCOPE_WAYLAND_DISPLAY $XDG_RUNTIME_DIR" = "screenshot gs-7 /run/x" ] || exit 1\n'
+                       '(printf "\\211PNG half" > "$2"; sleep 0.3; printf "IEND\\256B\\140\\202" >> "$2") >/dev/null 2>&1 &\n')
+        ctl.chmod(0o755)
+        path = os.environ['PATH']
+        shown = {**os.environ, 'GAMESCOPE_WAYLAND_DISPLAY': 'gs-7', 'XDG_RUNTIME_DIR': '/run/x'}
+        plain = {k: v for k, v in os.environ.items() if k != 'GAMESCOPE_WAYLAND_DISPLAY'}
+        procs = [subprocess.Popen([sys.executable, '-c', 'input()'], stdin=subprocess.PIPE, env=e)
+                 for e in (plain, shown)]
+        time.sleep(0.3)
+        try:
+            os.environ['PATH'] = f'{d}:{path}'
+            assert S.gamescope_picture([procs[0].pid]) is None
+            raw = S.gamescope_picture([p.pid for p in procs])
+            assert raw and raw.startswith(b'\x89PNG half') and raw.endswith(b'IEND\xaeB`\x82'), raw
+        finally:
+            os.environ['PATH'] = path
+            for p in procs:
+                p.communicate(b'\n')
+
+
 def test_no_picture_without_a_screen():
     s, was = S.Standalone('nothing-by-this-name'), dict(os.environ)
     try:
