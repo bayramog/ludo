@@ -16880,9 +16880,13 @@ class AutoSyncManager(_SwitchAddOns):
     # conflict left (it settled meanwhile) must not linger and decide some
     # later, unrelated one, so it expires.
     CONFLICT_ANSWER_TTL = 600
-    # Syncs whose conflicts are asked about on the spot: the game is about to
-    # start or has just closed, so a prompt interrupts nothing.
-    PROMPT_TRIGGERS = ('launch', 'RetroArch closed', 'Eden closed', 'Ryujinx closed')
+
+    @staticmethod
+    def _asks_on_the_spot(trigger):
+        """Is this a sync whose conflicts are asked about right away? The game
+        is about to start or has just closed ("Cemu closed"), so a prompt
+        interrupts nothing."""
+        return trigger == 'launch' or str(trigger or '').endswith(' closed')
 
     def _conflicts(self):
         state = getattr(self, '_conflict_state', None)
@@ -16929,10 +16933,14 @@ class AutoSyncManager(_SwitchAddOns):
                              if g.get('rom_id') == rom_id), None)
             except Exception:
                 pass
-            if getattr(self, '_sync_trigger', '') in self.PROMPT_TRIGGERS:
+            if self._asks_on_the_spot(getattr(self, '_sync_trigger', '')):
                 state['prompt'].add(cid)
-            announce = cid not in state['seen'] and cid not in state['prompt']
-            state['seen'].add(cid)
+            # Nothing about it over a game, not even word that it exists: the
+            # sync that runs when the game closes finds it again.
+            playing = getattr(self, 'game_running', False)
+            announce = not playing and cid not in state['seen'] and cid not in state['prompt']
+            if not playing:
+                state['seen'].add(cid)
             state['pending'][cid] = {
                 'prompt': cid in state['prompt'],
                 'untracked': bool(op.get('untracked')),
