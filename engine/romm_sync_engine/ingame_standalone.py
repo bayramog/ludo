@@ -13,7 +13,9 @@ quitting is a signal. Both are all or nothing, which shapes this module:
 import logging
 import os
 import signal
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -225,6 +227,39 @@ def hears_from_outside(pids):
     return False
 
 
+def gamescope_picture(pids, timeout=3):
+    """Gaming Mode's own picture of the game, without anything on top of it, or
+    None. There an emulator's window can't be read the usual way."""
+    ctl = shutil.which('gamescopectl')
+    if not ctl:
+        return None
+    for pid in pids:
+        try:
+            env = dict(e.split(b'=', 1) for e in
+                       Path(f'/proc/{pid}/environ').read_bytes().split(b'\0') if b'=' in e)
+        except OSError:
+            continue
+        where = {k: os.fsdecode(env[k.encode()]) for k in
+                 ('GAMESCOPE_WAYLAND_DISPLAY', 'XDG_RUNTIME_DIR') if env.get(k.encode())}
+        if len(where) < 2:
+            continue
+        with tempfile.TemporaryDirectory(prefix='ludo-shot-') as d:
+            path = Path(d) / 'game.png'
+            end = time.monotonic() + timeout
+            try:
+                subprocess.run([ctl, 'screenshot', str(path)], env={'PATH': os.defpath, **where},
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+                # It answers at once and writes the file after that.
+                while time.monotonic() < end:
+                    if path.exists() and (raw := path.read_bytes()).endswith(b'IEND\xaeB`\x82'):
+                        return raw
+                    time.sleep(0.02)
+            except (OSError, subprocess.SubprocessError) as e:
+                logging.debug(f"[ingame] no picture from gamescope: {e}")
+        return None
+    return None
+
+
 class Standalone:
     """The running game, as the menu sees it. Same calls as ingame.InGame,
     without states: these emulators can't be asked for one."""
@@ -307,6 +342,9 @@ class Standalone:
         """The game's picture, or None. Stopped first, so that it shows the
         very moment the game carries on from."""
         self.freeze()
+        raw = gamescope_picture(self.pids(), timeout)
+        if raw:
+            return raw
         try:
             exe, env = shell.python()
             shot = subprocess.run(

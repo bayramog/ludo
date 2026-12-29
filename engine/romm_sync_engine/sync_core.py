@@ -20429,6 +20429,36 @@ class AutoSyncManager(_SwitchAddOns):
         self._channel_sync_obj = (device_id, sync)
         return sync
 
+    def _save_is_superseded(self, api, rom_id, path, content_hash, current, states):
+        """Is the save here one its channel held before ``current``?
+
+        For a save nothing is held for: identical to an older version, it is
+        only out of date, and there is nothing to ask. False when unsure:
+        history unreadable, or a state here that isn't in ``current``, which
+        is progress of its own.
+        """
+        questions = self._conflicts()
+        with questions['lock']:
+            if self._conflict_id(rom_id, path) in questions['answers']:
+                return False  # the user has already chosen
+        if save_channels.states_dirty(save_channels.bank_of(current), states):
+            return False
+        # A question left open comes back every sync, and what RomM had before
+        # this snapshot doesn't change: look once.
+        key = ((current or {}).get('id'), content_hash)
+        looked = self.__dict__.setdefault('_not_superseded', set())
+        if key in looked:
+            return False
+        snapshots = api.channel_history(save_channels.channel_of(current))
+        saves = self.romm_client.get_save_history(rom_id)[0] if snapshots else None
+        if not saves:
+            return False
+        if save_channels.is_older_version(saves, snapshots, content_hash, current):
+            self.log(f"ℹ️ {Path(path).name} is an older version of RomM's: updating it")
+            return True
+        looked.add(key)
+        return False
+
     def _run_channel_save_sync(self, inventory, device_id, summary):
         """Sync the inventory's channel-eligible saves through RomM's save
         channels (rommapp/romm#5175). Counts into ``summary`` the way the
@@ -20489,6 +20519,10 @@ class AutoSyncManager(_SwitchAddOns):
                 # dated by when the other device pushed its snapshot.
                 device = ((current or {}).get('device') or {}).get('name')
                 untracked = (current or {}).get('untracked')
+                if untracked and self._save_is_superseded(
+                        sync.api, entry['rom_id'], entry['_path'], entry['content_hash'],
+                        current, states):
+                    return 'server'
                 self.log(f"⚠️ {Path(entry['_path']).name} " + (
                     "differs from RomM's, and which came first isn't known" if untracked
                     else f"changed here and on {device or 'another device'}"))
@@ -20736,6 +20770,9 @@ class AutoSyncManager(_SwitchAddOns):
                 return 'local'
             device = ((current or {}).get('device') or {}).get('name')
             untracked = (current or {}).get('untracked')
+            if untracked and server and self._save_is_superseded(
+                    sync.api, rom_id, entry['_path'], hashes.content, current, states):
+                return 'server'
             self.log(f"⚠️ {unit.name} " + (
                 "differs from RomM's, and which came first isn't known" if untracked
                 else f"changed here and on {device or 'another device'}"))
