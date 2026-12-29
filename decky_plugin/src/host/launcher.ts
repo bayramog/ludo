@@ -556,7 +556,7 @@ function registerRommWindowGoneWatch() {
     if (!ui?.RegisterForFocusChangeEvents) return;
     _rommFocusReg = ui.RegisterForFocusChangeEvents((f: any) => {
       try {
-        if (!_rommSessionActive || !_sessionRunning()) return;
+        if (!_appRunning()) return;
         if (Number(f?.focusedApp?.appid) !== STEAM_UI_APPID) {
           if (Number(f?.focusedApp?.appid) === _rommAppId) _rommWindowSeen = true;
           return;
@@ -564,7 +564,16 @@ function registerRommWindowGoneWatch() {
         // Still focusable means the game is up and the user opened Steam's
         // menu over it; only a game with no window left has ended.
         const ours = (f?.rgFocusable ?? []).some((w: any) => Number(w?.appid) === _rommAppId);
-        if (ours) { _rommWindowSeen = true; return; }
+        if (ours) {
+          _rommWindowSeen = true;
+          // It wasn't the end: Vita3K's installer closes before the game opens.
+          if (_rommWindowGone) {
+            _rommWindowGone = false;
+            const here = _currentPath();
+            if (here && _hooks?.isOwnRoute(here)) (window as any).SteamUIStore.NavigateToRunningApp(true);
+          }
+          return;
+        }
         if (!_rommWindowSeen) return;
         // Steam's placeholder for the running game -- anywhere else, the user
         // has already gone somewhere on purpose.
@@ -1015,7 +1024,11 @@ export const launcher: HostLauncher = {
 // Our session flag alone can outlive the game (a lifetime notification Steam
 // never sent), so it also has to be one of Steam's running apps.
 function _sessionRunning(): boolean {
-  if (!_rommSessionActive || _rommWindowGone || _rommAppId == null) return false;
+  return !_rommWindowGone && _appRunning();
+}
+
+function _appRunning(): boolean {
+  if (!_rommSessionActive || _rommAppId == null) return false;
   try {
     const apps: any[] = (window as any).SteamUIStore?.RunningApps ?? [];
     return apps.some((a) => Number(a?.appid) === _rommAppId);

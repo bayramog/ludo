@@ -37,6 +37,13 @@ UNSEEN_LIMIT = 10.0
 # you sure?" and stays; SIGINT ends it with no question. Xenia hears both and
 # does nothing. For the others SIGTERM is a clean close, or the same as the end.
 QUIT_SIGNAL = {'eden': signal.SIGINT, 'xenia': signal.SIGHUP}
+# These have no answer of their own to any signal. SDL catches SIGTERM and INT
+# for them (RPCS3: once a controller is set up) and nothing comes of it: no use
+# waiting long.
+QUIT_TIME = {'rpcs3': 2.0, 'vita3k': 2.0}
+# Asks GitHub for its news at every start and keeps the connection: a web page
+# is not a match.
+WEB_IS_NOT_PLAY = {'vita3k'}
 
 # Holds the processes until stdin says or closes: Ludo gone counts as "go on".
 _GUARD = '''
@@ -93,9 +100,11 @@ def wait_quiet(roots, quiet=QUIET, limit=QUIET_LIMIT):
     return False
 
 
-def close(pids, kind, limit=CLOSE_LIMIT):
+def close(pids, kind, limit=None):
     """Tell the emulator to quit; end it if it won't. `pids()` lists what is
     left of it. True once nothing is."""
+    if limit is None:
+        limit = QUIT_TIME.get(kind, CLOSE_LIMIT)
     for sig, seconds in ((QUIT_SIGNAL.get(kind, signal.SIGTERM), limit),
                          (signal.SIGKILL, 2.0)):
         for pid in pids():
@@ -172,8 +181,9 @@ def start_time(pid):
     return stat[2] if stat else 0
 
 
-def online(pids):
-    """Is there a connection to another machine?"""
+def online(pids, web=True):
+    """Is there a connection to another machine? Without `web`, one to a web
+    server doesn't count."""
     try:
         import psutil
         for pid in pids:
@@ -182,7 +192,7 @@ def online(pids):
             for c in conns(kind='inet'):
                 if c.raddr and c.status in ('ESTABLISHED', 'NONE') \
                         and not c.raddr[0].startswith(('127.', '::ffff:127.')) \
-                        and c.raddr[0] != '::1':
+                        and c.raddr[0] != '::1' and (web or c.raddr[1] != 443):
                     return True
     except Exception as e:
         logging.debug(f"[ingame] connections not known: {e}")
@@ -293,7 +303,7 @@ class Standalone:
             if self._guard:
                 return True
             pids = self.pids()
-            if not pids or online(pids):
+            if not pids or online(pids, self.kind not in WEB_IS_NOT_PLAY):
                 return False
             try:
                 exe, env = shell.python()
