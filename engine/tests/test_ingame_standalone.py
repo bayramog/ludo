@@ -10,7 +10,10 @@ import sys
 import tempfile
 import threading
 import time
+import types
 from pathlib import Path
+
+import psutil
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from romm_sync_engine import ingame_standalone as S  # noqa: E402
@@ -106,12 +109,30 @@ def test_goes_on_when_no_menu_shows_up():
 def test_an_online_game_is_not_stopped():
     p, was = start('fake-a'), S.online
     try:
-        S.online = lambda pids: True
+        S.online = lambda pids, web: True
         s = S.Standalone('fake-a', p.pid)
         assert not s.freeze() and state(p) != 'T' and not s.pause()
     finally:
         S.online = was
         p.kill(), p.wait()
+
+
+def test_what_counts_as_online():
+    def conn(ip, port, status='ESTABLISHED'):
+        return types.SimpleNamespace(raddr=(ip, port), status=status)
+    real = psutil.Process
+    try:
+        for conns, everyone, no_web in (
+                ([], False, False),
+                ([conn('127.0.0.1', 9999), conn('::1', 443)], False, False),
+                ([conn('140.82.121.5', 443)], True, False),
+                ([conn('140.82.121.5', 443), conn('8.8.8.8', 30000)], True, True),
+                ([conn('8.8.8.8', 30000, 'TIME_WAIT')], False, False)):
+            psutil.Process = lambda pid: types.SimpleNamespace(net_connections=lambda kind: conns)
+            assert (S.online([1]), S.online([1], web=False)) == (everyone, no_web), conns
+    finally:
+        psutil.Process = real
+    assert 'vita3k' in S.WEB_IS_NOT_PLAY        # looks at GitHub at every start
 
 
 def test_a_game_that_gets_mail_is_let_go():
@@ -191,6 +212,15 @@ def test_quit_ends_what_will_not_close():
     threading.Thread(target=p.wait, daemon=True).start()
     assert S.close(S.Standalone('fake-a', p.pid).pids, 'fake-a', limit=0.5)
     assert until(lambda: p.returncode == -signal.SIGKILL) and S.CLOSE_LIMIT == was
+
+
+def test_no_long_wait_for_rpcs3():
+    # SDL catches the signal for it, and RPCS3 stays open.
+    p = start('fake-a', "trap '' TERM; " + IDLE)
+    threading.Thread(target=p.wait, daemon=True).start()
+    began = time.monotonic()
+    assert S.close(lambda: [p.pid] if p.returncode is None else [], 'rpcs3')
+    assert 1.5 < time.monotonic() - began < 4 and until(lambda: p.returncode == -signal.SIGKILL)
 
 
 def test_a_game_that_never_stops_writing():

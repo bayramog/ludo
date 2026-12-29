@@ -10029,13 +10029,19 @@ class LudoBackend:
         """Return which siblings of a ROM are downloaded locally."""
         try:
             idx = self._games_index()
-            g = idx.get(rom_id)
-            if not g:
-                return {'success': True, 'downloaded_ids': [], 'no_file_ids': []}
-            try:
-                last = int(self._settings.get('LastVersion', str(rom_id), '') or 0)
-            except Exception:
-                last = 0
+            g, last = idx.get(rom_id), 0
+            if g:
+                try:
+                    last = int(self._settings.get('LastVersion', str(rom_id), '') or 0)
+                except Exception:
+                    pass
+            else:
+                # A version opened by its own id (Continue playing, a
+                # collection): its game knows what is on disk.
+                rom_id = self._variant_parent_index().get(rom_id)
+                g = idx.get(rom_id)
+                if not g:
+                    return {'success': True, 'downloaded_ids': [], 'no_file_ids': []}
             sibling_roms = g.get('sibling_roms', [])
             ids = [rom_id] + [s.get('id') for s in sibling_roms if s.get('id')]
             no_file = [r.get('id') for key in ('_sibling_files', '_region_save_siblings')
@@ -13257,7 +13263,14 @@ class LudoBackend:
         try:
             import shutil
             idx = self._games_index()
-            g = idx.get(rom_id)
+            ids, g = [rom_id], idx.get(rom_id)
+            if not g:
+                # A version by its own id (a Continue playing tile): the file is
+                # on record with its game, which goes as from its own tile.
+                parent = self._variant_parent_index().get(rom_id)
+                g = idx.get(parent)
+                if g:
+                    ids.append(parent)
             download_dir = Path(self._settings.get('Download', 'rom_directory',
                                                    _default_roms_dir())).expanduser()
             # Regional/disc variants of this game are on disk under the parent's
@@ -13292,12 +13305,12 @@ class LudoBackend:
             # Before the early return below: a game whose ROM file is already
             # gone can still have saves on disk, and those are exactly the
             # strays a re-download would inherit.
-            removed_saves = self._delete_saves_for_rom(rom_id)
+            removed_saves = sum(self._delete_saves_for_rom(i) for i in ids)
             self._delete_vita_install(g, target)
             await asyncio.to_thread(self._ps3_add_ons.forget, g or {})
             # Deleting a game also takes it out of Steam. A shortcut may point
             # at a game that was never downloaded (#170), but not outlive this.
-            self._forget_steam_shortcuts([rom_id])
+            self._forget_steam_shortcuts(ids)
             if not target or not target.exists():
                 if g:
                     g['is_downloaded'] = False; g['local_path'] = None
