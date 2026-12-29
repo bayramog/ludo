@@ -67,7 +67,7 @@ class _Closed:
                     return path
             if time.monotonic() >= end:
                 return None
-            time.sleep(0.005)
+            time.sleep(0.002)
 
     def _read(self):
         try:
@@ -89,10 +89,13 @@ class _Closed:
             pass
 
 
-# Lets the game go by itself after 3 s, or when Ludo is gone.
+# Stops the game when told to, and lets it go by itself after 3 s, or when Ludo
+# is gone. Told nothing, it does nothing.
 _GUARD = '''
 import os, select, signal, sys
 pid = int(sys.argv[1])
+if not os.read(0, 1):
+    sys.exit()
 try:
     os.kill(pid, signal.SIGSTOP)
     os.write(1, b"1")
@@ -200,6 +203,7 @@ class InGame(StateNotes):
         self.quit_twice = quit_twice
         self.can_save = can_save
         self._guard = None
+        self._stopped = False       # by the guard, which may only be waiting
         self._kept = None
         self._toggled = False       # paused by us, not for want of the focus
         self._shape = self._size = None
@@ -261,7 +265,21 @@ class InGame(StateNotes):
     def freeze(self):
         """Stop RetroArch's process where it is, until thaw(). For the moment
         the menu takes to cover the game: paused, RetroArch draws an icon."""
-        if self._guard and self._guard.poll() is None:
+        if self._guard and self._stopped and self._guard.poll() is None:
+            return True
+        if not self._ready_to_freeze():
+            return False
+        try:
+            self._guard.stdin.write(b'g')
+            self._guard.stdin.flush()
+            self._stopped = self._guard.stdout.read(1) == b'1'
+        except OSError:
+            self._stopped = False
+        return self._stopped
+
+    def _ready_to_freeze(self):
+        """Everything slow about freeze(): the game runs on meanwhile."""
+        if self._guard and not self._stopped and self._guard.poll() is None:
             return True
         self.thaw()
         pid = self._find_pid()
@@ -269,15 +287,15 @@ class InGame(StateNotes):
             return False
         try:
             exe, env = shell.python()
-            guard = subprocess.Popen([exe, '-I', '-S', '-c', _GUARD, str(pid)], env=env,
-                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-            self._guard = guard
-            return guard.stdout.read(1) == b'1'
+            self._guard = subprocess.Popen(
+                [exe, '-I', '-S', '-c', _GUARD, str(pid)], env=env,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         except OSError:
             return False
+        return True
 
     def thaw(self):
-        guard, self._guard = self._guard, None
+        guard, self._guard, self._stopped = self._guard, None, False
         if guard:
             guard.stdin.close()
             guard.wait(2)
@@ -347,7 +365,10 @@ class InGame(StateNotes):
             if raw:
                 return raw
             self.thaw()     # stopped, it takes none either
-        raw = self._own_picture(timeout)
+        # The game goes on while RetroArch writes the picture; every moment more
+        # and what is seen in the menu is further from where it goes on.
+        self._ready_to_freeze()
+        raw = self._own_picture(timeout, then=self.freeze)
         self.game_size = self._size if raw else None
         return raw
 
@@ -355,7 +376,7 @@ class InGame(StateNotes):
         """Width by height of the game as it is shown, or None. A state's own
         picture is the console's bare pixels, which are rarely square."""
         end = time.monotonic() + timeout
-        while self._shape is None and self._guard:      # takes none until paused
+        while self._shape is None and self._stopped:      # takes none until paused
             if time.monotonic() > end:
                 return None
             time.sleep(0.05)
@@ -363,7 +384,7 @@ class InGame(StateNotes):
             self._own_picture()
         return self._shape
 
-    def _own_picture(self, timeout=1.2):
+    def _own_picture(self, timeout=1.2, then=None):
         if not self.screenshot_dir:
             return None
         with self._lock:
@@ -383,6 +404,8 @@ class InGame(StateNotes):
                             and p.stat().st_mtime >= before)
                 self._send('SCREENSHOT')
                 shot = watch.wait(ours, timeout)
+                if shot and then:
+                    then()
                 if shot is None:
                     return None
                 data = shot.read_bytes()

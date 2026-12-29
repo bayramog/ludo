@@ -256,6 +256,43 @@ def test_a_frozen_game_is_let_go():
         game.kill()
 
 
+def test_the_game_stops_as_soon_as_its_picture_is_there():
+    import subprocess
+    _, s, _ = setup()
+    s.screenshot_dir = s.states_dir / 'shots'
+    game = subprocess.Popen(['sleep', '30'])
+    s._find_pid = lambda: game.pid
+    s._shape = 1.5
+    send, at_shot = s._send, []
+
+    def shoot(command):
+        send(command)
+        if command == 'SCREENSHOT':
+            # Everything slow is done, and the game still runs to take it.
+            at_shot.append((s._guard is not None, comes_to(game.pid, False, 0)))
+            (s.screenshot_dir / f'{s.stem}-1.png').write_bytes(b'picture')
+    s._send = shoot
+    kept = ingame.shutil.which
+    ingame.shutil.which = lambda n: None
+    try:
+        assert s.screenshot() == b'picture' and at_shot == [(True, True)]
+        guard = s._guard
+        assert comes_to(game.pid, True) and s.freeze() and s._guard is guard
+        s.thaw()
+        assert comes_to(game.pid, False)
+        # No picture came: it is left running, and nobody holds it.
+        s._send = lambda c: None
+        assert s.screenshot(timeout=0.1) is None and comes_to(game.pid, False)
+        guard = s._guard
+        s.thaw()
+        assert guard.poll() is not None and comes_to(game.pid, False)
+    finally:
+        ingame.shutil.which = kept
+        s.thaw()
+        game.kill()
+        game.wait()
+
+
 def test_gaming_modes_picture_shows_where_the_game_is():
     """RetroArch's own is the game alone, and it may not fill the screen."""
     import subprocess
@@ -300,9 +337,9 @@ def test_the_games_shape_comes_from_its_own_picture():
             (s.screenshot_dir / f'{s.stem}-1.png').write_bytes(
                 b'\x89PNG\r\n\x1a\n\0\0\0\rIHDR' + struct.pack('>II', 1440, 1080) + b'rest')
     s._send = shoot
-    s._guard = object()                 # frozen: it would never answer
+    s._guard, s._stopped = object(), True   # frozen: it would never answer
     assert s.game_shape(timeout=0.1) is None
-    s._guard = None
+    s._guard, s._stopped = None, False
     assert s.game_shape() == 4 / 3
     assert not list(s.screenshot_dir.iterdir())
     assert s.screenshot() and s.game_size == (1440, 1080)
