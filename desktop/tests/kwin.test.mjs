@@ -39,7 +39,7 @@ test("Ludo comes to the front, and the game under it gets its place back", { ski
   assert.match(calls, /\/Scripting\/Script7 org.kde.kwin.Script run/);
   let d = desk(code);
   assert.equal(d.workspace.activeWindow, d.ludo);
-  assert.ok(d.ludo.opacity < 1);
+  assert.ok(d.ludo.opacity < 1 && d.ludo.opacity > 0.999, "the game shows through");
 
   ({ code } = await sent(() => kwin.under(10)));
   d = desk(code);

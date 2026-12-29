@@ -51,11 +51,15 @@ function script(code) {
 
 const MINE = (pid) => `const mine = workspace.stackingOrder.filter((w) => w.pid === ${Number(pid)} && w.normalWindow).pop();`;
 
+// Not opaque to KWin, which looks for exactly 1, and to the eye it is: even 0.99
+// shows the game through a dark picture, as KWin may mix the two in linear light.
+const UNSEEN = 0.9999;
+
 /** Ludo's window in front, with the focus. Never quite opaque: a window that is
  *  covered altogether isn't asked to draw, and RetroArch's last picture from
  *  before it went on, with its pause icon, would flash when it is uncovered. */
 const front = (pid = process.pid) => script(`${MINE(pid)}
-if (mine) { mine.opacity = 0.99; workspace.activeWindow = mine; }`);
+if (mine) { mine.opacity = ${UNSEEN}; workspace.activeWindow = mine; }`);
 
 /** The window right under Ludo's in front: the game the menu was opened over.
  *  Seen through at first, with Ludo's same picture behind it: it only draws
