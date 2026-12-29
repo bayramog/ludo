@@ -44,9 +44,9 @@ def check(label, got, want):
         FAILURES.append(label)
 
 
-def device(tmp, slug, save_id, folder=None):
+def device(tmp, slug, save_id, folder=None, roms_dir=None):
     """A manager with one downloaded game, RetroArch still sorting by core."""
-    roms = tmp / 'roms' / slug
+    roms = tmp / 'roms' / (roms_dir or sync_core.platform_folder_name(slug))
     disc = wii.wii_disc((roms / folder if folder else roms) / 'Game (USA).iso')
     m = wii.manager(tmp / 'saves', disc)
     (tmp / 'saves').mkdir(parents=True, exist_ok=True)
@@ -95,6 +95,16 @@ def main():
             m.settle_folder_save(game)
             check(f'{slug}: a save the core has already is left alone',
                   files(saves), {f'{own}/{rel}': here, f'{core_dir}/{rel}': data})
+
+            # An older download, in the folder named after RomM's slug: that is
+            # the name RetroArch goes by. A save already put elsewhere follows.
+            m, game = device(tmp / f'{slug}-older', slug, save_id, roms_dir='older')
+            saves = Path(m.retroarch.save_dirs['saves'])
+            wii.write(saves / own / rel, data)
+            m.settle_folder_save(game)
+            check(f'{slug}: the folder the game lies in decides',
+                  files(saves), {f'older/{rel}': data})
+            check(f'{slug}: for a plain save or a state too', m._flat_content_dir(game), 'older')
 
             m, game = device(tmp / f'{slug}-running', slug, save_id)
             saves = Path(m.retroarch.save_dirs['saves'])

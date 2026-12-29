@@ -308,8 +308,10 @@ export function standaloneFor(status: EmuStatus | null,
   if (!status?.standalone?.length) return null;
   const hay = `${platform || ''} ${slug || ''}`.toLowerCase();
   if (!hay.trim()) return null;
+  // "Wii U" holds the word Wii, which is another console's.
+  const wiiU = hasWord(hay, 'wii u') || hasWord(hay, 'wiiu') || hasWord(hay, 'wii-u');
   return status.standalone.find((s) => s.active !== false
-    && s.platforms.some((p) => hasWord(hay, p))) || null;
+    && s.platforms.some((p) => hasWord(hay, p) && !(p === 'wii' && wiiU))) || null;
 }
 
 // ─── Per-platform sync ───────────────────────────────────────────────────────
