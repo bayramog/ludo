@@ -182,8 +182,9 @@ class _Wipe:
         title = self.sync._ps4_title(rom_id)
         if not re.fullmatch(r'[A-Za-z0-9_-]{4,}', title or ''):
             return
-        for base in (shadps4.data_dir(f'flatpak:{shadps4.APP_ID}'),
-                     shadps4.core_data_dir(self.sync._xbox_system_dir())):
+        for base in dict.fromkeys((
+                shadps4.data_dir(f'flatpak:{shadps4.APP_ID}'), self.sync._shadps4_data_dir(),
+                shadps4.core_data_dir(self.sync._xbox_system_dir()))):
             saves = base and shadps4.save_folder(base, title)
             if saves:
                 # With what a restore cut short left beside it.

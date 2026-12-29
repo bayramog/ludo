@@ -66,7 +66,8 @@ def rpcs3(fails=()):
                 write(drive / 'home/00000001/exdata' / f.name, f.read_bytes())
                 continue
             p = pp.parse_header(f.read_bytes(), f.stat().st_size, f)
-            folder = drive / 'game' / p.folder
+            folder = (drive / 'home/00000001/exdata' if p.kind == 'licence'
+                      else drive / 'game' / p.folder)
             here = ps3_games.read_sfo(folder / 'PARAM.SFO').get('APP_VER', '')
             if p.needs and p.needs != here or p.content_id[20:].strip('0') in fails:
                 break
@@ -421,6 +422,70 @@ def licences(tmp):
     check('the drives were joined: still Ludo\'s', pi.manifest(rec, new, T)['files'], ['car'])
 
 
+def licence_packages(tmp):
+    """A full game unlock: a package that holds licences, and needs none."""
+    root, drive, rec = tmp / 'unl', tmp / 'unl_drive/dev_hdd0', tmp / 'r7'
+    ex, theirs = drive / 'home/00000001/exdata', f'EP9001-{T}_00-UNLOCKKEY0000000.edat'
+    write(root / 'dlc/Full.pkg', pkg('FULL', {theirs: 'key', 'README': 'x'}, content=11, drm=2))
+    write(root / 'dlc/Car.pkg', pkg('CAR', {'car': 'c'}, drm=2))
+    found = pp.scan(root, T, tmp)['dlc']
+    check('a licence package needs no licence, a DLC still does',
+          [(p.file_name, p.kind, p.licensed) for p in found],
+          [('Car.pkg', 'dlc', True), ('Full.pkg', 'licence', False)])
+    write(root / 'dlc/any name.rap', RAP)
+    car, full = pp.scan(root, T, tmp)['dlc']
+    check("a lone .rap is the DLC's, not the licence package's",
+          (Path(car.licence).name, full.licence), ('any name.rap', ''))
+    run, commands = rpcs3()
+
+    def put(*packages, title=T, to=drive, run=run):
+        pi.install('/a/r', to, title, packages, rec, run=run, running=lambda: False)
+
+    def names():
+        return sorted(p.name for p in ex.iterdir()) if ex.is_dir() else []
+    check('one that brings no licence is said to have failed', why(lambda: put(
+        full, run=lambda cmd, **kw: (run(cmd, **kw), shutil.rmtree(
+            next(Path(cmd[-1]).parent.rglob('exdata'))))[0])), 'failed')
+    check('...and leaves nothing', (names(), pi.installed(rec, drive, T)), ([], None))
+    put(full)
+    check('its licence is with the others, and only that', names(), [theirs])
+    check('it is known as installed, with no game folder', (
+        pi.installed(rec, drive, T)['dlc'], (drive / 'game' / T).exists(),
+        pi.untouched(rec, drive, T)), ([full.content_id], False, False))
+    write(ex / 'mine.edat', b'by hand')
+    put(full, car)
+    rap = f'{car.content_id}.rap'
+    check('with a DLC', (names(), (drive / 'game' / T / 'car').read_bytes()),
+          (sorted([theirs, rap, 'mine.edat']), b'c'))
+    (ex / theirs).unlink()
+    put(full, car)
+    check('one deleted since is put back', (ex / theirs).is_file(), True)
+    put(full, title='BCUS00001')
+    put(car)
+    check('one another title has too stays', names(), sorted([theirs, rap, 'mine.edat']))
+    put(car, title='BCUS00001')
+    check('...and goes with the last', names(), sorted([rap, 'mine.edat']))
+
+    put(title='BCUS00001')
+    put(full, car)
+    n = len(commands)
+    new = tmp / 'unl_new/dev_hdd0'
+    new.parent.mkdir()
+    drive.rename(new)
+    pi.moved(rec, T, drive, new)
+    pi.moved(rec, '', drive, new, True)
+    check('the drives were joined: still known', sorted(pi.installed(rec, new, T)['dlc']),
+          sorted([car.content_id, full.content_id]))
+    ex = new / 'home/00000001/exdata'
+    pi.remove_own(new, T, rec, running=lambda: False)
+    check('the game deleted: only the user\'s own stays', (names(), len(commands) - n),
+          (['mine.edat'], 0))
+    write(ex / theirs, b'by hand')
+    put(full, to=new)
+    pi.remove_own(new, T, rec, running=lambda: False)
+    check('one the user had is neither replaced nor taken', (ex / theirs).read_bytes(), b'by hand')
+
+
 def one_of_two(tmp):
     """What is known of a title two drives had, once its folders are one."""
     ours = {'core': pi._manifest(['a', 'core'], ['C.rap'], ['CORE'], '02.17'),
@@ -691,7 +756,7 @@ def two_editions(tmp):
 
 def main():
     with tempfile.TemporaryDirectory() as td:
-        for test in (reading, installing, by_hand, commands, while_it_runs, damaged, licences, one_of_two,
+        for test in (reading, installing, by_hand, commands, while_it_runs, damaged, licences, licence_packages, one_of_two,
                      kept_and_not, other_disks, archives, unwritable,
                      two_editions):
             test(Path(td))

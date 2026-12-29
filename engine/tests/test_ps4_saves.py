@@ -142,6 +142,56 @@ def games(tmp):
     check('a .pkg says nothing', shadps4.save_id(tmp / 'roms/g'), None)
 
 
+def its_launcher(tmp):
+    """The shadPS4 picked in its Qt launcher, which is what EmuDeck installs."""
+    home, spec = tmp / 'deck', sync_core.STANDALONE_EMULATORS['shadps4']
+    folder = home / '.local/share/shadPS4QtLauncher'
+    core = home / 'versions/v0.22.0 - x - 2026-12-23/Shadps4-sdl.AppImage'
+    old = home / 'versions/v0.12.5 - y - 2025-11-07/Shadps4-sdl.AppImage'
+    nightly = home / 'versions/Pre-release/Shadps4-sdl.AppImage'
+    window = home / 'Applications/Shadps4-qt.AppImage'
+    for p in (core, old, nightly, window):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b'x')
+        p.chmod(0o755)
+    root = tmp / 'deckplay/Game'
+    game(root)
+
+    def pick(path, *known):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / 'versions.json').write_text(json.dumps(
+            [{'name': n, 'path': str(p), 'type': 0} for n, p in known]))
+        (folder / 'qt_ui.ini').write_text(
+            f'[main_window]\ngeometry=@ByteArray(x)\n\n[version_manager]\nversionPath={home}\n'
+            f'versionSelected={path}\n\n[z]\nversionSelected=/no\n')
+        return sync_core.find_standalone_executable('shadps4', spec)
+    env = {k: v for k, v in os.environ.items() if not k.startswith('XDG_')}
+    with mock.patch.object(Path, 'home', lambda: home), \
+            mock.patch.dict(os.environ, env, clear=True), \
+            mock.patch.object(sync_core, 'flatpak_app_installed', lambda _id: False), \
+            mock.patch.object(shadps4, 'is_running', lambda: False):
+        check('the launcher with no version yet is no emulator',
+              sync_core.find_standalone_executable('shadps4', spec), '')
+        check('the version picked in it', pick(core, ('v0.22.0', core), ('v0.12.5', old)), str(core))
+        builds = sync_core.find_standalone_builds('shadps4', spec)
+        check('...as the picker shows it', [(b['label'], b['kind'], b['current']) for b in builds],
+              [('shadPS4 (v0.22.0)', 'appimage', True)])
+        check('a pre-release', pick(nightly, ('Pre-release', nightly)), str(nightly))
+        check('one from before it had users is left alone', (
+            pick(old, ('v0.12.5', old)), pick(old)), ('', ''))
+        check('one that is gone', pick(home / 'gone', ('a', core), ('b', nightly)), '')
+        check('a name Qt wrote in its own way', pick('/x/\\xe9', ('v0.22.0', core)), str(core))
+        ra = sync_core.RetroArchInterface.__new__(sync_core.RetroArchInterface)
+        ra.settings, base = None, home / '.local/share/shadPS4'
+        cmd = ra.build_standalone_launch_command(str(root), 'shadps4', spec, str(core))
+        check('it starts where no "user" folder can take its saves', cmd,
+              ['env', '-C', str(base), str(core), '--fullscreen', 'true', '-g',
+               str(root / 'eboot.bin')])
+        check('...and has its folders', (base / 'home/1000/savedata').is_dir(), True)
+        check('its log is not kept', (shadps4.endless_log(cmd), shadps4.endless_log(
+            ['env', '-C', '/x', '/opt/rpcs3'])), (True, False))
+
+
 def launching(tmp):
     spec = sync_core.STANDALONE_EMULATORS['shadps4']
     exe, home = 'flatpak:net.shadps4.shadPS4', tmp / 'home'
@@ -157,7 +207,7 @@ def launching(tmp):
     with mock.patch.object(Path, 'home', lambda: home):
         base = home / '.var/app/net.shadps4.shadPS4/data/shadPS4'
         check('its folder', shadps4.data_dir(exe), base)
-        check('another build is not guessed at', shadps4.data_dir('/opt/shadps4'), None)
+        check("another program's flatpak is not guessed at", shadps4.data_dir('flatpak:x.y'), None)
         cmd = ra.build_standalone_launch_command(str(root), 'shadps4', spec, exe)
         check('the command', cmd,
               ['flatpak', 'run', f'--filesystem={root.parent}:ro', '--command=shadps4',
@@ -598,7 +648,7 @@ def playing(tmp):
 def main():
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        for part in (games, launching, preparing, round_trip, markers, refusing, failing, playing):
+        for part in (games, its_launcher, launching, preparing, round_trip, markers, refusing, failing, playing):
             (tmp / part.__name__).mkdir()
             part(tmp / part.__name__)
     print(f"\nFAILED: {', '.join(FAILURES)}" if FAILURES else '\nall passed')

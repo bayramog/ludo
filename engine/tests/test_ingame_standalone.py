@@ -43,6 +43,16 @@ def start(kind, script=IDLE, pass_fds=()):
     return proc
 
 
+def deaf():
+    """An emulator that won't quit when told, and by now is."""
+    ready = TMP / 'deaf'
+    ready.unlink(missing_ok=True)
+    p = start('fake-a', f"trap '' TERM; touch {ready}; {IDLE}")
+    assert until(ready.exists)
+    threading.Thread(target=p.wait, daemon=True).start()
+    return p
+
+
 def state(proc):
     return Path(f'/proc/{proc.pid}/stat').read_text().rsplit(')', 1)[1].split()[0]
 
@@ -208,16 +218,14 @@ def test_quit_waits_for_the_save():
 
 def test_quit_ends_what_will_not_close():
     was = S.CLOSE_LIMIT
-    p = start('fake-a', "trap '' TERM; " + IDLE)
-    threading.Thread(target=p.wait, daemon=True).start()
+    p = deaf()
     assert S.close(S.Standalone('fake-a', p.pid).pids, 'fake-a', limit=0.5)
     assert until(lambda: p.returncode == -signal.SIGKILL) and S.CLOSE_LIMIT == was
 
 
 def test_no_long_wait_for_rpcs3():
     # SDL catches the signal for it, and RPCS3 stays open.
-    p = start('fake-a', "trap '' TERM; " + IDLE)
-    threading.Thread(target=p.wait, daemon=True).start()
+    p = deaf()
     began = time.monotonic()
     assert S.close(lambda: [p.pid] if p.returncode is None else [], 'rpcs3')
     assert 1.5 < time.monotonic() - began < 4 and until(lambda: p.returncode == -signal.SIGKILL)

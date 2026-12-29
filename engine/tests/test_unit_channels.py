@@ -45,6 +45,8 @@ import test_xbox_saves as xbox  # noqa: E402
 from test_ps2_channels import Server, counts  # noqa: E402
 
 FAILURES = []
+# It writes a moment later, by when the test's folder is being deleted.
+sync_core.queue_game_sync_toast = lambda *a, **k: None
 
 
 def check(label, got, want):

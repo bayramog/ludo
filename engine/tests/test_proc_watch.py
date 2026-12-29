@@ -163,6 +163,14 @@ def test_matching():
     found = proc_watch.ProcWatch(self_pid=1).scan()
     check('a name holding parens and spaces parses', found['eden'], {51})
 
+    fp = FakeProc()
+    # The emulator's AppImage and itself; its launcher, as EmuDeck names it, and that itself.
+    for pid, name in enumerate(('Shadps4-sdl.App', 'shadPS4:Main', 'Shadps4-qt.AppI',
+                                'shadPS4QtLaunch'), 60):
+        fp.add(pid, name, [name])
+    found = proc_watch.ProcWatch(self_pid=1).scan()
+    check("shadPS4 is not its launcher's window", found['shadps4'], {60, 61})
+
 
 def test_same_rules_as_old_check():
     """Every process the old psutil check judged, the scanner judges alike."""

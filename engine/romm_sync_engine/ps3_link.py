@@ -341,6 +341,7 @@ def link(core, own, choices=None, running=lambda: False, moved=None, apps=('', '
     taken from either drive. ``moved(title id, old drive, new drive, won)`` is
     told of each game brought over: ``won`` is None for one only the old drive
     had, and for one in both, whether the old drive's version was the newer.
+    An empty title id stands for the licences.
     ``apps``: see plan(). Can be cut short and started again: each step leaves
     every save in one of the two drives, and the link comes last.
     Raises LinkError or OSError.
@@ -509,6 +510,8 @@ def _merge(keep, other, wins, running, moved=None):
     def told(kind, path):       # before the game itself: a kill between must not lose it
         if kind == 'games' and moved:
             moved(path.name, other, keep, None)
+    if theirs['licences'] and moved:
+        moved('', other, keep, True)
     made = {}       # {what is half-made or waits: its place}
     try:
         # First what takes long, and takes nothing away from either drive.
