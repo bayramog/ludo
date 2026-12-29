@@ -5,7 +5,7 @@
 // the menu is mounted behind the game showing only that picture, and only then
 // does the window come forward: what the player sees is their game standing
 // still, and the bar rising over it.
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { host, Focusable, ModalRoot, showModal, toaster } from "@ludo/host";
 import { FaCheck, FaCloudUploadAlt, FaCompactDisc, FaFolderOpen, FaPlay, FaRedoAlt, FaRegSave, FaSignOutAlt } from "react-icons/fa";
 import { dateLocale, t } from "./i18n";
@@ -239,6 +239,24 @@ function InGameMenu({ info, closeModal }: { info: InGameInfo; closeModal?: () =>
     };
   }, []);
 
+  // Drawn as large as the game was. It need not have filled the screen: with
+  // whole multiples of the console's pixels, or inside a bezel, it doesn't.
+  const [fit, setFit] = useState<{ width: number; height: number } | null>(null);
+  useLayoutEffect(() => {
+    const size = info.game_size;
+    if (!size) return;
+    const measure = () => {
+      const px = window.devicePixelRatio || 1, z = (root.current as any)?.currentCSSZoom || 1;
+      // One much smaller than the screen is the console's bare picture, which
+      // RetroArch gives when it can't read the screen's: that says nothing.
+      const real = size[1] * 2 >= window.innerHeight * px || size[0] * 2 >= window.innerWidth * px;
+      setFit(real ? { width: size[0] / px / z, height: size[1] / px / z } : null);
+    };
+    measure();
+    window.addEventListener('resize', measure);
+    return () => window.removeEventListener('resize', measure);
+  }, []);
+
   const refresh = async () => {
     try { const r = await ingameStates(); if (r?.success) setStates(r.states ?? []); } catch { /* keeps the old list */ }
   };
@@ -341,8 +359,9 @@ function InGameMenu({ info, closeModal }: { info: InGameInfo; closeModal?: () =>
   // around and may have bars of its own: a state's picture is the game alone.
   function gameBox(state?: HTMLImageElement | null) {
     const im = picture.current, r = inPage(root.current?.getBoundingClientRect());
-    if (!im?.naturalWidth || !state?.naturalWidth || !r) return null;
-    let { width, height } = r;
+    const drawn = inPage(im?.getBoundingClientRect());
+    if (!im?.naturalWidth || !state?.naturalWidth || !r || !drawn) return null;
+    let { width, height } = drawn;
     for (const { naturalWidth: w, naturalHeight: h } of [im, state]) {
       const k = Math.min(width / w, height / h);
       width = w * k; height = h * k;
@@ -406,7 +425,7 @@ function InGameMenu({ info, closeModal }: { info: InGameInfo; closeModal?: () =>
     <Frame {...(live ? {} : { bHideCloseIcon: true, className: 'ig', closeModal: back }) as any} onCancel={back}>
       <style>{CSS}</style>
       <div ref={root} className={`ig-root${live && !info.picture ? ' ig-live' : ''}${up ? ' ig-shown' : ''}${sec ? ` ig-sec-${sec}` : ''}${leaving ? ' ig-leaving' : ''}`}>
-        {info.picture ? <img ref={picture} className="ig-game" src={info.picture} alt="" />
+        {info.picture ? <img ref={picture} className="ig-game" style={fit ?? undefined} src={info.picture} alt="" />
           : live ? null : <div className="ig-art"><GameCover romId={info.rom_id} hasCover radius="0px" /></div>}
         <Backdrop picture={info.picture} bare={live} deep={false} />
         <Backdrop picture={info.picture} bare={live} deep />
@@ -546,7 +565,7 @@ body.ig-up.ig-legend .desk-legend { opacity: 1; transition: opacity 0.3s ease-ou
 .ig-root.ig-live { background: none; }
 .ig-leaving { opacity: 0; transition: opacity 0.3s ease-out; pointer-events: none; }
 .ig-fill { position: absolute; inset: 0; }
-.ig-game { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.ig-game { position: absolute; inset: 0; margin: auto; width: 100%; height: 100%; max-width: 100%; max-height: 100%; object-fit: contain; }
 /* No picture to be had: the game's cover, blurred, in its place. */
 .ig-art { position: absolute; inset: -60px; filter: blur(34px) brightness(0.6); } .ig-art > *, .ig-art img { width: 100% !important; height: 100% !important; object-fit: cover !important; }
 .ig-back { position: absolute; inset: 0; opacity: 0; transition: opacity 0.16s ease-in; }

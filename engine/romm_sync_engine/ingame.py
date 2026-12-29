@@ -201,7 +201,9 @@ class InGame(StateNotes):
         self.can_save = can_save
         self._guard = None
         self._kept = None
-        self._shape = None
+        self._shape = self._size = None
+        # Of a picture with only the game in it: its size on the screen.
+        self.game_size = None
         self.discs = playlist_discs(self.content)
         self.disc = 0
         self._lock = threading.RLock()
@@ -324,13 +326,16 @@ class InGame(StateNotes):
         game may fill a smaller part of the screen there than it could.
         """
         from .ingame_standalone import gamescope_picture
+        self.game_size = None
         pid = self._find_pid() if shutil.which('gamescopectl') else None
         if pid and self.freeze():
             raw = gamescope_picture([pid], timeout)
             if raw:
                 return raw
             self.thaw()     # stopped, it takes none either
-        return self._own_picture(timeout)
+        raw = self._own_picture(timeout)
+        self.game_size = self._size if raw else None
+        return raw
 
     def game_shape(self, timeout=2.0):
         """Width by height of the game as it is shown, or None. A state's own
@@ -370,6 +375,7 @@ class InGame(StateNotes):
                 shot.unlink()
                 if data[12:16] == b'IHDR':
                     w, h = struct.unpack('>II', data[16:24])
+                    self._size = (w, h)
                     self._shape = w / h if h else None
                 return data
             except OSError as e:

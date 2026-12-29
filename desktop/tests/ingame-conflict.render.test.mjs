@@ -203,3 +203,38 @@ test("PCSX2 has states but no restart, and doesn't promise them elsewhere", { sk
     await page.getByText("Continue later on this device").waitFor({ timeout: 3000 });
   });
 });
+
+test("the paused picture is as large as the game was on the screen", { skip: SKIP }, async () => {
+  const ok = { success: true };
+  const svg = (w, h) => `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}"/>`)}`;
+  const open = async (picture, game_size) => {
+    let box;
+    await withPage({
+      ingame_open: { ...ok, rom_id: 1, name: "Home Alone", platform: "SNES", picture, game_size, last_saved: null, can_save: true, can_restart: true, synced: true, port: 55355, discs: [], disc: 0 },
+      ingame_states: { ...ok, states: [] }, ingame_running: { running: true }, ingame_pause: ok, ingame_resume: ok,
+    }, () => {
+      let combo;
+      window.__combo = () => combo();
+      window.__rommDesktop = { ingame: { onCombo: (cb) => { combo = cb; return () => {}; }, onTick: () => () => {},
+        show: () => window.dispatchEvent(new Event("focus")), hide() {}, back() {} } };
+    }, async (page) => {
+      await page.evaluate(() => window.__combo());
+      await page.locator("img.ig-game").waitFor({ timeout: 5000 });
+      box = await page.evaluate(() => {
+        const r = document.querySelector("img.ig-game").getBoundingClientRect(), d = window.devicePixelRatio;
+        return { w: Math.round(r.width * d), h: Math.round(r.height * d), W: innerWidth * d, H: innerHeight * d,
+          left: Math.round(r.left * d), top: Math.round(r.top * d) };
+      });
+    });
+    return box;
+  };
+  // Whole multiples: smaller than the screen, and in the middle of it.
+  let b = await open(svg(896, 672), [896, 672]);
+  assert.deepEqual([b.w, b.h], [896, 672]);
+  assert.ok(Math.abs(b.left - (b.W - 896) / 2) <= 1 && Math.abs(b.top - (b.H - 672) / 2) <= 1, JSON.stringify(b));
+  // The console's bare picture, or the whole screen's: as large as fits.
+  for (const size of [[256, 224], null]) {
+    b = await open(svg(256, 224), size);
+    assert.deepEqual([b.w, b.h], [b.W, b.H]);
+  }
+});
