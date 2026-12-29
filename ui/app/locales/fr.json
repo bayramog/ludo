@@ -400,6 +400,8 @@
   "settings.resumeStatesHint": "« Reprendre » démarre sur l'état le plus récent.",
   "settings.saveStateOnQuit": "Sauvegarder un état en quittant",
   "settings.saveStateOnQuitHint": "Fermer un jeu garde votre progression, et « Reprendre » la retrouve.",
+  "settings.ingameMenu": "Menu en jeu",
+  "settings.ingameMenuHint": "Maintenez Select + Start pendant une partie pour mettre en pause, sauvegarder ou quitter.",
   "settings.playTime": "Temps de jeu",
   "settings.playTimeTotal_one": "{{time}} sur {{count}} jeu · synchronisé avec RomM",
   "settings.playTimeTotal_other": "{{time}} sur {{count}} jeux · synchronisé avec RomM",

@@ -4106,8 +4106,8 @@ class LudoBackend:
             return {'running': False}
 
     # The in-game menu (ingame_menu.py). Each answers {'success': …}.
-    async def ingame_open(self):
-        return await self._ingame.open()
+    async def ingame_open(self, combo: bool = False):
+        return await self._ingame.open(bool(combo))
 
     async def ingame_running(self):
         return await self._ingame.running()
@@ -13722,6 +13722,25 @@ class LudoBackend:
             logging.error(f"set_save_state_on_quit error: {e}")
             return not enabled
 
+    @staticmethod
+    def _ingame_combo_pref():
+        return bool(load_decky_settings().get('ingame_combo', True))
+
+    async def get_ingame_combo(self):
+        """Whether holding Select + Start in a game opens the in-game menu."""
+        return self._ingame_combo_pref()
+
+    async def set_ingame_combo(self, enabled: bool):
+        """Counts from the next game: the running one was set up without it."""
+        try:
+            settings = load_decky_settings()
+            settings['ingame_combo'] = bool(enabled)
+            save_decky_settings(settings)
+            return bool(enabled)
+        except Exception as e:
+            logging.error(f"set_ingame_combo error: {e}")
+            return not enabled
+
     def _resume_slot_for_launch(self, game, core, resume):
         """The state to boot into, with the save-on-quit choice handed to the
         launch. No choice made in Ludo: the overlay leaves RetroArch's own
@@ -13890,6 +13909,7 @@ class LudoBackend:
             self._retroarch.ingame_menu = (
                 self._host.ingame_menu and not self._host.in_steam
                 and not self._retroarch._gamescope_running())
+            self._retroarch.ingame_combo = self._ingame_combo_pref()
             menu_core = core
             if self._retroarch.ingame_menu and not core:
                 menu_core, _ = self._retroarch.suggest_core_for_platform(
@@ -15034,6 +15054,7 @@ class LudoBackend:
             resume = self._ingame.take_resume(effective_rom_id) or resume
             entry_slot = self._resume_slot_for_launch(g, core, resume)
             self._retroarch.ingame_menu = self._host.ingame_menu and self._host.in_steam
+            self._retroarch.ingame_combo = self._ingame_combo_pref()
             menu_core = core
             if self._retroarch.ingame_menu and not core:
                 menu_core, _ = self._retroarch.suggest_core_for_platform(

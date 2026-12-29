@@ -103,6 +103,73 @@ def test_no_listening_without_a_menu(tmp_path):
     assert m._combo is None and m._plugin._retroarch.launched_emulator is None
 
 
+@pytest.mark.asyncio
+async def test_select_and_start_can_be_turned_off(tmp_path):
+    m, _ = make(tmp_path)
+    ra = m._plugin._retroarch
+    ra.ingame_combo = False
+    ra.emulator_process_running = lambda: True
+    s = SimpleNamespace(keeper=False, answers=lambda: True, port=1)
+    ra.ingame_session = lambda *a: s
+    m._open = lambda session: {'success': True}
+    undo = m.launched(GAME, '/a.sfc', 'snes9x', 'SNES')
+    m.steam_starts('')
+    assert m._combo is None                     # nobody listens for them
+    assert (await m.open(True))['success'] is False
+    # The other ways in still work, and a paused game is still looked after.
+    assert (await m.open())['success'] is True
+    assert s.keeper is True
+    assert await m.running() == {'combo': False, 'running': True}
+    ra.ingame_combo = True                      # counts from the next game
+    assert (await m.open(True))['success'] is False
+    m.launched(GAME, '/a.sfc', 'snes9x', 'SNES')
+    assert (await m.open(True))['success'] is True
+    undo()
+    assert (await m.open(True))['success'] is False
+
+
+@pytest.mark.asyncio
+async def test_the_choice_is_kept_and_on_at_first(monkeypatch):
+    from ludo_app import backend as B
+    kept = {}
+    monkeypatch.setattr(B, 'load_decky_settings', lambda: dict(kept))
+    monkeypatch.setattr(B, 'save_decky_settings', kept.update)
+    p = B.LudoBackend.__new__(B.LudoBackend)
+    assert await p.get_ingame_combo() is True
+    assert await p.set_ingame_combo(False) is False
+    assert await p.get_ingame_combo() is False
+
+
+def test_without_the_combination_the_emulator_keeps_its_own():
+    from romm_sync_engine.sync_core import RetroArchInterface as R
+    cfg = {'input_quit_gamepad_combo': '4', 'input_menu_toggle_gamepad_combo': '4'}
+    ra = SimpleNamespace(ingame_combo=True, COMBO_START_SELECT='4',
+                         _retroarch_cfg_value=lambda k: cfg.get(k, ''))
+    assert any('combo' in x for x in R._ingame_menu_lines(ra))
+    ra.ingame_combo = False
+    lines = R._ingame_menu_lines(ra)
+    assert lines and not any('combo' in x or 'exit_emulator' in x for x in lines)
+
+
+def test_a_states_picture_gets_the_games_shape(tmp_path):
+    import base64
+    import io
+    from PIL import Image
+    pic = tmp_path / 'x.state.png'
+    Image.new('RGB', (256, 224)).save(pic)
+    m, _ = make(tmp_path)
+    state = {'slot': 0, 'time': 1, 'before_loading': False, 'other_core': False, 'picture': str(pic)}
+    s = SimpleNamespace(states=lambda: [state], read_picture=lambda p: pic.read_bytes(),
+                        game_shape=lambda: 4 / 3)
+
+    def size():
+        url = m._states(s)['states'][0]['picture']
+        return Image.open(io.BytesIO(base64.b64decode(url.split(',')[1]))).size
+    assert size() == (299, 224)
+    del s.game_shape                    # an emulator of its own: as it is
+    assert size() == (256, 224)
+
+
 def test_a_launch_continues_once_the_emulator_answers(tmp_path):
     m, _ = make(tmp_path)
     answers = [False, False, True]

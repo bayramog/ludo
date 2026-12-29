@@ -201,6 +201,7 @@ class InGame(StateNotes):
         self.can_save = can_save
         self._guard = None
         self._kept = None
+        self._shape = None
         self.discs = playlist_discs(self.content)
         self.disc = 0
         self._lock = threading.RLock()
@@ -253,6 +254,8 @@ class InGame(StateNotes):
     def freeze(self):
         """Stop RetroArch's process where it is, until thaw(). For the moment
         the menu takes to cover the game: paused, RetroArch draws an icon."""
+        if self._guard and self._guard.poll() is None:
+            return True
         self.thaw()
         pid = self._find_pid()
         if not pid:
@@ -314,7 +317,34 @@ class InGame(StateNotes):
                 pass
 
     def screenshot(self, timeout=1.2):
-        """The game's picture as PNG bytes, or None. Leaves no file behind."""
+        """The game's picture as PNG bytes, or None. Leaves no file behind.
+
+        RetroArch's own has only the game in it, not where on the screen that
+        was. Gaming Mode's has the whole picture, bars and bezel included; the
+        game may fill a smaller part of the screen there than it could.
+        """
+        from .ingame_standalone import gamescope_picture
+        pid = self._find_pid() if shutil.which('gamescopectl') else None
+        if pid and self.freeze():
+            raw = gamescope_picture([pid], timeout)
+            if raw:
+                return raw
+            self.thaw()     # stopped, it takes none either
+        return self._own_picture(timeout)
+
+    def game_shape(self, timeout=2.0):
+        """Width by height of the game as it is shown, or None. A state's own
+        picture is the console's bare pixels, which are rarely square."""
+        end = time.monotonic() + timeout
+        while self._shape is None and self._guard:      # takes none until paused
+            if time.monotonic() > end:
+                return None
+            time.sleep(0.05)
+        if self._shape is None:
+            self._own_picture()
+        return self._shape
+
+    def _own_picture(self, timeout=1.2):
         if not self.screenshot_dir:
             return None
         with self._lock:
@@ -338,6 +368,9 @@ class InGame(StateNotes):
                     return None
                 data = shot.read_bytes()
                 shot.unlink()
+                if data[12:16] == b'IHDR':
+                    w, h = struct.unpack('>II', data[16:24])
+                    self._shape = w / h if h else None
                 return data
             except OSError as e:
                 logging.debug(f"[ingame] no picture: {e}")

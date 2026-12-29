@@ -24,23 +24,29 @@ class InGameMenu:
         self._game = None
         self._thumbs = {}
         self._combo = None
+        self._combo_on = True   # Select + Start opens it, for this game
+        self._by_steam = False
 
     # ── Around a launch ─────────────────────────────────────────────────────
 
     def launched(self, game, launch_path, core, platform_name):
         """A game is about to start. Returns the way back, for a launch that
         failed: the game before it may still be there."""
-        before = (self._session, self._start, self._game, self._thumbs)
+        before = (self._session, self._start, self._game, self._thumbs,
+                  self._combo_on, self._by_steam)
         ra = self._plugin._retroarch
         emulator = getattr(ra, 'launched_emulator', None)
 
         def undo():
-            self._session, self._start, self._game, self._thumbs = before
+            (self._session, self._start, self._game, self._thumbs,
+             self._combo_on, self._by_steam) = before
             if ra:
                 ra.launched_emulator = emulator
         if ra:
             ra.launched_emulator = None
         self._session, self._start, self._game, self._thumbs = None, None, None, {}
+        self._combo_on = bool(getattr(ra, 'ingame_combo', True))
+        self._by_steam = False
         if not ra or not getattr(ra, 'ingame_menu', False):
             return undo
         self._start = (launch_path, core)
@@ -58,7 +64,10 @@ class InGameMenu:
         if self._start is None:
             return
         ra.launched_emulator = (key, None)
+        self._by_steam = True
         self.stop()
+        if not self._combo_on:
+            return
         self._combo = pad_combo.ComboWatch(
             lambda: events.publish('ingame'), lambda: self._playing(key)).start()
 
@@ -107,7 +116,7 @@ class InGameMenu:
             try:
                 self._session = self._plugin._retroarch.ingame_session(
                     *self._start, self._folder / 'states.json')
-                if self._session and self._combo:
+                if self._session and self._by_steam:
                     self._session.keeper = True
             except Exception as e:
                 logging.warning(f"in-game menu not available for this game: {e}")
@@ -143,10 +152,12 @@ class InGameMenu:
     # ── Pictures ────────────────────────────────────────────────────────────
 
     @staticmethod
-    def _picture(raw, width):
+    def _picture(raw, width, shape=None):
         try:
             from PIL import Image
             im = Image.open(io.BytesIO(raw))
+            if shape:
+                im = im.convert('RGB').resize((max(1, round(im.height * shape)), im.height))
             if im.width > width:
                 im = im.resize((width, round(im.height * width / im.width)))
             out = io.BytesIO()
@@ -156,12 +167,12 @@ class InGameMenu:
             mime = 'image/png'
         return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
 
-    def _thumb(self, path, read):
+    def _thumb(self, path, read, shape=None):
         try:
             p = Path(path)
-            key = (path, p.stat().st_mtime)
+            key = (path, p.stat().st_mtime, shape)
             if key not in self._thumbs:
-                self._thumbs[key] = self._picture(read(path), 640)
+                self._thumbs[key] = self._picture(read(path), 640, shape)
             return self._thumbs[key]
         except OSError:
             return None
@@ -194,9 +205,11 @@ class InGameMenu:
 
     def _states(self, s):
         states = s.states()
+        ask = getattr(s, 'game_shape', None)
+        shape = ask() if ask and any(x['picture'] for x in states) else None
         with ThreadPoolExecutor(max_workers=4) as pool:
             shots = list(pool.map(
-                lambda x: self._thumb(x['picture'], s.read_picture) if x['picture'] else None, states))
+                lambda x: self._thumb(x['picture'], s.read_picture, shape) if x['picture'] else None, states))
         return {'success': True, 'states': [
             {k: x[k] for k in ('slot', 'time', 'before_loading', 'other_core')}
             | {'picture': shot} for x, shot in zip(states, shots)]}
@@ -239,7 +252,10 @@ class InGameMenu:
             self._set_resume(self._game['rom_id'], True)
         return {'success': s.quit(), 'saved': bool(save)}
 
-    async def open(self):
+    async def open(self, combo=False):
+        """`combo`: asked for with Select + Start, which can be turned off."""
+        if combo and not self._combo_on:
+            return {'success': False}
         return await self._run(self._open)
 
     async def running(self):
@@ -249,11 +265,11 @@ class InGameMenu:
         if s is None or ra is None:
             return {'running': False}
         try:
-            return {'running': await asyncio.to_thread(
+            return {'combo': self._combo_on, 'running': await asyncio.to_thread(
                 lambda: s.answers() or (s.port and ra.emulator_process_running()))}
         except Exception as e:
             logging.debug(f"in-game menu: {e}")
-            return {'running': True}
+            return {'combo': self._combo_on, 'running': True}
 
     async def states(self):
         return await self._run(self._states)

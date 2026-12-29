@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { applyAppImageUpdate, getPlayTime, setMostPlayedHome, checkForUpdate, clearRecentActivity, downloadUpdate, enablePlatform, refreshFromRomm, deleteOrphanGame, getAccountUsername, getCheckOnStartup, getConfig, getFetchBenchmark, getLibraryAutoUpdate, getLoggingEnabled, getOrphanGames, getPlatformSync, getPluginVersion, getRecentActivity, getResumeStateEnabled, getSaveStateOnQuit, setSaveStateOnQuit, getSteamAutoAdd, setSteamAutoAdd, getRetrodeckButtonEnabled, getSteamTileStatus, getUpdateChannel, getVirtualCollectionsVisible, getScreenshotMode, setScreenshotModeRpc, isDebugMode, logout, rebuildLibrary, setCheckOnStartup, setLibraryAutoUpdate, setResumeStateEnabled, setRetrodeckButtonEnabled, setSteamTile, setSyncIndicatorRpc, setUpdateChannel, setVirtualCollectionsVisibleRpc, timeColdFetch, updateLoggingEnabled, getSyncIndicator} from "../rpc";
+import { applyAppImageUpdate, getPlayTime, setMostPlayedHome, checkForUpdate, clearRecentActivity, downloadUpdate, enablePlatform, refreshFromRomm, deleteOrphanGame, getAccountUsername, getCheckOnStartup, getConfig, getFetchBenchmark, getLibraryAutoUpdate, getLoggingEnabled, getOrphanGames, getPlatformSync, getPluginVersion, getRecentActivity, getResumeStateEnabled, getSaveStateOnQuit, setSaveStateOnQuit, getInGameCombo, setInGameCombo, getSteamAutoAdd, setSteamAutoAdd, getRetrodeckButtonEnabled, getSteamTileStatus, getUpdateChannel, getVirtualCollectionsVisible, getScreenshotMode, setScreenshotModeRpc, isDebugMode, logout, rebuildLibrary, setCheckOnStartup, setLibraryAutoUpdate, setResumeStateEnabled, setRetrodeckButtonEnabled, setSteamTile, setSyncIndicatorRpc, setUpdateChannel, setVirtualCollectionsVisibleRpc, timeColdFetch, updateLoggingEnabled, getSyncIndicator} from "../rpc";
 import { cachedRegionOrder, loadRegionOrder } from "../regionOrder";
 import { LOCALES, detectedLocale, getLocaleSetting, t, tLanguage, tMsg } from "../i18n";
 import { EMOJI_FONT } from "../tiles";
 import { GameActionButton, spokenPct, UpdateActionBtn, V2Button, V2Segment, V2SettingsRow, V2SettingsSection, V2Switch, _gameLabel, V2CardRow, RSwitchTrack} from "../kit";
 import { V2, fmtAgo, fmtBytes, fmtPlayTime } from "../theme";
-import { FaGlobe, FaBell, FaLanguage, FaBookmark, FaBug, FaCameraRetro, FaCheck, FaCheckCircle, FaChevronDown, FaChevronLeft, FaChevronRight, FaClock, FaCloudUploadAlt, FaDownload, FaExternalLinkAlt, FaGithub, FaHistory, FaLayerGroup, FaMicrochip, FaPlay, FaRedo, FaRegWindowMaximize, FaStopwatch, FaSync, FaTimes, FaTimesCircle, FaTrash, FaUndo, FaWifi, FaExclamationTriangle, FaSave, FaUser} from "react-icons/fa";
+import { FaGlobe, FaBell, FaLanguage, FaBookmark, FaBug, FaCameraRetro, FaCheck, FaCheckCircle, FaChevronDown, FaChevronLeft, FaChevronRight, FaClock, FaCloudUploadAlt, FaDownload, FaExternalLinkAlt, FaGamepad, FaGithub, FaHistory, FaLayerGroup, FaMicrochip, FaPlay, FaRedo, FaRegWindowMaximize, FaStopwatch, FaSync, FaTimes, FaTimesCircle, FaTrash, FaUndo, FaWifi, FaExclamationTriangle, FaSave, FaUser} from "react-icons/fa";
 import { Focusable, Navigation, host } from "@ludo/host";
 import { toaster, notificationPrefs, saveNotificationPrefs, loadNotificationPrefs } from "../toast";
 import { useAutoFocus } from "../shell";
@@ -687,6 +687,13 @@ export function SettingsPage() {
       .then((v) => setSaveOnQuit(!!v))
       .catch(() => { /* leave the default */ });
   }, []);
+  // Gameplay: Select + Start opens the in-game menu, where the shell has one.
+  const [menuCombo, setMenuCombo] = useState<boolean>(true);
+  useEffect(() => {
+    getInGameCombo()
+      .then((v) => setMenuCombo(v !== false))
+      .catch(() => { /* leave the default */ });
+  }, []);
   // Saves: the live upload pill. No local mirror of the value — the pill's own
   // cached pref IS the state, and writing to it re-renders this row and the
   // pill together, so the switch and the thing it controls cannot disagree.
@@ -826,6 +833,15 @@ export function SettingsPage() {
       await setSaveStateOnQuit(enabled);
     } catch {
       setSaveOnQuit(!enabled);
+    }
+  };
+
+  const handleMenuComboToggle = async (enabled: boolean) => {
+    setMenuCombo(enabled);
+    try {
+      setMenuCombo((await setInGameCombo(enabled)) !== false);
+    } catch {
+      setMenuCombo(!enabled);
     }
   };
 
@@ -1390,6 +1406,16 @@ export function SettingsPage() {
             onClick={() => handleSaveOnQuitToggle(!saveOnQuit)}
             right={<V2Switch checked={saveOnQuit} />}
           />
+          {host.ingame && (
+            <V2CardRow
+              divider
+              icon={<FaGamepad size={16} />}
+              title={t('settings.ingameMenu')}
+              subtitle={t('settings.ingameMenuHint')}
+              onClick={() => handleMenuComboToggle(!menuCombo)}
+              right={<V2Switch checked={menuCombo} />}
+            />
+          )}
           <V2CardRow
             divider
             icon={<FaClock size={16} />}
