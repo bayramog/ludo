@@ -262,6 +262,8 @@ export const getResumeStateEnabled = callable<[], boolean>("get_resume_state_ena
 export const setResumeStateEnabled = callable<[boolean], boolean>("set_resume_state_enabled");
 export const getSaveStateOnQuit = callable<[], boolean>("get_save_state_on_quit");
 export const setSaveStateOnQuit = callable<[boolean], boolean>("set_save_state_on_quit");
+export const getInGameCombo = callable<[], boolean>("get_ingame_combo");
+export const setInGameCombo = callable<[boolean], boolean>("set_ingame_combo");
 export const getStateThumbnails = callable<[number[], (boolean)?], any>("get_state_thumbnails");
 // BIOS inventory: what RomM holds per platform vs. what's in RetroArch's system
 // dir. Distinct from get_bios_status, which reports background download progress.
@@ -334,8 +336,8 @@ export type InGameState = {
   slot: number; time: number; before_loading: boolean; other_core: boolean; picture: string | null;
 };
 type Done = { success: boolean };
-export const ingameOpen = callable<[], InGameInfo>("ingame_open");
-export const ingameRunning = callable<[], { running: boolean }>("ingame_running");
+export const ingameOpen = callable<[combo: boolean], InGameInfo>("ingame_open");
+export const ingameRunning = callable<[], { running: boolean; combo?: boolean }>("ingame_running");
 export const ingameStates = callable<[], { success: boolean; states?: InGameState[] }>("ingame_states");
 export const ingameSave = callable<[], Done & { time?: number }>("ingame_save");
 export const ingameLoad = callable<[number], Done>("ingame_load");

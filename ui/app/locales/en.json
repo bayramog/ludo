@@ -400,6 +400,8 @@
   "settings.resumeStatesHint": "Continue playing boots into the newest save state.",
   "settings.saveStateOnQuit": "Save a state when you quit",
   "settings.saveStateOnQuitHint": "Closing a game keeps where you left off, and Continue playing can pick it up.",
+  "settings.ingameMenu": "In-game menu",
+  "settings.ingameMenuHint": "Hold Select + Start while playing to pause, save or exit.",
   "settings.playTime": "Play time",
   "settings.playTimeTotal_one": "{{time}} across {{count}} game · synced with RomM",
   "settings.playTimeTotal_other": "{{time}} across {{count}} games · synced with RomM",

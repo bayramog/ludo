@@ -11738,6 +11738,8 @@ class RetroArchInterface(_SwitchAddOns):
     # Set by a shell that has the in-game menu (ingame.py), opened by holding
     # Select and Start.
     ingame_menu = False
+    # Off: those two buttons stay the emulator's and the game's.
+    ingame_combo = True
 
     # What launch_game started last: (emulator key, or '' for RetroArch, and
     # its pid, or None when Steam started it). None until the process is there.
@@ -11756,6 +11758,8 @@ class RetroArchInterface(_SwitchAddOns):
                  'notification_show_screenshot = "false"',
                  # 2 = off. The menu's picture would flash the game white.
                  'notification_show_screenshot_flash = "2"']
+        if not self.ingame_combo:
+            return lines
         value = self._retroarch_cfg_value
         if value('input_quit_gamepad_combo') == self.COMBO_START_SELECT:
             lines.append('input_quit_gamepad_combo = "0"')

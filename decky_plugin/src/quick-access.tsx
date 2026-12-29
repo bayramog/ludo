@@ -181,8 +181,13 @@ const _rowStyle = { display: 'flex', alignItems: 'center', gap: '8px', fontSize:
 // Another way to the in-game menu than holding Select and Start.
 function GameMenuRow() {
   const [running, setRunning] = useState(false);
+  const [combo, setCombo] = useState(true);
   useEffect(() => {
-    const look = async () => setRunning((await ingameRunning())?.running === true);
+    const look = async () => {
+      const r = await ingameRunning();
+      setRunning(r?.running === true);
+      setCombo(r?.combo !== false);
+    };
     void look().catch(() => { });
     return watchTopic('game', look, 2000, 5000);
   }, []);
@@ -191,7 +196,7 @@ function GameMenuRow() {
     <PanelSectionRow>
       <ButtonItem
         layout="below"
-        description="Or hold Select and Start in the game."
+        description={combo ? "Or hold Select and Start in the game." : undefined}
         onClick={() => { Navigation.CloseSideMenus(); setTimeout(() => { void openMenu(); }, 300); }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>

@@ -236,6 +236,58 @@ def test_a_frozen_game_is_let_go():
         game.kill()
 
 
+def test_gaming_modes_picture_shows_where_the_game_is():
+    """RetroArch's own is the game alone, and it may not fill the screen."""
+    import subprocess
+    from romm_sync_engine import ingame_standalone
+    ra, s, _ = setup()
+    s.screenshot_dir = s.states_dir / 'shots'
+    game = subprocess.Popen(['sleep', '30'])
+    state = lambda: Path(f'/proc/{game.pid}/stat').read_text().split()[2]
+    s._find_pid = lambda: game.pid
+    seen, answer = [], [b'whole screen']
+    kept = ingame.shutil.which, ingame_standalone.gamescope_picture
+
+    def picture(pids, timeout):
+        seen.append((pids, state()))
+        return answer[0]
+    ingame.shutil.which = lambda n: '/bin/gamescopectl' if n == 'gamescopectl' else None
+    ingame_standalone.gamescope_picture = picture
+    try:
+        assert s.screenshot() == b'whole screen'
+        assert seen == [([game.pid], 'T')], seen    # the moment the game goes on from
+        assert s.freeze() and state() == 'T' and 'SCREENSHOT' not in ra.log
+        answer[0] = None                            # none to be had: ask RetroArch
+        assert s.screenshot(timeout=0.2) is None
+        assert state() != 'T' and 'SCREENSHOT' in ra.log
+    finally:
+        ingame.shutil.which, ingame_standalone.gamescope_picture = kept
+        s.thaw()
+        game.kill()
+        game.wait()
+
+
+def test_the_games_shape_comes_from_its_own_picture():
+    import struct
+    _, s, _ = setup()
+    s.screenshot_dir = s.states_dir / 'shots'
+    send = s._send
+
+    def shoot(command):
+        send(command)
+        if command == 'SCREENSHOT':
+            (s.screenshot_dir / f'{s.stem}-1.png').write_bytes(
+                b'\x89PNG\r\n\x1a\n\0\0\0\rIHDR' + struct.pack('>II', 1440, 1080) + b'rest')
+    s._send = shoot
+    s._guard = object()                 # frozen: it would never answer
+    assert s.game_shape(timeout=0.1) is None
+    s._guard = None
+    assert s.game_shape() == 4 / 3
+    assert not list(s.screenshot_dir.iterdir())
+    s._send = None                      # and isn't asked for again
+    assert s.game_shape() == 4 / 3
+
+
 def test_restart_gets_past_the_confirmation():
     ra, s, _ = setup()
     ra.confirms, ra.position = True, 'level 3'

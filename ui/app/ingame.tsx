@@ -55,11 +55,11 @@ function watchForEnd() {
 }
 
 /** Open the menu over the running game, if there is one. */
-export async function openMenu() {
+export async function openMenu(combo = false) {
   if (_open) return;
   _open = true;
   let info: InGameInfo | null = null;
-  try { info = await ingameOpen(); } catch { /* no backend: leave the game be */ }
+  try { info = await ingameOpen(combo); } catch { /* no backend: leave the game be */ }
   if (!info?.success) { _open = false; return; }
   beforeMenu.forEach((f) => f());
   _stopWatch?.();
@@ -95,7 +95,7 @@ export async function openMenu() {
 
 /** Start listening for the combination. Returns stop. */
 export function startInGameMenu(): () => void {
-  const off = host.ingame?.onCombo(() => { void openMenu(); });
+  const off = host.ingame?.onCombo(() => { void openMenu(true); });
   return () => { off?.(); _stopWatch?.(); _stopWatch = null; };
 }
 
@@ -315,8 +315,9 @@ function InGameMenu({ info, closeModal }: { info: InGameInfo; closeModal?: () =>
     }
     busy.current = true;
     // The chosen picture grows into the game's place while the state loads.
-    const a = inPage(el?.querySelector('img')?.getBoundingClientRect());
-    const b = pictureBox();
+    const im = el?.querySelector('img');
+    const a = inPage(im?.getBoundingClientRect());
+    const b = gameBox(im);
     if (a && b && s.picture && !calm()) setFly({ img: s.picture, from: a, to: b });
     setUp(false);
     let ok = false;
@@ -336,12 +337,16 @@ function InGameMenu({ info, closeModal }: { info: InGameInfo; closeModal?: () =>
     return r && { left: r.left / z, top: r.top / z, width: r.width / z, height: r.height / z };
   }
 
-  // Where the paused picture is drawn: object-fit leaves bars around it.
-  function pictureBox() {
+  // Where the game is in the paused picture, which object-fit leaves bars
+  // around and may have bars of its own: a state's picture is the game alone.
+  function gameBox(state?: HTMLImageElement | null) {
     const im = picture.current, r = inPage(root.current?.getBoundingClientRect());
-    if (!im?.naturalWidth || !r) return null;
-    const k = Math.min(r.width / im.naturalWidth, r.height / im.naturalHeight);
-    const width = im.naturalWidth * k, height = im.naturalHeight * k;
+    if (!im?.naturalWidth || !state?.naturalWidth || !r) return null;
+    let { width, height } = r;
+    for (const { naturalWidth: w, naturalHeight: h } of [im, state]) {
+      const k = Math.min(width / w, height / h);
+      width = w * k; height = h * k;
+    }
     return { left: (r.width - width) / 2, top: (r.height - height) / 2, width, height };
   }
 
