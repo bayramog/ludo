@@ -163,6 +163,15 @@ class Folders(Base):
         self.after([root / ps4.TITLE, root / f'{ps4.TITLE}.ludo-old', core / ps4.TITLE],
                    [root / 'CUSA99999', core / 'CUSA99999'], (2, []))
 
+    def test_ps4_from_its_launcher(self):
+        ps4.game(self.home / 'roms/ps4/G')
+        self.have('ps4', self.home / 'roms/ps4/G')
+        root = self.home / '.local/share/shadPS4/home/1000/savedata'
+        for name in (ps4.TITLE, 'CUSA99999'):
+            ps4.save(root / name, ps4.WORLD)
+        with patch.object(sync_core, 'find_standalone_executable', return_value='/v/Shadps4-sdl.AppImage'):
+            self.after([root / ps4.TITLE], [root / 'CUSA99999'])
+
     def test_xbox_360(self):
         self.have('xbox360', write(self.home / 'roms/A.iso'), '4541086A')
         content = self.home / '.local/share/Xenia/content/E03000000B00CAFE'

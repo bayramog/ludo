@@ -12,7 +12,8 @@ file in the folder was written by the game, and stays with it.
 
 A DLC can go in another folder: one of its own, or that of the disc version,
 which may be installed too. Those files are added to what is there, and a
-record per game, its extras, says which they are.
+record per game, its extras, says which they are. A package of licences is one
+too: it goes with the user's other licences.
 """
 import contextlib
 import hashlib
@@ -26,7 +27,7 @@ import tempfile
 from pathlib import Path
 
 from . import emulator_build, paths, ps3_games, ps3_link, rpcs3_common, rpcs3_standalone
-from .ps3_packages import DAMAGED, LICENCES, PackageError, opened, read_package
+from .ps3_packages import DAMAGED, EXDATA, LICENCES, PackageError, opened, read_package
 
 log = logging.getLogger(__name__)
 
@@ -94,6 +95,18 @@ def _all_extras(records, drive, but=''):
             for owner in [p.name[:-len('.extras.json')]] if owner != but]
 
 
+def _at(drive, folder):
+    """Where the extras of ``folder`` are in ``drive``."""
+    return _exdata(drive) if folder == EXDATA else Path(drive) / 'game' / folder
+
+
+def _unpacked_licences(staged, packages):
+    """The licences that came out of a package, not those laid beside one."""
+    beside = {_licence_name(p) for p in packages if p.licence}
+    return {p.name for p in ps3_link.children(_exdata(staged), Path.is_file)
+            if p.name.lower().endswith(LICENCES) and p.name not in beside}
+
+
 def _claimed(records, drive, folder, but=''):
     """The files in ``folder`` that are some title's extras."""
     return {f for _owner, e in _all_extras(records, drive, but)
@@ -123,34 +136,39 @@ def _put_extras(records, drive, title_id, staged, packages):
     for p in packages:
         by_folder.setdefault(p.home(title_id), []).append(p.content_id)
     now, moves = {'folders': {}, 'licences': []}, []
+    if packages:
+        now['licences'] = _place_licences(records, drive, staged, before, packages)
+    in_exdata = _licences(records, drive, but=_extras_path(records, drive, title_id))
     for name, ids in by_folder.items():
-        src, dst = staged / 'game' / name, drive / 'game' / name
+        src, dst = _at(staged, name), _at(drive, name)
         mine = set(before['folders'].get(name, {}).get('files', []))
         others = (set(manifest(records, drive, name).get('files', []))
-                  | _claimed(records, drive, name, but=title_id))
+                  | _claimed(records, drive, name, but=title_id)
+                  | (in_exdata if name == EXDATA else set()))
+        brought = (_unpacked_licences(staged, packages) - set(now['licences'])
+                   if name == EXDATA else _files(src))
         files = []
-        for rel in sorted(_files(src)):
+        for rel in sorted(brought):
             there = os.path.lexists(dst / rel)
             if not there or rel in mine and rel not in others:
                 moves.append((src / rel, dst / rel))
             if not there or rel in mine or rel in others:
                 files.append(rel)
         now['folders'][name] = {'files': files, 'dlc': ids}
-    if packages:
-        now['licences'] = _place_licences(records, drive, staged, before, packages)
     # Both until it is done, so what a cut short one leaves is known as Ludo's.
     _write_extras(records, drive, title_id, _with(before, now))
     for src, dst in moves:
         dst.parent.mkdir(parents=True, exist_ok=True)
         os.replace(src, dst)
     for name, part in before['folders'].items():
-        folder = drive / 'game' / name
+        folder = _at(drive, name)
         keep = {*now['folders'].get(name, {}).get('files', []),
                 *manifest(records, drive, name).get('files', []),
-                *_claimed(records, drive, name, but=title_id)}
+                *_claimed(records, drive, name, but=title_id),
+                *((in_exdata | set(now['licences'])) if name == EXDATA else ())}
         _take_out(folder, set(part['files']) - keep)
-    others = _licences(records, drive, but=_extras_path(records, drive, title_id))
-    for name in set(before['licences']) - set(now['licences']) - others:
+    unpacked = set(now['folders'].get(EXDATA, {}).get('files', []))
+    for name in set(before['licences']) - set(now['licences']) - in_exdata - unpacked:
         (_exdata(drive) / name).unlink(missing_ok=True)
     _write_extras(records, drive, title_id, now)
 
@@ -185,7 +203,11 @@ def moved(records, title_id, old, new, won=None):
 
     ``won``: None when only ``old`` had the title. Else the two folders were
     made one, and it says whether ``old``'s version was the newer.
+    An empty ``title_id`` stands for the licences, of every title.
     """
+    if not title_id:
+        _move_extras(records, EXDATA, old, new, True)
+        return
     _move_extras(records, title_id, old, new, won)
     theirs, mine = manifest(records, old, title_id), manifest(records, new, title_id)
     if won is None:
@@ -215,7 +237,7 @@ def installed(records, drive, title_id):
     """
     folder = Path(drive) / 'game' / title_id
     elsewhere = [i for name, part in extras(records, drive, title_id)['folders'].items()
-                 if (Path(drive) / 'game' / name).is_dir() for i in part['dlc']]
+                 if _at(drive, name).is_dir() for i in part['dlc']]
     if not folder.is_dir():
         return ({'version': '', 'update': '', 'dlc': elsewhere, 'managed': True}
                 if elsewhere else None)
@@ -282,7 +304,7 @@ def _set_out(packages, folder, tmp):
             except OSError:     # a disk without links (exFAT)
                 shutil.copyfile(p.path, target)
         if p.licence:
-            rap = folder / f'{p.content_id}{Path(p.licence).suffix.lower()}'
+            rap = folder / _licence_name(p)
             if p.member:
                 by_archive.setdefault(p.path, []).append((rap, p.licence))
             else:
@@ -407,7 +429,9 @@ def install(exe, drive, title_id, packages, records, *, replace_foreign=False,
     def same_extras():
         known = extras(records, drive, title_id)
         return ({p.content_id for p in extra} == set(_extra_ids(known))
-                and all((drive / 'game' / name).is_dir() for name in known['folders']))
+                and all(_at(drive, name).is_dir() for name in known['folders'])
+                and all((_exdata(drive) / f).is_file()
+                        for f in known['folders'].get(EXDATA, {}).get('files', [])))
 
     def parts():
         """(is the title's own folder to be made anew, are its extras?) Both
@@ -446,7 +470,9 @@ def install(exe, drive, title_id, packages, records, *, replace_foreign=False,
                 # writing in the one it was given.
                 staged = _run_rpcs3(exe, packages, Path(tempfile.mkdtemp(dir=work)), run, env)
             for p in extra if do_extras else ():
-                if not (staged / 'game' / p.home(title_id)).is_dir():
+                name = p.home(title_id)
+                if not (_unpacked_licences(staged, packages) if name == EXDATA
+                        else _at(staged, name).is_dir()):
                     raise PackageError('failed', f'RPCS3 could not install {p.file_name}.',
                                        file_name=p.file_name)
             if not (main and do_main):
@@ -539,12 +565,19 @@ def _licences(records, drive, but=None):
     for path in _manifest_path(records, drive, 'x').parent.glob('*.json'):
         with contextlib.suppress(OSError, ValueError, AttributeError):
             if path != but:
-                out |= set(json.loads(path.read_text(encoding='utf-8')).get('licences', []))
+                data = json.loads(path.read_text(encoding='utf-8'))
+                out |= {*data.get('licences', []),
+                        *data.get('folders', {}).get(EXDATA, {}).get('files', [])}
     return out
 
 
 def _exdata(drive):
     return Path(drive) / 'home' / ps3_games.USER / 'exdata'
+
+
+def _licence_name(package):
+    """The name RPCS3 looks for a package's licence under."""
+    return f'{package.content_id}{Path(package.licence).suffix.lower()}'
 
 
 def _licence_here(drive, package):

@@ -277,6 +277,17 @@ def test_a_download_is_installed_whole_and_goes_with_the_game(ps3):
     assert in_drive(ps3) == {'written': 'by the game'} and save.read_bytes() == b'mine'
 
 
+def test_a_licence_package_is_installed_with_the_download(ps3):
+    """A full game unlock has a DRM type that asks for a licence, and is one."""
+    name = f'EP9001-{T}_00-UNLOCKKEY0000000.edat'
+    packages.write(ps3.game / 'dlc/Full.pkg', packages.pkg('FULL', {name: 'k'}, content=11, drm=2))
+    assert ps3._ps3_add_ons.install_downloaded(ROM, ps3.game) == ''
+    assert (ps3.drive / 'home/00000001/exdata' / name).is_file()
+    assert [(d['no_licence'], d['enabled']) for d in state(ps3)['dlc']] == [(False, True)]
+    ps3._ps3_add_ons.forget(ps3.entry)
+    assert not (ps3.drive / 'home/00000001/exdata' / name).exists()
+
+
 def test_an_empty_drive_is_linked_before_anything_goes_in_it(ps3, tmp_path):
     """Or the user is asked which of two drives to keep, for no reason."""
     core = tmp_path / 'core/dev_hdd0'

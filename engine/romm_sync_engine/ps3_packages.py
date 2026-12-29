@@ -23,6 +23,8 @@ ARCHIVES = ('.zip', '.7z')
 LICENCES = ('.rap', '.edat')
 SUFFIXES = ('.pkg', *LICENCES, *ARCHIVES)
 _RAP_SIZE = 16
+# Where a licence package goes. The '/' keeps it apart from any game folder.
+EXDATA = 'home/exdata'
 # A disc's own folders, and an installed title's. Some games carry packages of
 # their own there (Gran Turismo 5's INSDIR/DATA000.PKG), which are not add-ons.
 _NOT_ADD_ONS = re.compile(r'PS3_[A-Z0-9]+|USRDIR|INSDIR|TROPDIR|LICDIR', re.I)
@@ -46,13 +48,13 @@ class Package:
     member: str             # its name in that archive, or ''
     content_id: str
     title_id: str
-    kind: str               # 'update', 'dlc' or 'game'
+    kind: str               # 'update', 'dlc', 'game', or 'licence' for a package of licences
     version: str            # what an update makes of the game: '02.17'
     needs: str              # the version an update goes over, or ''
     size: int
     licensed: bool          # does it run only with a licence (.rap, .edat)?
     licence: str = ''       # that file, or its name in the archive
-    folder: str = ''        # what RPCS3 installs it in, below game/
+    folder: str = ''        # what RPCS3 installs it in, below game/, or EXDATA
 
     def home(self, title_id):
         """The folder it goes in, as a package of ``title_id``. A DLC can have
@@ -97,15 +99,20 @@ def parse_header(head, size, path, member=''):
         raise PackageError('invalid', f'{name} is not a PS3 package.')
     number = lambda key: int.from_bytes(meta.get(key, b'')[:4], 'big')  # noqa: E731
     patch = bool(number(3) & 0x10)
+    # A full game unlock, say: it holds the licences themselves, so it needs none.
+    licences = number(2) == 0x0B
     folder = meta.get(10, b'')[8:].split(b'\0')[0].decode('ascii', 'replace') or title_id
-    if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', folder):
+    if licences:
+        folder, patch = EXDATA, False
+    elif not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', folder):
         raise PackageError('invalid', f'{name} is not a PS3 package.')
     return Package(
         path=Path(path), member=member, content_id=content_id, title_id=title_id,
-        kind='update' if patch else 'game' if number(2) == 5 else 'dlc',
+        kind=('licence' if licences else 'update' if patch
+              else 'game' if number(2) == 5 else 'dlc'),
         version=_bcd_version(meta.get(8, b'')[6:8]) if patch else '',
         needs=_bcd_version(meta.get(11, b'')) if patch else '',
-        size=size, licensed=number(1) in (1, 2), folder=folder)
+        size=size, licensed=number(1) in (1, 2) and not licences, folder=folder)
 
 
 def read_package(path):
@@ -123,11 +130,12 @@ def _pair(packages, licences, shared=False):
             if n.lower().endswith('.edat') and size
             or n.lower().endswith('.rap') and size == _RAP_SIZE]
     stem = lambda n: Path(n).stem.lower()       # noqa: E731
+    needing = [p for p in packages if p.kind != 'licence']
     out = []
     for p in packages:
         own = next((n for n in good
                     if stem(n) in (Path(p.file_name).stem.lower(), p.content_id.lower())), '')
-        if not own and not shared and len(good) == len(packages) == 1:
+        if not own and not shared and len(good) == 1 and needing == [p]:
             own = good[0]
         out.append(replace(p, licence=own))
     return out

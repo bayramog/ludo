@@ -1404,9 +1404,10 @@ STANDALONE_EMULATORS = {
         'name': 'shadPS4',
         'platforms': ('ps4', 'playstation 4', 'playstation-4', 'playstation4', 'playstation_4'),
         'flatpak_id': shadps4.APP_ID,
-        # The flatpak only: another build's save folder depends on where it
-        # was started from.
+        # Else the one picked in its launcher, the AppImage people find: that
+        # is no emulator itself.
         'binaries': (),
+        'bundled': shadps4.from_launcher,
         'args': ('--fullscreen', 'true', '-g', '{rom}'),
         'resolve_rom': 'ps4',
         # It logs without end.
@@ -1669,7 +1670,8 @@ def find_standalone_builds(key, spec, settings=None):
 
     bundled = spec['bundled']() if 'bundled' in spec else None
     if bundled:
-        add(*bundled, 'flatpak')
+        add(*bundled, 'appimage' if bundled[0].lower().endswith('.appimage') else
+            'path' if bundled[0].startswith('/') else 'flatpak')
 
     # Mark what an unconfigured Ludo would pick, so the UI can label the
     # automatic choice with the build it actually resolves to rather than
@@ -10761,6 +10763,8 @@ class RetroArchInterface(_SwitchAddOns):
                 # "user" where it starts would become its save folder.
                 grants += ['--command=shadps4', '--cwd=/app']
             return ['flatpak', 'run', *grants, executable.split(':', 1)[1]] + args
+        if key == shadps4.KEY:
+            return [*shadps4.start_in(executable), executable] + args
         return [executable] + args
 
     @staticmethod

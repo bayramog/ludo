@@ -125,7 +125,7 @@ def classify_comm(comm):
     if name in ('xemu', 'vita3k'):
         return name
     # Its main thread calls itself "shadPS4:Main". Not its launcher window.
-    if name.startswith('shadps4') and not name.startswith('shadps4qt'):
+    if name.startswith('shadps4') and not name.startswith(('shadps4qt', 'shadps4-qt')):
         return 'shadps4'
     # pcsx2-qt, or its AppImage's runtime ("pcsx2-Qt.AppIm", the file name
     # cut to 15 characters). ARMSX2 is its ARM fork, and shares its saves.
