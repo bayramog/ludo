@@ -271,3 +271,58 @@ test("the paused picture is as large as the game was on the screen", { skip: SKI
     assert.deepEqual([b.w, b.h], [b.W, b.H]);
   }
 });
+
+test("the menu's blur comes and goes with its fade, not all at once", { skip: SKIP }, async () => {
+  const ok = { success: true };
+  // Thin stripes: a blur of any strength shows in how much they still differ.
+  const stripes = "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="800"><defs><pattern id="p" width="8" height="8" patternUnits="userSpaceOnUse"><rect width="8" height="8" fill="#fff"/><rect width="8" height="4" fill="#000"/></pattern></defs><rect width="1280" height="800" fill="url(#p)"/></svg>');
+  await withPage({
+    ingame_open: { ...ok, rom_id: 1, name: "Home Alone", platform: "SNES", picture: stripes, last_saved: null, can_save: true, can_restart: true, synced: true, port: 55355, discs: [], disc: 0 },
+    ingame_states: { ...ok, states: [] }, ingame_running: { running: true }, ingame_pause: ok, ingame_resume: ok,
+  }, () => {
+    let combo;
+    window.__combo = () => combo();
+    window.__rommDesktop = { ingame: {
+      onCombo: (cb) => { combo = cb; return () => {}; }, onTick: () => () => {},
+      show: () => window.dispatchEvent(new Event("focus")), hide() {}, back() {},
+    } };
+  }, async (page) => {
+    await page.evaluate(() => window.__combo());
+    await page.locator('[data-ig="continue"]').waitFor({ timeout: 5000 });
+    await page.waitForTimeout(1200);
+    // The menu coming up, stopped at this part of the way.
+    const at = async (part) => {
+      await page.evaluate(() => {
+        for (const a of window.__held ?? []) a.finish();
+        document.querySelector(".ig-root").classList.remove("ig-shown");
+      });
+      await page.waitForTimeout(300);
+      if (part) await page.evaluate((part) => {
+        document.querySelector(".ig-root").classList.add("ig-shown");
+        window.__held = document.getAnimations().filter((a) => a.effect.target?.closest?.(".ig-back"));
+        for (const a of window.__held) { a.pause(); a.currentTime = a.effect.getComputedTiming().endTime * part - 0.01; }
+      }, part);
+    };
+    // Contrast between neighbouring stripes, left of everything and where only
+    // the blur itself is at work, not the blurred copy lower down.
+    const contrast = async (name) => {
+      await page.waitForTimeout(150);
+      const png = await page.screenshot({ clip: { x: 4, y: 470, width: 40, height: 16 } });
+      if (process.env.LUDO_SHOTS) await page.screenshot({ path: `${process.env.LUDO_SHOTS}/${name}.png` });
+      return page.evaluate(async (src) => {
+        const img = await createImageBitmap(await (await fetch(src)).blob());
+        const c = new OffscreenCanvas(img.width, img.height).getContext("2d");
+        c.drawImage(img, 0, 0);
+        const v = [...Array(img.height)].map((_, y) => c.getImageData(20, y, 1, 1).data[0]);
+        return Math.max(...v) - Math.min(...v);
+      }, `data:image/png;base64,${png.toString("base64")}`);
+    };
+    const seen = [];
+    for (const part of [0, 0.25, 0.5, 0.75, 0.95, 1]) { await at(part); seen.push(await contrast(part)); }
+    if (process.env.LUDO_SHOTS) console.log(seen);
+    const [none, , half, , nearly, full] = seen;
+    assert.ok(none > 200 && full < none * 0.2, `sharp without the menu, blurred with it: ${seen}`);
+    assert.ok(half > none * 0.1 && half < none * 0.9, `some blur halfway: ${seen}`);
+    assert.ok(nearly < full + none * 0.1, `no jump at the end: ${seen}`);
+  });
+});

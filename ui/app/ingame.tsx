@@ -534,10 +534,10 @@ function Backdrop({ picture, bare, deep }: { picture: string | null; bare: boole
   return (
     <div className={`ig-back${deep ? ' ig-deep' : ''}`}>
       {[[2, 0], [5, 5], [10, 10]].map(([px, at]) => (
-        <div key={px} className="ig-fill" style={{ backdropFilter: `blur(${px}px)`, WebkitBackdropFilter: `blur(${px}px)`, ...mask(from + at, from + at + 8) } as any} />
+        <div key={px} className="ig-fill ig-blur" style={{ backdropFilter: `blur(${px}px)`, WebkitBackdropFilter: `blur(${px}px)`, ...mask(from + at, from + at + 8) } as any} />
       ))}
       {picture && (
-        <div className="ig-fill" style={{ overflow: 'hidden', ...mask(deep ? 20 : 54, deep ? 48 : 76) }}>
+        <div className="ig-fill ig-blur" style={{ overflow: 'hidden', ...mask(deep ? 20 : 54, deep ? 48 : 76) }}>
           <img src={picture} alt="" style={{ position: 'absolute', inset: '-60px', width: 'calc(100% + 120px)', height: 'calc(100% + 120px)', objectFit: 'fill', filter: 'blur(30px)' }} />
         </div>
       )}
@@ -572,8 +572,14 @@ body.ig-up.ig-legend .desk-legend { opacity: 1; transition: opacity 0.3s ease-ou
 .ig-game { position: absolute; inset: 0; margin: auto; width: 100%; height: 100%; max-width: 100%; max-height: 100%; object-fit: contain; }
 /* No picture to be had: the game's cover, blurred, in its place. */
 .ig-art { position: absolute; inset: -60px; filter: blur(34px) brightness(0.6); } .ig-art > *, .ig-art img { width: 100% !important; height: 100% !important; object-fit: cover !important; }
-.ig-back { position: absolute; inset: 0; opacity: 0; transition: opacity 0.16s ease-in; }
-.ig-shown .ig-back:not(.ig-deep), .ig-shown.ig-sec-load .ig-deep { opacity: 1; transition: opacity 0.3s ease-out; }
+.ig-back { position: absolute; inset: 0; }
+/* Each layer fades, not the box around them: inside a box that is partly clear
+   there is nothing to blur, and the blur would come all at once at the end. */
+.ig-back > * { opacity: 0; transition: opacity 0.16s ease-in; }
+.ig-shown .ig-back:not(.ig-deep) > *, .ig-shown.ig-sec-load .ig-deep > * { opacity: 1; transition: opacity 0.3s ease-out; }
+/* The blurs lie over each other and add up, so each starts slowly and leaves fast. */
+.ig-back > .ig-blur { transition-timing-function: ease-out; }
+.ig-shown .ig-back:not(.ig-deep) > .ig-blur, .ig-shown.ig-sec-load .ig-deep > .ig-blur { transition: opacity 0.34s ease-in; }
 .ig-ui { position: absolute; left: 70px; right: 70px; bottom: calc(var(--desk-legend-h, 40px) + 36px); visibility: hidden; transition: visibility 0s 0.16s; }
 .ig-shown .ig-ui { visibility: visible; transition-delay: 0s; }
 .ig-in { opacity: 0; transform: translateY(26px); transition: opacity 0.14s ease-in, transform 0.16s ease-in; }

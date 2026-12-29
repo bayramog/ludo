@@ -26,6 +26,7 @@ from .process_lock import ProcessLock
 from .owned_tasks import OwnedTasks
 from .save_channels import snapshots_supported
 from . import events as _events
+from . import kde_fullscreen
 from . import proc_watch
 from .flatpak_updates import progress_in
 from .i18n_msg import Msg, msg_fields
@@ -12205,11 +12206,14 @@ class RetroArchInterface(_SwitchAddOns):
             quiet = ((standalone_spec((standalone or {}).get('key')) or {}).get('quiet')
                      or shadps4.endless_log(cmd))
             output = subprocess.DEVNULL if quiet else subprocess.PIPE
+            env = self._host_subprocess_env()
+            if '-L' in cmd and '-f' in cmd:
+                kde_fullscreen.watch(env)
             result = subprocess.Popen(cmd,
                                     stdout=output,
                                     stderr=output,
                                     text=True,
-                                    env=self._host_subprocess_env())
+                                    env=env)
             proc_watch.expect_launch(result.pid)
             self.launched_emulator = ((standalone or {}).get('key') or '', result.pid)
 
