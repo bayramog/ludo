@@ -207,7 +207,7 @@ class GameCube(Device):
                 'flat': self.saves}[self.mode]
         if self.mode == 'content':
             base = self.saves / (self.m._content_dir_for_game(self.game)
-                                 or sync_core.platform_folder_name(self.slug))
+                                 or self.rom.parent.name)
         return base / 'User' / 'GC' / 'USA' / 'Card A'
 
     @staticmethod
@@ -229,7 +229,7 @@ class Psp(Device):
         base = {'core': self.saves / 'PPSSPP', 'flat': self.saves}.get(self.mode)
         if self.mode == 'content':
             base = self.saves / (self.m._content_dir_for_game(self.game)
-                                 or sync_core.platform_folder_name(self.slug))
+                                 or self.rom.parent.name)
         return base / 'PSP' / 'SAVEDATA'
 
     @staticmethod
@@ -257,7 +257,7 @@ class N3ds(Device):
         base = {'core': self.saves / 'Citra', 'flat': self.saves}.get(self.mode)
         if self.mode == 'content':
             base = self.saves / (self.m._content_dir_for_game(self.game)
-                                 or sync_core.platform_folder_name(self.slug))
+                                 or self.rom.parent.name)
         return base / 'Citra' / 'sdmc' / 'Nintendo 3DS' / ('0' * 32) / ('0' * 32)
 
     @classmethod

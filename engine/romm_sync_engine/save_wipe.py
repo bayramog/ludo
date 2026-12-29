@@ -39,7 +39,8 @@ def busy(sync):
         ('shadPS4', shadps4.is_running),
         ('PPSSPP', sync._ppsspp_standalone_running),
     )
-    return next((name for name, up in checks if up()), '') or sync._pcsx2_running()
+    return next((name for name, up in checks if up()), '') or (
+        sync._pcsx2_running() or sync._dolphin_running())
 
 
 def wipe(sync):

@@ -528,10 +528,12 @@ def test_play_watch():
     emulator_saves.cemu_is_running = lambda: True
     try:
         m.start_play_watch()
-        time.sleep(2.5)
+        until = time.monotonic() + 15       # a busy machine takes longer to look
+        while len(seen) < 2 and time.monotonic() < until:
+            time.sleep(0.05)
         check('observes while the monitor is silent', len(seen) >= 2 and all(seen), True)
         m._monitor_beat = time.time() + 60
-        time.sleep(0.2)
+        time.sleep(1)       # a look already under way
         n = len(seen)
         time.sleep(2.2)
         check('stands aside while the monitor runs', len(seen), n)

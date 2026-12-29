@@ -210,6 +210,10 @@ def _is_zip(data):
 class GciUnit(_PackedUnit):
     """A GameCube game's .gci files, from the Dolphin core's card folder."""
 
+    def busy(self):
+        # Standalone Dolphin plays from this folder too.
+        return self.m._dolphin_saves_in_use() or None
+
     def _shape(self, data):
         return 'MULTI' if _is_zip(data) else 'SINGLE'
 
@@ -416,6 +420,10 @@ class _FolderUnit(_PackedUnit):
 
 class WiiUnit(_FolderUnit):
     """A Wii title's data folder, from the Dolphin core."""
+
+    def busy(self):
+        # Standalone Dolphin plays from this folder too.
+        return self.m._dolphin_saves_in_use() or None
 
     kind = 'wii'
     _CODE = re.compile(r'[0-9a-f]{8}$')

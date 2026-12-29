@@ -32,7 +32,8 @@ from .i18n_msg import Msg, msg_fields
 from .emulator_config.language import EmulatorLanguage
 from .updates import GITHUB_ANSWER_LASTS, ROOM, CheckFailed, UpdateFailed, failure, https_only
 from . import bios_sync, core_system_files, core_updates, download_steps, libretro_systems
-from . import (cemu_saves, eden_config, emulator_saves, folder_saves, gamecube_saves,
+from . import (cemu_saves, dolphin_standalone, eden_config, emulator_saves, folder_saves,
+               gamecube_saves,
                pcsx2_standalone, play_sessions, ps2_memcard, save_channels,
                save_convert, switch_content,
                ps3_games, ps3_install, ps3_link, unit_channels, retrodeck_cemu, retrodeck_rpcs3,
@@ -1419,7 +1420,8 @@ STANDALONE_EMULATORS = {
 # user pins one in the core picker ([CoreOverrides] holds its 'standalone:<key>'
 # value), and without that the platform stays on RetroArch. Same spec shape as
 # above, so detection and the build picker work unchanged.
-OPTIONAL_STANDALONE_EMULATORS = {**pcsx2_standalone.specs(), **rpcs3_standalone.specs()}
+OPTIONAL_STANDALONE_EMULATORS = {**pcsx2_standalone.specs(), **rpcs3_standalone.specs(),
+                                 **dolphin_standalone.specs()}
 
 
 # The standalone emulators Ludo offers to install, by the console the UI names.
@@ -1429,6 +1431,7 @@ INSTALLABLE_STANDALONES = {
     'rpcs3': 'PlayStation 3',
     shadps4.KEY: 'PlayStation 4',
     'cemu': 'Wii U',
+    dolphin_standalone.KEY: 'GameCube / Wii',
 }
 
 
@@ -10632,6 +10635,7 @@ class RetroArchInterface(_SwitchAddOns):
         for optional, table in ((False, STANDALONE_EMULATORS),
                                 (True, OPTIONAL_STANDALONE_EMULATORS)):
             for key, spec in table.items():
+                platforms = list(spec['platforms'])
                 try:
                     exe = find_standalone_executable(key, spec, self.settings)
                 except Exception:
@@ -10640,6 +10644,11 @@ class RetroArchInterface(_SwitchAddOns):
                     active = ((self._optional_standalone_pinned(key)
                                and standalone_usable(spec, exe))
                               or key == self._only_standalone(spec['platforms'][0])[0])
+                    if active and 'consoles' in spec:   # each one pinned by itself
+                        platforms = [t for slugs, tokens in spec['consoles'].values()
+                                     if self._pinned_standalone_status(
+                                         slugs[0], slugs[0]).get('key') == key for t in tokens]
+                        active = bool(platforms)
                 else:
                     active = key not in switch_emulators.KEYS or key == switch_key
                     if (key in _CORE_BESIDE_STANDALONE and not self.standalone_emulator_status(
@@ -10647,7 +10656,7 @@ class RetroArchInterface(_SwitchAddOns):
                         active = False      # its platform runs on the core
                 out.append({'key': key, 'name': spec['name'],
                             'installed': bool(exe), 'executable': exe,
-                            'platforms': list(spec['platforms']) if active else [],
+                            'platforms': platforms if active else [],
                             'optional': optional, 'active': active,
                             # The console it is for when Ludo can install it.
                             'installable': ('' if exe or self._cannot_install_standalone(key)
@@ -10870,6 +10879,66 @@ class RetroArchInterface(_SwitchAddOns):
         grants = [(Path(disc).parent, 'ro'), *grants]
         return pcsx2_standalone.command(executable, disc, gamecfg, grants)
 
+    def _dolphin_user_dir(self, disc):
+        """The Dolphin core's "User" folder for this game: where RetroArch hands
+        the core its saves, as it sorts them. None without a save folder."""
+        saves = ((getattr(self, 'save_dirs', None) or {}).get('saves')
+                 or self._standalone_saves_dir())
+        if not saves:
+            return None
+        folder = {'core': 'dolphin-emu', 'content': Path(disc).parent.name}.get(
+            self.get_save_subdir_mode('saves'), '')
+        # Dolphin's flatpak sees the real folder, not a link to it.
+        return Path(os.path.realpath(Path(saves) / folder / 'User'))
+
+    def build_dolphin_launch_command(self, rom_path, executable,
+                                     platform_name=None, platform_slug=None):
+        """argv for standalone Dolphin, on the save folder its core uses.
+
+        None when it can't be: the disc doesn't say which game it is, or there
+        is no folder. Dolphin would then save to its own, which nothing syncs,
+        so the caller runs the game on the core instead.
+        """
+        dolphin = dolphin_standalone
+        try:
+            disc = Path(os.path.abspath(dolphin.disc_to_boot(rom_path)))
+            user = self._dolphin_user_dir(disc)
+            # Dolphin cuts a setting's value at a second "=".
+            if user is None or '=' in str(user):
+                logging.warning(f"Dolphin: can't use the save folder {user}; using the core")
+                return None
+            console = dolphin.console(platform_name, platform_slug)
+            source = disc
+            if disc.suffix.lower() == '.m3u':
+                source = pcsx2_standalone.disc_to_boot(disc)
+            found = title_ids.identify(source, platform=console) or {}
+            record = cache_dir() / 'dolphin' / 'brought.json'
+            if console == dolphin.GAMECUBE:
+                code = dolphin.card_code(found.get('save_id'))
+                if not code:
+                    logging.warning(f"Dolphin: {source.name} doesn't say which game it is; "
+                                    "using the core")
+                    return None
+                brought = dolphin.bring_card(executable, user, code, record)
+                folder = gamecube_saves.card_dir(user, code)
+                settings = {'Core.SlotA': dolphin.CARD_FOLDER,
+                            'Core.GCIFolderAPathOverride': folder}
+            else:
+                title = dolphin.wii_title(found.get('save_id'))
+                brought = dolphin.bring_wii(executable, user, title, record) if title else []
+                folder = user / 'Wii'
+                settings = {'General.NANDRootPath': folder}
+            folder.mkdir(parents=True, exist_ok=True)
+        except Exception as e:
+            logging.warning(f"Dolphin: could not prepare its save folder: {e}; using the core")
+            return None
+        if brought:
+            logging.info(f"Dolphin: copied its own save of this game: {', '.join(brought)}")
+        logging.info(f"Dolphin: saves in {folder}")
+        self._dolphin_saves = (folder / 'title' if console == dolphin.WII else folder)
+        return dolphin.command(executable, disc, settings,
+                               [(disc.parent, 'ro'), (folder, 'rw')])
+
     # How long a launch waits for a core's files (Dolphin's are 3 MB, PPSSPP's
     # 10), and how long before one that failed is tried again.
     _SYSTEM_FILES_WAIT = 25
@@ -11004,7 +11073,15 @@ class RetroArchInterface(_SwitchAddOns):
                 return retrodeck_vita3k.command(
                     source, vita_games.title_id(source),
                     getattr(getattr(self, 'bios_manager', None), 'system_dir', None))
-            if key in pcsx2_standalone.KEYS:
+            if key == dolphin_standalone.KEY:
+                cmd = self.build_dolphin_launch_command(
+                    rom_path, standalone['executable'], platform_name, platform_slug)
+                if cmd:
+                    return cmd, None
+                if not self.retroarch_executable:
+                    return None, "Could not set up Dolphin's save folder for this game"
+                # On to the core, below.
+            elif key in pcsx2_standalone.KEYS:
                 cmd = self.build_pcsx2_launch_command(
                     rom_path, standalone['executable'], platform_name, platform_slug, key)
                 if cmd:
@@ -11281,7 +11358,7 @@ class RetroArchInterface(_SwitchAddOns):
         # Looked up again when there was none: the emulator may have been
         # picked since the folders were last resolved.
         saves = ((getattr(self, 'save_dirs', None) or {}).get('saves')
-                 or self._standalone_ps2_saves_dir())
+                 or self._standalone_saves_dir())
         if not saves:
             return None
         folder = Path(saves)
@@ -11762,7 +11839,9 @@ class RetroArchInterface(_SwitchAddOns):
                 return emulator_saves.switch_save_roots(self.settings.get(
                     'Emulators', 'eden_data_dir', '') or None)
             if key in pcsx2_standalone.KEYS:
-                return [d for d in (self._standalone_ps2_saves_dir(),) if d]
+                return [d for d in (self._standalone_saves_dir(),) if d]
+            if key == dolphin_standalone.KEY:
+                return [d for d in (getattr(self, '_dolphin_saves', None),) if d]
             spec = standalone_spec(key)
             exe = find_standalone_executable(key, spec, self.settings) if spec else ''
             if key == 'cemu':
@@ -12463,7 +12542,7 @@ class RetroArchInterface(_SwitchAddOns):
         if save_type == 'saves' and (
                 self._unconfigured_tree()
                 or (not cfg_dir and not self.retroarch_executable
-                    and self._plays_ps2_standalone())):
+                    and (self._plays_ps2_standalone() or self._plays_on_dolphin()))):
             return 'content'
         # No config yet. Guessing wrong puts the save where the emulator will
         # never read it, so use the best evidence available, in order.
@@ -12636,7 +12715,7 @@ class RetroArchInterface(_SwitchAddOns):
                     break
 
         if 'saves' not in save_dirs:
-            cards = self._standalone_ps2_saves_dir()
+            cards = self._standalone_saves_dir()
             if cards:
                 save_dirs['saves'] = cards
         return save_dirs
@@ -12654,14 +12733,21 @@ class RetroArchInterface(_SwitchAddOns):
                 return True
         return False
 
-    def _standalone_ps2_saves_dir(self):
-        """Save folder for standalone PCSX2/ARMSX2 when RetroArch has none, or None.
+    def _plays_on_dolphin(self):
+        """True when a standalone Dolphin plays GameCube or Wii games here."""
+        return any(self._pinned_standalone_status(slugs[0], slugs[0]).get('key')
+                   == dolphin_standalone.KEY
+                   for slugs, _ in dolphin_standalone.CONSOLES.values())
 
-        They keep each game's card in RetroArch's save folder, but don't need
+    def _standalone_saves_dir(self):
+        """Save folder for standalone PCSX2/ARMSX2 and Dolphin when RetroArch has
+        none, or None.
+
+        They keep each game's save in RetroArch's save folder, but don't need
         RetroArch to run. A RetroArch that is installed and hasn't run yet
         gets the folder it will use; with none, it is Ludo's own.
         """
-        if not self._plays_ps2_standalone():
+        if not (self._plays_ps2_standalone() or self._plays_on_dolphin()):
             return None
         return Path(self.expected_save_dir() or library_dir() / 'saves')
 
@@ -15812,6 +15898,7 @@ class AutoSyncManager(_SwitchAddOns):
             pcsx2_was_running = False
             vita3k_was_running = False
             shadps4_was_running = False
+            dolphin_was_running = False
             last_network_state = False  # Local variable, not self._last_network_state
             startup_grace_period = True
             network_retry_count = 0
@@ -15825,7 +15912,7 @@ class AutoSyncManager(_SwitchAddOns):
                     (retroarch_running, eden_running, cemu_running,
                      xemu_running, rpcs3_running, ryujinx_running,
                      xenia_running, pcsx2_running, vita3k_running,
-                     shadps4_running) = self._emulators_running()
+                     shadps4_running, dolphin_running) = self._emulators_running()
 
                     # 2. Check if RetroArch network is responding (also returns content path).
                     # With no RetroArch process there is nothing to answer, and
@@ -15862,7 +15949,7 @@ class AutoSyncManager(_SwitchAddOns):
                                        or cemu_running or xemu_running
                                        or rpcs3_running or ryujinx_running
                                        or xenia_running or pcsx2_running or vita3k_running
-                                       or shadps4_running)
+                                       or shadps4_running or dolphin_running)
                     if now_running != self.game_running:
                         self.game_running = now_running
                         _events.publish('game')
@@ -15913,6 +16000,15 @@ class AutoSyncManager(_SwitchAddOns):
                             self.upload_debounce.clear()
                             self.trigger_session_save_sync("PCSX2 closed")
                         pcsx2_was_running = pcsx2_running
+                    # Dolphin too plays from RetroArch's save folder.
+                    if dolphin_running != dolphin_was_running:
+                        if dolphin_running:
+                            self.log("🎮 Dolphin launched")
+                        else:
+                            self.log("🎮 Dolphin closed")
+                            self.upload_debounce.clear()
+                            self.trigger_session_save_sync("Dolphin closed")
+                        dolphin_was_running = dolphin_running
                     if eden_running != eden_was_running:
                         if eden_running:
                             self.log("🎮 Eden launched")
@@ -16043,18 +16139,19 @@ class AutoSyncManager(_SwitchAddOns):
 
     def _emulators_running(self):
         """(retroarch, eden, cemu, xemu, rpcs3, ryujinx, xenia, pcsx2, vita3k,
-        shadps4) running, for the monitor and the play watch."""
+        shadps4, dolphin) running, for the monitor and the play watch."""
         watch = getattr(self, '_proc_watch', None)
         if watch is not None:
             up = watch.poll()
             return (up['retroarch'], up['eden'], up['cemu'], up['xemu'],
                     up['rpcs3'], up['ryujinx'], up['xenia'], up['pcsx2'],
-                    up['vita3k'], up['shadps4'])
+                    up['vita3k'], up['shadps4'], up['dolphin'])
         return (self.is_retroarch_running(), emulator_saves.eden_is_running(),
                 emulator_saves.cemu_is_running(), xbox_saves.is_running(),
                 ps3_games.is_running(), emulator_saves.ryujinx_is_running(),
                 xenia.is_running(), bool(self._pcsx2_running()),
-                retrodeck_vita3k.is_running(), shadps4.is_running())
+                retrodeck_vita3k.is_running(), shadps4.is_running(),
+                bool(self._dolphin_running()))
 
     @staticmethod
     def _pcsx2_running():
@@ -16068,6 +16165,17 @@ class AutoSyncManager(_SwitchAddOns):
             if emulator_saves._pids_named(key):
                 return name
         return ''
+
+    @staticmethod
+    def _dolphin_running():
+        """'Dolphin' while the standalone one runs, or ''. The same direct look."""
+        return 'Dolphin' if emulator_saves._pids_named('dolphin-emu') else ''
+
+    def _dolphin_saves_in_use(self):
+        """Name of the emulator holding GameCube and Wii saves open, or ''."""
+        if self.is_retroarch_running():
+            return 'RetroArch'
+        return self._dolphin_running()
 
     def _ps2_card_in_use(self):
         """Name of the emulator holding PS2 cards open, or ''."""
@@ -17161,7 +17269,7 @@ class AutoSyncManager(_SwitchAddOns):
                 # accumulate with nothing to prune them — including the ones a
                 # switch away from core mode strands in the old per-core folders.
                 # The content dir is knowable, so reconcile it like any other.
-                sub = self._content_dir_for_game(game) or platform_folder_name(game.get('platform_slug'))
+                sub = self._content_dir_for_game(game) or self._flat_content_dir(game)
                 if not sub:
                     return ''
                 target_dir = base / sub
@@ -17264,7 +17372,7 @@ class AutoSyncManager(_SwitchAddOns):
 
         mode = self.retroarch.get_save_subdir_mode('states')
         if mode == 'content':
-            sub = self._content_dir_for_game(game) or platform_folder_name(game.get('platform_slug'))
+            sub = self._content_dir_for_game(game) or self._flat_content_dir(game)
             if not sub:
                 return None, None, ''
             target_dir = base / sub
@@ -17801,11 +17909,12 @@ class AutoSyncManager(_SwitchAddOns):
     def _restore_gci_save(self, op, device_id, session_id):
         """Put a GameCube save from the server into the game's card folder.
 
-        Deferred (False) while RetroArch runs: Dolphin reads the folder when
-        a game boots and writes it back as it plays.
+        Deferred (False) while RetroArch or Dolphin runs: it reads the folder
+        when a game boots and writes it back as it plays.
         """
-        if self.is_retroarch_running():
-            self.log("ℹ️ Save-sync: RetroArch is running; the GameCube save "
+        user = self._dolphin_saves_in_use()
+        if user:
+            self.log(f"ℹ️ Save-sync: {user} is running; the GameCube save "
                      "will restore once it is closed.")
             return False
         file_name = op.get('file_name') or 'save.gci'
@@ -18831,7 +18940,7 @@ class AutoSyncManager(_SwitchAddOns):
         if mode == 'content':
             game = self._version_for_rom(rom_id) or {}
             return base / (self._content_dir_for_game(game)
-                           or platform_folder_name(game.get('platform_slug')) or core_dir)
+                           or self._flat_content_dir(game) or core_dir)
         return base
 
     # Standalone PPSSPP keeps its memory stick in its own config tree, which
@@ -18957,6 +19066,8 @@ class AutoSyncManager(_SwitchAddOns):
         platform = _platform_of(game)
         if platform not in ('wii', 'wiiu', 'gamecube', 'psp', '3ds', 'psvita') or self.is_retroarch_running():
             return None
+        if platform in ('wii', 'gamecube') and self._dolphin_running():
+            return None
         rom_id = game.get('rom_id')
         try:
             self.retroarch.ensure_content_save_sorting()
@@ -19072,6 +19183,10 @@ class AutoSyncManager(_SwitchAddOns):
             return False
         rom_id = op.get('rom_id')
         platform = _platform_of(self._game_for_rom(rom_id))
+        if platform == 'wii' and self._dolphin_running():
+            self.log("ℹ️ Save-sync: Dolphin is running; the save will restore "
+                     "once it is closed.")
+            return False
         if platform == 'psp' and self._ppsspp_standalone_running():
             self.log("ℹ️ Save-sync: PPSSPP is running; the save will restore "
                      "once it is closed.")
@@ -23168,10 +23283,20 @@ class AutoSyncManager(_SwitchAddOns):
             slug = (game or {}).get('platform_slug', '')
             if content_dir is None and game:
                 content_dir = self._content_dir_for_game(game)
-            subdir = (content_dir or platform_folder_name(slug)
+            subdir = (content_dir or self._flat_content_dir(game)
                       or self.get_platform_slug_from_emulator(romm_emulator))
             return base_dir / subdir if subdir else base_dir
         return base_dir
+
+    @staticmethod
+    def _flat_content_dir(game):
+        """The content directory of a game without a folder of its own: the
+        folder it lies in. That isn't always the one Ludo downloads to now
+        (platform_folder_candidates): RetroArch reads saves/ngc for a game in
+        roms/ngc, while a new one goes to roms/gc."""
+        local = Path((game or {}).get('local_path') or '')
+        return (local.parent.name if local.is_file() else ''
+                ) or platform_folder_name((game or {}).get('platform_slug'))
 
     def _content_dir_for_game(self, game):
         """The ROM's content directory (its parent folder name), or None.

@@ -45,7 +45,7 @@ def support(machine, flatpak, exe='', euid=1000, platform='linux'):
 def status_of(key, machine='x86_64', flatpak=True, exe=None, euid=1000, platform='linux'):
     """The console offered for `key`, '' when it can't be installed."""
     ra = RetroArchInterface.__new__(RetroArchInterface)
-    ra.settings = None
+    ra.settings = SimpleNamespace(get=lambda section, key, default="": default)
     which = lambda name: '/usr/bin/flatpak' if (flatpak and name == 'flatpak') else None
     with mock.patch('platform.machine', return_value=machine), \
          mock.patch.object(sync_core.shutil, 'which', which), \
@@ -81,6 +81,7 @@ def install(app_id, free=50 << 30, size=100 << 20, found='flatpak:x', code=0, ma
 def standalones():
     check('offered: PCSX2', status_of('pcsx2'), 'PlayStation 2')
     check('offered: shadPS4', status_of('shadps4'), 'PlayStation 4')
+    check('offered: Dolphin', status_of('dolphin'), 'GameCube / Wii')
     check('offered: no Switch emulator', [status_of(k) for k in ('eden', 'ryujinx')], ['', ''])
     for name, kw in (('installed', {'exe': '/x'}), ('arm', {'machine': 'aarch64'}), ('no flatpak', {'flatpak': False}),
                      ('root', {'euid': 0}), ('not linux', {'platform': 'win32'})):

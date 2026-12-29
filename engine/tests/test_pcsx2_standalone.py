@@ -364,7 +364,7 @@ def test_pinning_and_launch(tmp):
     # No save folder to be had: no card to point PCSX2 at, so no PCSX2 --
     # it would save on its own cards, which nothing syncs.
     ra.save_dirs = {}
-    ra._standalone_ps2_saves_dir = lambda: None
+    ra._standalone_saves_dir = lambda: None
     check('no save folder -> no PCSX2 launch',
           ra.build_pcsx2_launch_command(iso, str(app)), None)
     sync_core.cache_dir = real_cache
