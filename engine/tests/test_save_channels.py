@@ -807,6 +807,10 @@ def test_launch_and_background():
         op = {'rom_id': 1, 'server_updated_at': '2020-01-01T00:00:00+00:00'}
 
         m._sync_trigger = 'save changed'
+        m.game_running = True
+        m._resolve_save_conflict(op, str(a))
+        check('during a game: parked without a word', (len(m.pending_conflicts()), toasts), (1, []))
+        m.game_running = False
         m._resolve_save_conflict(op, str(a))
         m._resolve_save_conflict(op, str(a))
         check('background: toasted once', toasts, ['Game A'])
@@ -822,6 +826,11 @@ def test_launch_and_background():
         m._sync_trigger = 'RetroArch closed'
         m._resolve_save_conflict(op, str(a))
         check('game close: popped up', m.pending_conflicts()[0]['prompt'], True)
+        for emulator in ('Cemu', 'PCSX2', 'RPCS3', 'shadPS4'):
+            m._conflicts()['prompt'].clear()
+            m._sync_trigger = f'{emulator} closed'
+            m._resolve_save_conflict(op, str(a))
+            check(f'{emulator} close too', m.pending_conflicts()[0]['prompt'], True)
         m._sync_trigger = 'reconnect'
         m._resolve_save_conflict(op, str(a))
         check('still popped up after a background re-find',
