@@ -41,6 +41,7 @@ import { v2Page, V2Focus } from "../focus";
 import { _dlActive, onProgress, progressOf, runCollectionBatch, useBatchJob, watchProgress } from "../downloads";
 import { EmuStalePath, InstallProgressBar, emulatorAdvice, installSize, loadEmulatorStatus, publishEmulatorStatus, startEmulatorInstall, useEmulatorInstall, useEmulatorStatus } from "../emulator";
 import { useVirtualGrid } from "../virtual-grid";
+import { RecentSearches, downToRecent, recentSearches, rememberSearch } from "../recentSearches";
 // The library: home, platforms, collections, search, and the grid underneath.
 //
 // The root page keeps all four panels mounted and hides the inactive ones
@@ -262,6 +263,7 @@ export function SearchPanel({ onOpen, onBg, visible }: { onOpen: (g: LibGame) =>
   // collections — so search is gated until the user starts typing.
   const MIN_CHARS = 2;
   const [q, setQ] = useState('');
+  const [recent, setRecent] = useState(recentSearches);
   const [results, setResults] = useState<LibGame[]>([]);
   const [loading, setLoading] = useState(false);
   const query = q.trim();
@@ -291,7 +293,8 @@ export function SearchPanel({ onOpen, onBg, visible }: { onOpen: (g: LibGame) =>
   const grid = useVirtualGrid(results.length, visible, backId == null ? -1 : results.findIndex((g) => g.rom_id === backId));
 
   // Stable callback identity so memo(GameTile) isn't invalidated each render.
-  const onOpenRef = useRef(onOpen); onOpenRef.current = onOpen;
+  const onOpenRef = useRef(onOpen);
+  onOpenRef.current = (g) => { setRecent(rememberSearch(query)); onOpen(g); };
   const openGame = useRef((g: LibGame) => onOpenRef.current(g)).current;
   const onBgRef = useRef(onBg); onBgRef.current = onBg;
   const setBg = useRef((uri: string | null) => onBgRef.current(uri)).current;
@@ -314,6 +317,7 @@ export function SearchPanel({ onOpen, onBg, visible }: { onOpen: (g: LibGame) =>
   // a game launched off the Search tab focused the empty field instead of a
   // game (the "broke focus coming back from a game" regression).
   const searchFieldRef = useRef<any>(null);
+  const focusField = () => { if (searchFieldRef.current) _forceGamepadFocus(searchFieldRef.current); };
   useEffect(() => {
     // Panels stay mounted across tab switches (display:none) — refire the
     // focus grab each time the tab becomes the visible one, not just on mount.
@@ -340,10 +344,14 @@ export function SearchPanel({ onOpen, onBg, visible }: { onOpen: (g: LibGame) =>
             on-device; these two were the last phantoms after the tiles got
             focusable={visible}). Remount is cheap — it's one input, and `q`
             lives up here so the text survives. */}
-        {visible ? <V2SearchField ref={searchFieldRef} value={q} onChange={setQ} />
+        {visible ? <V2SearchField ref={searchFieldRef} value={q} onChange={setQ} onButtonDown={downToRecent} />
           : <div style={{ height: '40px' }} />}
       </div>
-      {tooShort ? (
+      {!query && recent.length > 0 ? (
+        // Gone with the tab too: see the field above.
+        visible && <RecentSearches items={recent} onChange={setRecent}
+          onPick={(s) => { setQ(s); focusField(); }} onEmpty={focusField} />
+      ) : tooShort ? (
         <div style={{ padding: '24px', color: V2.fgMuted, fontSize: '13px', textAlign: 'center' }}>
           {t('search.typeAtLeast', { count: MIN_CHARS })}
         </div>

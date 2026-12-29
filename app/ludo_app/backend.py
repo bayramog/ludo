@@ -2898,6 +2898,7 @@ class LudoBackend:
             log_callback=lambda msg: logging.info(f"[COLLECTION-SYNC] {msg}"),
             steam_manager=self._steam_manager,
         )
+        self._collection_sync.on_game_downloaded = self._add_download_to_steam
         self._collection_sync.start()
 
         # Update BIOS tracking manager's collection_sync reference
@@ -11326,6 +11327,66 @@ class LudoBackend:
         except Exception as e:
             logging.warning(f"forgetting steam shortcuts failed: {e}")
 
+    @staticmethod
+    def _steam_auto_add_pref():
+        try:
+            return bool(load_decky_settings().get('steam_auto_add'))
+        except Exception as e:
+            logging.error(f"steam_auto_add read error: {e}")
+            return False
+
+    async def get_steam_auto_add(self):
+        """Does each game downloaded get its own Steam shortcut? Off by default."""
+        return await asyncio.to_thread(self._steam_auto_add_pref)
+
+    async def set_steam_auto_add(self, enabled: bool):
+        def change():
+            settings = load_decky_settings()
+            settings['steam_auto_add'] = bool(enabled)
+            save_decky_settings(settings)
+            if not enabled and steam_game_shortcuts is not None:
+                steam_game_shortcuts.drop_adds()
+            return bool(enabled)
+        try:
+            return await asyncio.to_thread(change)
+        except Exception as e:
+            logging.error(f"set_steam_auto_add error: {e}")
+            return not enabled
+
+    def _add_download_to_steam(self, rom_id):
+        """A game was downloaded: ask the shell for its Steam shortcut, if the
+        user wants those. Never raises: the download is fine either way."""
+        try:
+            if steam_game_shortcuts is None or not self._steam_auto_add_pref():
+                return
+            if rom_id not in self._games_index():
+                # Another version of a game: its tile is what has a shortcut.
+                rom_id = self._variant_parent_index().get(rom_id)
+            if rom_id and steam_game_shortcuts.queue_add(rom_id):
+                _events.publish('game')
+        except Exception as e:
+            logging.warning(f"steam shortcut for download {rom_id}: {e}")
+
+    async def get_pending_steam_adds(self):
+        """The rom ids of downloads whose shortcut the shell should add now, each
+        to be reported with finish_steam_add. One not in the list yet waits."""
+        def pending():
+            if steam_game_shortcuts is None or not self._steam_auto_add_pref():
+                return []
+            games = self._games_index()
+            return [r for r in steam_game_shortcuts.pending_adds()
+                    if (games.get(r) or {}).get('is_downloaded')]
+        try:
+            return await asyncio.to_thread(pending)
+        except Exception as e:
+            logging.error(f"get_pending_steam_adds error: {e}", exc_info=True)
+            return []
+
+    async def finish_steam_add(self, rom_id: int):
+        """This game's shortcut was added."""
+        await asyncio.to_thread(steam_game_shortcuts.drop_adds, {int(rom_id)})
+        return True
+
     def _emulator_update_loop(self, stop):
         """Look for updates of emulators and cores once a day."""
         self._emulator_updates.loop(stop)
@@ -13109,6 +13170,8 @@ class LudoBackend:
                         warning = {'title': Msg('engine.activity.ps3NotInstalled',
                                                 "Downloaded, but its updates aren't installed"),
                                    'body': ps3_fail}
+                    if ok and not base_missing:
+                        self._add_download_to_steam(rom_id)
                     self._download_progress[rom_id] = {
                         'warning': warning,
                         'percent': 100 if ok else 0, 'downloaded': 0, 'total': 0,

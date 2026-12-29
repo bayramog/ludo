@@ -24583,6 +24583,9 @@ def build_sync_status(romm_client, collection_sync, auto_sync, available_games,
     return status
 
 class CollectionSyncManager:
+    # Told the rom id of each game this downloads.
+    on_game_downloaded = None
+
     """Manages collection synchronization"""
     
     def __init__(self, romm_client, settings, selected_collections, sync_interval, available_games, log_callback, steam_manager=None):
@@ -24994,6 +24997,8 @@ class CollectionSyncManager:
                         game['local_path'] = str(local_path)
                         game['local_size'] = local_path.stat().st_size if local_path.exists() else 0
                         break
+                if self.on_game_downloaded:
+                    self.on_game_downloaded(rom.get('id'))
             else:
                 self.log(f"  ❌ Failed to download {rom.get('name')}: {message}")
         

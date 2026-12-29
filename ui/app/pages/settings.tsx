@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { applyAppImageUpdate, getPlayTime, setMostPlayedHome, checkForUpdate, clearRecentActivity, downloadUpdate, enablePlatform, refreshFromRomm, deleteOrphanGame, getAccountUsername, getCheckOnStartup, getConfig, getFetchBenchmark, getLibraryAutoUpdate, getLoggingEnabled, getOrphanGames, getPlatformSync, getPluginVersion, getRecentActivity, getResumeStateEnabled, getSaveStateOnQuit, setSaveStateOnQuit, getRetrodeckButtonEnabled, getSteamTileStatus, getUpdateChannel, getVirtualCollectionsVisible, getScreenshotMode, setScreenshotModeRpc, isDebugMode, logout, rebuildLibrary, setCheckOnStartup, setLibraryAutoUpdate, setResumeStateEnabled, setRetrodeckButtonEnabled, setSteamTile, setSyncIndicatorRpc, setUpdateChannel, setVirtualCollectionsVisibleRpc, timeColdFetch, updateLoggingEnabled, getSyncIndicator} from "../rpc";
+import { applyAppImageUpdate, getPlayTime, setMostPlayedHome, checkForUpdate, clearRecentActivity, downloadUpdate, enablePlatform, refreshFromRomm, deleteOrphanGame, getAccountUsername, getCheckOnStartup, getConfig, getFetchBenchmark, getLibraryAutoUpdate, getLoggingEnabled, getOrphanGames, getPlatformSync, getPluginVersion, getRecentActivity, getResumeStateEnabled, getSaveStateOnQuit, setSaveStateOnQuit, getSteamAutoAdd, setSteamAutoAdd, getRetrodeckButtonEnabled, getSteamTileStatus, getUpdateChannel, getVirtualCollectionsVisible, getScreenshotMode, setScreenshotModeRpc, isDebugMode, logout, rebuildLibrary, setCheckOnStartup, setLibraryAutoUpdate, setResumeStateEnabled, setRetrodeckButtonEnabled, setSteamTile, setSyncIndicatorRpc, setUpdateChannel, setVirtualCollectionsVisibleRpc, timeColdFetch, updateLoggingEnabled, getSyncIndicator} from "../rpc";
 import { cachedRegionOrder, loadRegionOrder } from "../regionOrder";
 import { LOCALES, detectedLocale, getLocaleSetting, t, tLanguage, tMsg } from "../i18n";
 import { EMOJI_FONT } from "../tiles";
@@ -839,6 +839,18 @@ export function SettingsPage() {
     } catch { setRdButton(!enabled); }
   };
 
+  // Steam: a shortcut for each game downloaded. Off unless asked for.
+  const [steamAutoAdd, setSteamAutoAddState] = useState<boolean>(false);
+  useEffect(() => {
+    getSteamAutoAdd().then((v) => setSteamAutoAddState(!!v)).catch(() => { /* leave the default */ });
+  }, []);
+  const handleSteamAutoAddToggle = async (enabled: boolean) => {
+    setSteamAutoAddState(enabled);
+    try { setSteamAutoAddState(!!(await setSteamAutoAdd(enabled))); } catch { setSteamAutoAddState(!enabled); }
+  };
+  // The Deck plugin's own tile is always there, so it has no switch.
+  const tileRow = !!host.capabilities.shortcutTile && tileState.available;
+
   const handleSteamTileToggle = async (enabled: boolean) => {
     if (tileBusy) return;
     setTileBusy(true);
@@ -1416,16 +1428,33 @@ export function SettingsPage() {
         </V2SettingsSection>
       )}
 
-      {host.capabilities.shortcutTile && tileState.available && (
+      {(tileRow || host.launcher.available) && (
         <V2SettingsSection title={t('settings.steam')}>
-          <V2SettingsRow
-            icon={<FaExternalLinkAlt size={16} />}
-            title={t('settings.addToSteamLibrary')}
-            subtitle={tileNote
-              || t('settings.addToSteamLibraryHint')}
-            onClick={() => handleSteamTileToggle(!tileState.installed)}
-            right={<V2Switch checked={tileState.installed} />}
-          />
+          <div style={{
+            display: 'flex', flexDirection: 'column',
+            borderRadius: V2.radiusCard, background: V2.surface,
+            border: `1px solid ${V2.border}`, overflow: 'hidden',
+          }}>
+            {tileRow && (
+              <V2CardRow
+                first
+                icon={<FaExternalLinkAlt size={16} />}
+                title={t('settings.addToSteamLibrary')}
+                subtitle={tileNote
+                  || t('settings.addToSteamLibraryHint')}
+                onClick={() => handleSteamTileToggle(!tileState.installed)}
+                right={<V2Switch checked={tileState.installed} />}
+              />
+            )}
+            <V2CardRow
+              first={!tileRow} last divider={tileRow}
+              icon={<FaDownload size={16} />}
+              title={t('settings.steamAutoAdd')}
+              subtitle={t('settings.steamAutoAddHint')}
+              onClick={() => handleSteamAutoAddToggle(!steamAutoAdd)}
+              right={<V2Switch checked={steamAutoAdd} />}
+            />
+          </div>
         </V2SettingsSection>
       )}
 
