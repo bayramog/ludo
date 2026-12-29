@@ -324,7 +324,7 @@ export const setRecapAuto = callable<[boolean], any>("set_recap_auto");
 // The in-game menu (ludo_app/ingame_menu.py).
 export type InGameInfo = {
   success: boolean; rom_id: number; name: string; platform: string;
-  picture: string | null; last_saved: number | null; can_save: boolean; port: number | null; discs: string[]; disc: number;
+  picture: string | null; last_saved: number | null; can_save: boolean; can_restart: boolean; synced: boolean; port: number | null; discs: string[]; disc: number;
 };
 export type InGameState = {
   slot: number; time: number; before_loading: boolean; other_core: boolean; picture: string | null;

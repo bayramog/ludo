@@ -18,19 +18,21 @@ import os
 import re
 import shutil
 import socket
-import sys
 import subprocess
 import struct
 import threading
 import time
 from pathlib import Path
 
+from . import shell
+
 # Menu saves kept on this device per game; past it the oldest one's number is
 # used again. States made with RetroArch's own keys are never counted or reused.
 KEEP_SAVES = 10
 SAVE_TIMEOUT = 20.0
 ASIDE = '.ludo-aside'
-_STATE_TAIL = re.compile(r'^\.state(\d*)$', re.IGNORECASE)
+# Slot 0 is the bare name: RetroArch never reads a ".state0".
+_STATE_TAIL = re.compile(r'^\.state([1-9]\d*)?$', re.IGNORECASE)
 
 IN_CLOSE_WRITE = 0x08
 
@@ -100,14 +102,91 @@ finally:
 '''
 
 
-class InGame:
+# Waits next to a paused game. Its pipe closing without "release" means Ludo is
+# gone, and nobody would ever un-pause it.
+_KEEPER = '''
+import os, socket, sys, time
+if b"release" not in os.read(0, 64):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(1)
+    to = ("127.0.0.1", int(sys.argv[1]))
+    for _ in range(5):
+        try:
+            s.sendto(b"GET_STATUS", to)
+            if b" PAUSED " not in s.recv(4096):
+                break
+            s.sendto(b"PAUSE_TOGGLE", to)
+        except OSError:
+            break
+        time.sleep(0.2)
+'''
+
+
+class StateNotes:
+    """What the menu remembers of the states it made, in `log_file`: which are
+    its own, and may make room for a new one. `core` is what made them."""
+
+    log_file = None
+    core = ''
+
+    def _records(self):
+        try:
+            data = json.loads(self.log_file.read_text(encoding='utf-8'))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError, AttributeError):
+            return {}
+
+    def _record(self, path, **info):
+        if not self.log_file:
+            return
+        data = {k: v for k, v in self._records().items() if os.path.exists(k)}
+        st = path.stat()
+        data[str(path)] = {'size': st.st_size, 'mtime': st.st_mtime,
+                           'core': self.core, **info}
+        self.log_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.log_file.with_suffix('.tmp')
+        tmp.write_text(json.dumps(data), encoding='utf-8')
+        os.replace(tmp, self.log_file)
+
+    def _made_here(self, path, records):
+        """The menu's note on this state, if it's still the file it wrote."""
+        note = records.get(str(path))
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        if note and (note.get('size'), note.get('mtime')) == (st.st_size, st.st_mtime):
+            return note
+        return None
+
+    def _number_for(self, kind):
+        """Where the new save goes: a new number, or its own old one."""
+        records = self._records()
+        mine = []
+        for n in self._used_numbers():
+            note = self._made_here(self._file(n), records)
+            if note:
+                mine.append((note.get('time') or 0, n, note.get('kind')))
+        same = sorted(m for m in mine if (m[2] == 'before') == (kind == 'before'))
+        if len(same) >= (1 if kind == 'before' else KEEP_SAVES):
+            return same[0][1]
+        return self._free_number(kind)
+
+    def read_picture(self, path):
+        return Path(path).read_bytes()
+
+
+class InGame(StateNotes):
     """The running RetroArch game, as the menu sees it.
 
     `content` is the file it was started with and `states_dir` the folder its
     states are in. `log_file` remembers which states the menu made.
     """
 
-    can_save = True
+    can_save = can_restart = synced = True
+    # Set by a shell without a helper of its own that un-pauses the game when
+    # Ludo is gone (the desktop's pad-grab.py does).
+    keeper = False
 
     def __init__(self, port, content, states_dir, core='', log_file=None,
                  screenshot_dir=None, quit_twice=True, host='127.0.0.1'):
@@ -120,6 +199,7 @@ class InGame:
         self.screenshot_dir = Path(screenshot_dir) if screenshot_dir else None
         self.quit_twice = quit_twice
         self._guard = None
+        self._kept = None
         self.discs = playlist_discs(self.content)
         self.disc = 0
         self._lock = threading.RLock()
@@ -177,7 +257,8 @@ class InGame:
         if not pid:
             return False
         try:
-            guard = subprocess.Popen([sys.executable, '-I', '-S', '-c', _GUARD, str(pid)],
+            exe, env = shell.python()
+            guard = subprocess.Popen([exe, '-I', '-S', '-c', _GUARD, str(pid)], env=env,
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             self._guard = guard
             return guard.stdout.read(1) == b'1'
@@ -206,11 +287,30 @@ class InGame:
     def pause(self):
         with self._lock:
             self.thaw()
+            if self.keeper and not self._kept:
+                try:
+                    exe, env = shell.python()
+                    self._kept = subprocess.Popen(
+                        [exe, '-I', '-S', '-c', _KEEPER, str(self.port)], env=env,
+                        stdin=subprocess.PIPE)
+                except OSError as e:
+                    logging.warning(f"[ingame] nobody watches the paused game: {e}")
             return self._set_paused(True)
 
     def resume(self):
         with self._lock:
+            self._let_keeper_go()
             return self._set_paused(False)
+
+    def _let_keeper_go(self):
+        kept, self._kept = self._kept, None
+        if kept:
+            try:
+                kept.stdin.write(b'release')
+                kept.stdin.close()
+                kept.wait(2)
+            except (OSError, subprocess.SubprocessError):
+                pass
 
     def screenshot(self, timeout=1.2):
         """The game's picture as PNG bytes, or None. Leaves no file behind."""
@@ -255,36 +355,6 @@ class InGame:
 
     def _file(self, number):
         return self.states_dir / f"{self.stem}.state{number or ''}"
-
-    def _records(self):
-        try:
-            data = json.loads(self.log_file.read_text(encoding='utf-8'))
-            return data if isinstance(data, dict) else {}
-        except (OSError, ValueError, AttributeError):
-            return {}
-
-    def _record(self, path, **info):
-        if not self.log_file:
-            return
-        data = {k: v for k, v in self._records().items() if os.path.exists(k)}
-        st = path.stat()
-        data[str(path)] = {'size': st.st_size, 'mtime': st.st_mtime,
-                           'core': self.core, **info}
-        self.log_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.log_file.with_suffix('.tmp')
-        tmp.write_text(json.dumps(data), encoding='utf-8')
-        os.replace(tmp, self.log_file)
-
-    def _made_here(self, path, records):
-        """The menu's note on this state, if it's still the file it wrote."""
-        note = records.get(str(path))
-        try:
-            st = path.stat()
-        except OSError:
-            return None
-        if note and (note.get('size'), note.get('mtime')) == (st.st_size, st.st_mtime):
-            return note
-        return None
 
     def states(self):
         """This game's states, newest first."""
@@ -345,22 +415,9 @@ class InGame:
                 pass
         return used - {None}
 
-    def _free_number(self):
+    def _free_number(self, kind='menu'):
         used = self._used_numbers()
         return max(used) + 1 if used else 0
-
-    def _number_for(self, kind):
-        """Where the new save goes: a new number, or its own old one."""
-        records = self._records()
-        mine = []
-        for n in self._used_numbers():
-            note = self._made_here(self._file(n), records)
-            if note:
-                mine.append((note.get('time') or 0, n, note.get('kind')))
-        same = sorted(m for m in mine if (m[2] == 'before') == (kind == 'before'))
-        if len(same) >= (1 if kind == 'before' else KEEP_SAVES):
-            return same[0][1]
-        return self._free_number()
 
     def save(self, kind='menu'):
         """Save a state under a number of its own. Its path, or None."""
@@ -493,6 +550,7 @@ class InGame:
     def quit(self, timeout=10.0):
         """Close RetroArch the way its own Quit does, so it writes the save."""
         with self._lock:
+            self._let_keeper_go()
             end = time.monotonic() + timeout
             while time.monotonic() < end:
                 self._send('QUIT')

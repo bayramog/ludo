@@ -1376,6 +1376,7 @@ class LudoBackend:
                 future.cancel()
         if self._emulator_updates:
             self._emulator_updates.stop()
+        self._ingame.stop()
         stop = self._detach_sync()
         thread = threading.Thread(target=stop, name='ludo-stop-sync', daemon=True)
         thread.start()
@@ -13808,9 +13809,11 @@ class LudoBackend:
             # After Save and exit in the in-game menu, any launch continues there.
             resume = self._ingame.take_resume(effective_rom_id) or resume
             entry_slot = self._resume_slot_for_launch(g, core, resume)
-            # In Gaming Mode the window can't be put in front this way.
+            # In Gaming Mode the window can't be put in front this way, and there
+            # a game Steam doesn't know can't have the plugin's menu either.
             self._retroarch.ingame_menu = (
-                self._host.ingame_menu and not self._retroarch._gamescope_running())
+                self._host.ingame_menu and not self._host.in_steam
+                and not self._retroarch._gamescope_running())
             menu_core = core
             if self._retroarch.ingame_menu and not core:
                 menu_core, _ = self._retroarch.suggest_core_for_platform(
@@ -13819,6 +13822,8 @@ class LudoBackend:
             # Before the launch: the game is on screen, and the player can ask
             # for the menu, well before launch_game is done watching it.
             forget = self._ingame.launched(g, launch_path, menu_core, platform_name)
+            if resume:
+                self._ingame.continue_there()
             # Off the event loop: it waits to see whether the emulator survives.
             ok, msg = await asyncio.get_event_loop().run_in_executor(
                 None, lambda: self._retroarch.launch_game(
@@ -14950,7 +14955,14 @@ class LudoBackend:
                 core = await self._pre_launch_sync(g, launch_path)
             except SaveConflictPending as c:
                 return {'success': False, 'save_conflict': c.conflict}
+            resume = self._ingame.take_resume(effective_rom_id) or resume
             entry_slot = self._resume_slot_for_launch(g, core, resume)
+            self._retroarch.ingame_menu = self._host.ingame_menu and self._host.in_steam
+            menu_core = core
+            if self._retroarch.ingame_menu and not core:
+                menu_core, _ = self._retroarch.suggest_core_for_platform(
+                    platform_name, system_slug=self._platform_slug_for(g),
+                    rom_path=g.get('local_path'))
             # Off the loop: RetroDECK's PS3 firmware may install first.
             cmd, err = await asyncio.to_thread(
                 self._retroarch.build_launch_command,
@@ -14991,7 +15003,13 @@ class LudoBackend:
             spec_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = spec_path.with_suffix('.json.tmp')
             tmp.write_text(json.dumps(spec), encoding='utf-8')
+            self._ingame.launched(g, launch_path, menu_core, platform_name)
             os.replace(tmp, spec_path)
+            standalone = self._retroarch.standalone_emulator_status(
+                platform_name, self._platform_slug_for(g))
+            self._ingame.steam_starts((standalone or {}).get('key') or '')
+            if resume:
+                self._ingame.continue_there()
             # Remember an explicit disc choice so the next plain Play resumes it.
             if disc:
                 try:

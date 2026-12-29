@@ -10833,8 +10833,10 @@ class RetroArchInterface(_SwitchAddOns):
         # Per profile, beside the profile's other launch state: the card it
         # names is that profile's.
         out = cache_dir() / 'pcsx2' / f"{Path(rom_path).stem}.ini"
+        self._pcsx2_card = card
         pcsx2_standalone.write_game_config(
-            out, card, folders['MemoryCards'], base_settings=own)
+            out, card, folders['MemoryCards'], base_settings=own,
+            remote=bool(getattr(self, 'ingame_menu', False)))
         logging.info(f"{name}: memory card {card}"
                      + (f", settings from {own.name}" if own else ''))
         return out, [(card.parent, 'rw'), (out.parent, 'ro')]
@@ -11657,7 +11659,7 @@ class RetroArchInterface(_SwitchAddOns):
     ingame_menu = False
 
     # What launch_game started last: (emulator key, or '' for RetroArch, and
-    # its pid). None until the process is there.
+    # its pid, or None when Steam started it). None until the process is there.
     launched_emulator = None
 
     # RetroArch's combo setting for Start + Select together.
@@ -11690,14 +11692,21 @@ class RetroArchInterface(_SwitchAddOns):
     def ingame_session(self, content, core_name=None, log_file=None):
         """An InGame for the game just launched from `content`, or a Standalone
         when an emulator of its own plays it. None while it's still starting."""
-        from . import ingame, ingame_standalone
+        from . import ingame, ingame_pcsx2, ingame_standalone
         if self.launched_emulator is None:
             return None
         key, pid = self.launched_emulator
         if key:
             # ARMSX2 is seen as the PCSX2 it is made from.
-            kind = 'pcsx2' if key in pcsx2_standalone.KEYS else key
-            return ingame_standalone.Standalone(kind, pid, self._standalone_save_roots(key))
+            roots = self._standalone_save_roots(key)
+            if key not in pcsx2_standalone.KEYS:
+                return ingame_standalone.Standalone(key, pid, roots)
+            data = pcsx2_standalone.data_dir(find_standalone_executable(
+                key, standalone_spec(key), self.settings), key)
+            return ingame_pcsx2.Pcsx2(
+                pid, roots, pcsx2_standalone.folders(data)['Savestates'], log_file,
+                card=getattr(self, '_pcsx2_card', None),
+                loads=pcsx2_standalone.loads_states(data))
         content = Path(content)
         base = (getattr(self, 'save_dirs', {}) or {}).get('states')
         base = base or self.get_retroarch_config_setting('savestate_directory', '')

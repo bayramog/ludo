@@ -8,13 +8,14 @@
  * both shells against the same contract.
  */
 import { Router } from "@decky/ui";
-import { addEventListener, removeEventListener } from "@decky/api";
+import { addEventListener, removeEventListener, routerHook } from "@decky/api";
 import { launcher } from "./launcher";
 import { focus } from "./focus";
 import type {
   HostApp,
   HostCapabilities,
   HostEvents,
+  HostInGame,
   HostKeyboard,
   HostShell,
   LaunchSpec,
@@ -137,6 +138,58 @@ const events: HostEvents = {
   },
 };
 
+// ── The in-game menu ────────────────────────────────────────────────────────
+//
+// Steam draws its pages opaque, with the game gone from the screen, except for
+// the ones below the path it is on while a game runs; and it composes even
+// those over the game only while someone asks for "overlay". With both, the
+// page has the controller and the game gets none of it. Seen on SteamOS 3.9.
+const RUNNING = "/apprunning";
+const MENU = `${RUNNING}/ludo-menu`;
+const OVERLAY = 2;            // Steam's composition states: 3 is opaque
+const WHO = "ludo-ingame";
+
+let _over = false;
+
+function steamWindow(): any {
+  try { return (Router as any)?.WindowStore?.GamepadUIMainWindowInstance; } catch { return undefined; }
+}
+
+function leaveGame(): void {
+  const win = steamWindow();
+  if (_over) {
+    _over = false;
+    try { win?.CompositionStateStore?.RemoveMinimumCompositionStateRequest?.(OVERLAY, WHO); } catch { /* Steam is going */ }
+  }
+  // Only from the menu itself: anywhere else, someone went there on purpose.
+  try { if (win?.m_history?.location?.pathname === MENU) win.Navigate(RUNNING, true); } catch { /* same */ }
+  try { routerHook.removeRoute(MENU); } catch { /* not there */ }
+}
+
+const ingame: HostInGame = {
+  onCombo(cb) {
+    const l = addEventListener<[string]>("ludo_changed", (topic) => { if (topic === "ingame") cb(); });
+    return () => removeEventListener("ludo_changed", l);
+  },
+  present(page) {
+    routerHook.addRoute(MENU, page, { exact: true });
+  },
+  show() {
+    const win = steamWindow();
+    if (!win) return;
+    if (!_over) {
+      _over = true;
+      win.CompositionStateStore?.AddMinimumCompositionStateRequest?.(OVERLAY, WHO);
+    }
+    win.Navigate(MENU, true);
+    return new Promise((r) => setTimeout(r, 250));
+  },
+  hide: leaveGame,
+  // The launcher already brings Ludo back when a game's window goes.
+  onTick: () => () => {},
+  back: leaveGame,
+};
+
 export const host: HostShell = {
   name: "decky",
   capabilities,
@@ -145,6 +198,6 @@ export const host: HostShell = {
   launcher,
   focus,
   events,
-  ingame: undefined,  // not over a game in Gaming Mode
+  ingame,
   uiDocument: () => gamepadUIDocument() ?? document,
 };

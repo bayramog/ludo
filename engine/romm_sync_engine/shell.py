@@ -37,6 +37,20 @@ def under_decky_loader():
     return bool(getattr(sys, '_MEIPASS', None))
 
 
+def python():
+    """(program, environment) to run a helper script with a Python of its own.
+
+    Inside the loader's bundle sys.executable is the loader itself, and the
+    libraries the bundle points at are not for the OS's programs.
+    """
+    import sys
+    if not under_decky_loader():
+        return sys.executable, None
+    import os
+    drop = ('LD_LIBRARY_PATH', 'LD_PRELOAD', 'PYTHONHOME', 'PYTHONPATH')
+    return '/usr/bin/python3', {k: v for k, v in os.environ.items() if k not in drop}
+
+
 def shun_os_modules():
     """Under the loader, keep optional imports from reaching the OS's Python.
 

@@ -568,7 +568,8 @@ function registerRommWindowGoneWatch() {
         if (!_rommWindowSeen) return;
         // Steam's placeholder for the running game -- anywhere else, the user
         // has already gone somewhere on purpose.
-        if (_currentPath() !== '/apprunning') return;
+        // The in-game menu is a page below it.
+        if (!_currentPath()?.startsWith('/apprunning')) return;
         _rommWindowGone = true;
         armReturnFocus();
         _hooks?.openLibrary();

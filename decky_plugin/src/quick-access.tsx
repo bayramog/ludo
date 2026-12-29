@@ -24,11 +24,13 @@ import {
   callable,
   toaster,
 } from "@ludo/host";
-import { FaSync, FaCog } from "react-icons/fa";
+import { FaSync, FaCog, FaPause } from "react-icons/fa";
 import { BsGearFill } from "react-icons/bs";
 import { notifyLibraryRefreshed } from "./app";
 import { getServiceStatusLite } from "./app/rpc";
 import { watchTopic } from "./app/push";
+import { ingameRunning } from "./app/rpc";
+import { openMenu } from "./app/ingame";
 import { openInLibrary } from "./app/nav";
 import { ROMM_ICON } from "./romm-icon";
 import { useActiveDownloads, useDownloadProgress, useQueuedDownloads, watchProgress } from "./app/downloads";
@@ -151,6 +153,8 @@ export function QuickAccessPanel() {
         </div>
       </PanelSectionRow>
 
+      <GameMenuRow />
+
       <ActivityRows status={status} />
 
       <PanelSectionRow>
@@ -173,6 +177,31 @@ export function QuickAccessPanel() {
 // anything that needs the user. Each row only appears when it applies; the
 // download rows follow the shared progress store (pushed, not polled).
 const _rowStyle = { display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.85em', padding: '2px 0', color: '#d1d5db' } as const;
+
+// Another way to the in-game menu than holding Select and Start.
+function GameMenuRow() {
+  const [running, setRunning] = useState(false);
+  useEffect(() => {
+    const look = async () => setRunning((await ingameRunning())?.running === true);
+    void look().catch(() => { });
+    return watchTopic('game', look, 2000, 5000);
+  }, []);
+  if (!running) return null;
+  return (
+    <PanelSectionRow>
+      <ButtonItem
+        layout="below"
+        description="Or hold Select and Start in the game."
+        onClick={() => { Navigation.CloseSideMenus(); setTimeout(() => { void openMenu(); }, 300); }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+          <FaPause size={14} />
+          <span>Game menu</span>
+        </div>
+      </ButtonItem>
+    </PanelSectionRow>
+  );
+}
 
 function DownloadRow({ romId, name }: { romId: number; name: string }) {
   const p = useDownloadProgress(romId, true);

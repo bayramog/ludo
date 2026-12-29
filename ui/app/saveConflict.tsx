@@ -22,7 +22,8 @@ import { V2 } from "./theme";
 import { V2_FOCUS_STYLE } from "./focus";
 import { _forceGamepadFocus, _gpFocusEl } from "./shell";
 import { GameActionButton, MODAL_SCRIM_INSET } from "./kit";
-import { getSaveConflicts, resolveSaveConflict } from "./rpc";
+import { gameRunning, getSaveConflicts, resolveSaveConflict } from "./rpc";
+import { menuOpen } from "./ingame";
 
 export type SaveSide = { updated_at: string; size_bytes?: number; device?: string };
 export type SaveConflict = {
@@ -209,6 +210,11 @@ async function pollOnce() {
   try { list = (await getSaveConflicts()) || []; } catch { return; }
   const next = list.find((c) => c.prompt && !_deferred.has(c.id));
   if (!next || _shared.open) return;
+  // Not while something is played: over a game, or its menu, the next press
+  // would answer it. The end of the game asks again (watchSaveConflicts).
+  if (menuOpen()) return;
+  try { if ((await gameRunning())?.running) return; } catch { return; }
+  if (_shared.open || menuOpen()) return;
   const a = await askSaveConflict(next);
   if (a !== 'later') resolveSaveConflict(next.id, a).catch(() => { });
 }
@@ -218,7 +224,10 @@ async function pollOnce() {
 // After that, the backend's 'conflicts' nudge drives it (see push.ts): the
 // interval is only the pace against a backend that can't nudge.
 export function watchSaveConflicts(intervalMs = 4000, firstMs = 8000): () => void {
-  let stop: (() => void) | undefined;
-  const first = setTimeout(() => { pollOnce(); stop = watchTopic('conflicts', pollOnce, intervalMs, 30000); }, firstMs);
-  return () => { clearTimeout(first); stop?.(); };
+  let stops: (() => void)[] = [];
+  const first = setTimeout(() => {
+    pollOnce();
+    stops = [watchTopic('conflicts', pollOnce, intervalMs, 30000), watchTopic('game', pollOnce, 30000, 30000)];
+  }, firstMs);
+  return () => { clearTimeout(first); stops.forEach((stop) => stop()); };
 }

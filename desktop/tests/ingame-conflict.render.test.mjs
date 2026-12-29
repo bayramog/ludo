@@ -52,10 +52,20 @@ for (const untracked of [true, false]) {
   });
 }
 
+test("a save question waits for the game to end", { skip: SKIP }, async () => {
+  const fixtures = { ...conflict(false), game_running: { running: true } };
+  await withPage(fixtures, () => {}, async (page) => {
+    await page.waitForTimeout(11000);   // past the first look and the next one
+    assert.equal(await page.getByText("Save conflict").count(), 0);
+    fixtures.game_running.running = false;
+    await page.getByText("Save conflict").first().waitFor({ timeout: 35000 });
+  });
+});
+
 test("the in-game menu pauses once in front, and un-pauses before it goes", { skip: SKIP }, async () => {
   const ok = { success: true };
   await withPage({
-    ingame_open: { ...ok, rom_id: 1, name: "Home Alone", platform: "SNES", picture: null, last_saved: null, can_save: true, port: 55355, discs: [], disc: 0 },
+    ingame_open: { ...ok, rom_id: 1, name: "Home Alone", platform: "SNES", picture: null, last_saved: null, can_save: true, can_restart: true, synced: true, port: 55355, discs: [], disc: 0 },
     ingame_states: { ...ok, states: [] }, ingame_running: { running: true },
     ingame_pause: ok, ingame_resume: ok,
   }, () => {
@@ -114,6 +124,8 @@ test("an emulator without states gets Continue and Exit, and Exit asks first", {
     await page.waitForTimeout(500);
     assert.deepEqual(await page.evaluate(() => window.__exit), []);
     assert.match(await focused(page), /^Exit game/);
+    // The cover behind it all is wider than the page, which must not scroll.
+    assert.equal(await page.evaluate(() => { const r = document.querySelector('.ig-root'); r.scrollLeft = 50; return r.scrollLeft; }), 0);
     // Right above the button it belongs to.
     const [ask, exit] = await Promise.all([".ig-choice", '[data-ig="exit"]'].map((q) => page.locator(q).boundingBox()));
     assert.ok(Math.abs(ask.x + ask.width - exit.x - exit.width) < 2 && ask.y + ask.height <= exit.y);
@@ -122,5 +134,30 @@ test("an emulator without states gets Continue and Exit, and Exit asks first", {
     const [sent, back] = await page.evaluate(() => window.__exit);
     assert.match(String(sent), /false/);
     assert.equal(back, "back");
+  });
+});
+
+test("PCSX2 has states but no restart, and doesn't promise them elsewhere", { skip: SKIP }, async () => {
+  const ok = { success: true };
+  await withPage({
+    ingame_open: { ...ok, rom_id: 1, name: "BMX", platform: "PlayStation 2", picture: null, last_saved: null, can_save: true, can_restart: false, synced: false, port: null, discs: [], disc: 0 },
+    ingame_states: { ...ok, states: [{ slot: 3, time: 1798000000, before_loading: false, other_core: true, picture: null }] },
+    ingame_running: { running: true }, ingame_pause: ok, ingame_resume: ok,
+  }, () => {
+    let combo;
+    window.__combo = () => combo();
+    window.__rommDesktop = { ingame: {
+      onCombo: (cb) => { combo = cb; return () => {}; }, onTick: () => () => {},
+      show: () => window.dispatchEvent(new Event("focus")), hide() {}, back() {},
+    } };
+  }, async (page) => {
+    await page.evaluate(() => window.__combo());
+    await page.locator('[data-ig="continue"]').waitFor({ timeout: 5000 });
+    await page.waitForTimeout(900);
+    assert.deepEqual(await page.locator("[data-ig]").evaluateAll((b) => b.map((x) => x.dataset.ig)), ["continue", "save", "load", "exit"]);
+    await page.locator('[data-ig="load"]').click();
+    await page.getByText("Different version").waitFor({ timeout: 3000 });
+    await page.locator('[data-ig="exit"]').click();
+    await page.getByText("Continue later on this device").waitFor({ timeout: 3000 });
   });
 });
