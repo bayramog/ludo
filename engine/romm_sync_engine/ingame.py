@@ -183,13 +183,13 @@ class InGame(StateNotes):
     states are in. `log_file` remembers which states the menu made.
     """
 
-    can_save = can_restart = synced = True
+    can_restart = synced = True
     # Set by a shell without a helper of its own that un-pauses the game when
     # Ludo is gone (the desktop's pad-grab.py does).
     keeper = False
 
     def __init__(self, port, content, states_dir, core='', log_file=None,
-                 screenshot_dir=None, quit_twice=True, host='127.0.0.1'):
+                 screenshot_dir=None, quit_twice=True, host='127.0.0.1', can_save=True):
         self.host, self.port = host, port
         self.content = Path(content)
         self.stem = self.content.stem
@@ -198,6 +198,7 @@ class InGame(StateNotes):
         self.log_file = Path(log_file) if log_file else None
         self.screenshot_dir = Path(screenshot_dir) if screenshot_dir else None
         self.quit_twice = quit_twice
+        self.can_save = can_save
         self._guard = None
         self._kept = None
         self.discs = playlist_discs(self.content)

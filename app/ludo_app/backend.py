@@ -15007,7 +15007,9 @@ class LudoBackend:
             os.replace(tmp, spec_path)
             standalone = self._retroarch.standalone_emulator_status(
                 platform_name, self._platform_slug_for(g))
-            self._ingame.steam_starts((standalone or {}).get('key') or '')
+            # PCSX2 gives way to the core at times (build_pcsx2_launch_command).
+            on_core = not standalone or (standalone.get('optional') and '-L' in cmd)
+            self._ingame.steam_starts('' if on_core else standalone.get('key') or '')
             if resume:
                 self._ingame.continue_there()
             # Remember an explicit disc choice so the next plain Play resumes it.

@@ -119,7 +119,9 @@ def command(executable, target):
 
 
 def prepare(executable, bios_dir, run=subprocess.run, env=None):
-    """Install the PS3 firmware if it isn't yet. An error message, or None."""
+    """Install the PS3 firmware if it isn't yet, and keep RPCS3's welcome window
+    off the game. An error message, or None."""
+    rpcs3_common.hide_welcome(config_dir(executable))
     return rpcs3_common.install_firmware(
         rpcs3_common.drive(config_dir(executable), 'dev_flash'), bios_dir,
         lambda folder, args: argv(executable, args, [(folder, 'ro')]), run, env)

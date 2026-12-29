@@ -11728,7 +11728,27 @@ class RetroArchInterface(_SwitchAddOns):
             shots = Path(cfg_dir or '.') / str(shots).lstrip(':').lstrip('/\\')
         return ingame.InGame(
             self.port, content, folder, core_name or '', log_file, shots,
-            quit_twice=self._retroarch_cfg_value('quit_press_twice') != 'false')
+            quit_twice=self._retroarch_cfg_value('quit_press_twice') != 'false',
+            can_save=self._core_saves_states(core_name))
+
+    def _core_saves_states(self, core_name):
+        """Will RetroArch save states with this core? It goes by the core's
+        .info file (the one `_info_dir_override` has it read), and refuses
+        without a word on the network."""
+        if not core_name or self._retroarch_cfg_value('core_info_savestate_bypass') == 'true':
+            return True
+        text = ''
+        try:
+            cfg_dir = self.find_retroarch_config_dir()
+            own = self._configured_info_dir(cfg_dir) if cfg_dir else None
+            info = own / f'{core_name}_libretro.info' if own else None
+            if info and info.is_file():
+                text = info.read_text(encoding='utf-8', errors='replace')
+            if not self._INFO_SYSTEMID.search(text):
+                text = self._core_info_text(core_name)
+        except OSError as e:
+            logging.debug(f"[ingame] {core_name}'s info not read: {e}")
+        return not re.search(r'^\s*savestate\s*=\s*"?false', text, re.M)
 
     def _standalone_save_roots(self, key):
         """The folders the games of this emulator save in. Best effort: they
@@ -11745,7 +11765,14 @@ class RetroArchInterface(_SwitchAddOns):
                 return [i.mlc / 'usr/save' for i in cemu_saves.installs(exe or None)]
             if key == 'rpcs3':
                 drive, _ = self.rpcs3_drive()
+                if drive is None and (data := retrodeck_rpcs3.data_dir()):
+                    drive = data / 'dev_hdd0'
                 return [drive / 'home'] if drive else []
+            if key == 'xemu':       # its saves are inside its drive's image
+                return xbox_saves.standalone_hdds()
+            if key == 'vita3k':
+                data = retrodeck_vita3k.data_dir()
+                return [data / 'ux0/user'] if data else []
             if key == xenia.KEY:
                 base = xenia.data_dir(exe)
                 return [xenia.content_dir(base)] if base else []

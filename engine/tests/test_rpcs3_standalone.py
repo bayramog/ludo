@@ -249,10 +249,43 @@ def test_without_retroarch(tmp):
     check('RetroArch there: the cores', (plays(ra), active(ra)), ([None, None], []))
 
 
+def test_welcome(tmp):
+    print("RPCS3's welcome window is off before a game starts, nothing else is")
+    exe = touch(tmp / 'app/rpcs3.AppImage')
+    config = tmp / 'app/portable'
+    config.mkdir()
+    ini = config / 'GuiConfigs/CurrentSettings.ini'
+
+    def after(text):
+        if text is None:
+            ini.unlink(missing_ok=True)
+        else:
+            ini.write_bytes(text)
+        r3.prepare(str(exe), None)
+        return ini.read_bytes()
+
+    off = b'[main_window]\ninfoBoxEnabledWelcome=false\n'
+    check('no settings yet', after(None), off)
+    check('switched on', after(b'[Meta]\na=1\n\n[main_window]\ninfoBoxEnabledWelcome=true\nx=\xe9\n[z]\nb=2\n'),
+          b'[Meta]\na=1\n\n[main_window]\ninfoBoxEnabledWelcome=false\nx=\xe9\n[z]\nb=2\n')
+    check('never saved', after(b'[main_window]\nx=1\n'),
+          b'[main_window]\ninfoBoxEnabledWelcome=false\nx=1\n')
+    check('no such section', after(b'[Meta]\na=1\n'), b'[Meta]\na=1\n' + off)
+    before = ini.stat().st_mtime_ns
+    r3.prepare(str(exe), None)
+    check('already off: not written again', ini.stat().st_mtime_ns, before)
+    real = tmp / 'elsewhere.ini'
+    ini.replace(real)
+    ini.symlink_to(real)
+    real.write_bytes(b'[Meta]\n')
+    r3.prepare(str(exe), None)
+    check('a linked file stays linked', (ini.is_symlink(), real.read_bytes()), (True, b'[Meta]\n' + off))
+
+
 def main():
     test_covers()
     for test in (test_drives, test_config_dir, test_choice_and_launch, test_flatpak_command,
-                 test_link, test_without_retroarch):
+                 test_link, test_without_retroarch, test_welcome):
         with tempfile.TemporaryDirectory() as td:
             test(Path(td))
     print(f"\nFAILED: {', '.join(FAILURES)}" if FAILURES else '\nall passed')
