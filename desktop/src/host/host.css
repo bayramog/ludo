@@ -438,6 +438,11 @@ div.v2pf > div {
   flex-direction: column-reverse;
 }
 
+/* The in-game menu has its buttons along the bottom: only its own messages
+   show over it, and at the top. */
+body.ig-up .desk-toast-host[data-pos] { top: 16px; bottom: auto; }
+body.ig-up .desk-toast:not(.desk-toast-urgent) { display: none; }
+
 /* RomM v2 visual language: dark glass surface, brand-purple accent rail,
    soft elevation and rounded card corners (mirrors the tokens in index.tsx). */
 .desk-toast {

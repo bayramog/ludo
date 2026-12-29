@@ -95,6 +95,36 @@ test("a question still open when a game starts makes way, and comes back after i
   });
 });
 
+test("notices stay off the in-game menu, but for its own", { skip: SKIP }, async () => {
+  const ok = { success: true };
+  const state = { slot: 0, time: 1766000000, before_loading: false, other_core: false, picture: "data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==" };
+  await withPage({
+    ingame_open: { ...ok, rom_id: 1, name: "Home Alone", platform: "SNES", picture: null, last_saved: null, can_save: true, can_restart: true, synced: true, port: 55355, discs: [], disc: 0 },
+    ingame_states: { ...ok, states: [state] }, ingame_running: { running: true },
+    ingame_pause: ok, ingame_resume: ok, ingame_load: { success: false }, ingame_exit: { success: false, message: "" },
+    get_service_status: { connection: "connected", library_progress: { loaded: 13500, total: 17067, platform_name: "Commodore C64" } },
+  }, () => {
+    let combo;
+    window.__combo = () => combo();
+    window.__rommDesktop = { ingame: {
+      onCombo: (cb) => { combo = cb; return () => {}; }, onTick: () => () => {},
+      show: () => window.dispatchEvent(new Event("focus")), hide() {}, back() {},
+    } };
+  }, async (page) => {
+    const notice = page.locator(".desk-toast").first();
+    await notice.waitFor({ timeout: 15000 });
+    await page.evaluate(() => window.__combo());
+    await page.locator('[data-ig="continue"]').waitFor({ timeout: 5000 });
+    assert.ok(await page.locator(".desk-toast").count(), "the notice went by itself");
+    assert.equal(await notice.isVisible(), false);
+    await page.locator('[data-ig="load"]').click();
+    await page.locator(".ig-card").first().click();
+    const own = page.locator(".desk-toast-urgent");
+    await own.waitFor({ timeout: 5000 });
+    assert.ok((await own.boundingBox()).y < 100, "it lies over the buttons");
+  });
+});
+
 test("an open question goes within seconds of a game starting", { skip: SKIP }, async () => {
   const fixtures = { ...conflict(false), game_running: { running: false } };
   await withPage(fixtures, () => {}, async (page) => {
@@ -232,6 +262,9 @@ test("the paused picture is as large as the game was on the screen", { skip: SKI
   let b = await open(svg(896, 672), [896, 672]);
   assert.deepEqual([b.w, b.h], [896, 672]);
   assert.ok(Math.abs(b.left - (b.W - 896) / 2) <= 1 && Math.abs(b.top - (b.H - 672) / 2) <= 1, JSON.stringify(b));
+  // Odd sizes sit where RetroArch puts them, or the game jumps a pixel.
+  b = await open(svg(897, 671), [897, 671]);
+  assert.deepEqual([b.left, b.top], [Math.floor((b.W - 897) / 2), Math.floor((b.H - 671) / 2)]);
   // The console's bare picture, or the whole screen's: as large as fits.
   for (const size of [[256, 224], null]) {
     b = await open(svg(256, 224), size);

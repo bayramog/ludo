@@ -109,6 +109,8 @@ export type ToastOpts = {
   logo?: ReactNode;
   duration?: number;
   critical?: boolean;
+  // Shown even over a screen that keeps notices off itself.
+  urgent?: boolean;
   onClick?: () => void;
   // Accepted for parity with Decky's ToastData so shared callers typecheck.
   // This shell's own chime is unconditional; opting out isn't wired up here.
@@ -177,6 +179,7 @@ export function ToastHost() {
         <div
           key={t.id}
           className={"desk-toast" + (t.critical ? " desk-toast-critical" : "")
+            + (t.urgent ? " desk-toast-urgent" : "")
             // Only a toast that actually does something gets the pointer — most
             // are pure notifications and shouldn't look pressable.
             + (t.onClick ? " desk-toast-clickable" : "")}

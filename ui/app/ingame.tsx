@@ -6,7 +6,8 @@
 // does the window come forward: what the player sees is their game standing
 // still, and the bar rising over it.
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { host, Focusable, ModalRoot, showModal, toaster } from "@ludo/host";
+import { host, Focusable, ModalRoot, showModal } from "@ludo/host";
+import { toaster } from "./toast";
 import { FaCheck, FaCloudUploadAlt, FaCompactDisc, FaFolderOpen, FaPlay, FaRedoAlt, FaRegSave, FaSignOutAlt } from "react-icons/fa";
 import { dateLocale, t } from "./i18n";
 import {
@@ -241,7 +242,7 @@ function InGameMenu({ info, closeModal }: { info: InGameInfo; closeModal?: () =>
 
   // Drawn as large as the game was. It need not have filled the screen: with
   // whole multiples of the console's pixels, or inside a bezel, it doesn't.
-  const [fit, setFit] = useState<{ width: number; height: number } | null>(null);
+  const [fit, setFit] = useState<any>(null);
   useLayoutEffect(() => {
     const size = info.game_size;
     if (!size) return;
@@ -250,7 +251,10 @@ function InGameMenu({ info, closeModal }: { info: InGameInfo; closeModal?: () =>
       // One much smaller than the screen is the console's bare picture, which
       // RetroArch gives when it can't read the screen's: that says nothing.
       const real = size[1] * 2 >= window.innerHeight * px || size[0] * 2 >= window.innerWidth * px;
-      setFit(real ? { width: size[0] / px / z, height: size[1] / px / z } : null);
+      // An odd pixel left over goes to the right and below, as RetroArch has it.
+      const at = (screen: number, own: number) => Math.max(0, Math.floor((Math.round(screen * px) - own) / 2)) / px / z;
+      setFit(real ? { width: size[0] / px / z, height: size[1] / px / z, margin: 0,
+        left: at(window.innerWidth, size[0]), top: at(window.innerHeight, size[1]) } : null);
     };
     measure();
     window.addEventListener('resize', measure);
@@ -343,7 +347,7 @@ function InGameMenu({ info, closeModal }: { info: InGameInfo; closeModal?: () =>
     if (!ok) {
       setFly(null); setUp(true);
       busy.current = false;
-      toaster.toast({ title: t('ingame.loadFailed'), body: t('ingame.loadFailedBody') });
+      toaster.toast({ urgent: true, title: t('ingame.loadFailed'), body: t('ingame.loadFailedBody') });
       return;
     }
     void toGame(0);
@@ -385,7 +389,7 @@ function InGameMenu({ info, closeModal }: { info: InGameInfo; closeModal?: () =>
     busy.current = true;
     let ok = false;
     try { ok = !!(await ingameDisc(i))?.success; } catch { /* reported below */ }
-    if (!ok) { busy.current = false; toaster.toast({ title: t('ingame.discFailed'), body: '' }); return; }
+    if (!ok) { busy.current = false; toaster.toast({ urgent: true, title: t('ingame.discFailed'), body: '' }); return; }
     setDisc(i);
     void toGame();
   }
@@ -401,7 +405,7 @@ function InGameMenu({ info, closeModal }: { info: InGameInfo; closeModal?: () =>
     setExiting(false);
     // Nothing was closed when the save failed: the game is still there.
     const noSave = withSave && !r?.saved;
-    toaster.toast({ title: t(noSave ? 'ingame.saveFailed' : 'ingame.exitFailed'), body: noSave ? t('ingame.saveFailedExit') : '' });
+    toaster.toast({ urgent: true, title: t(noSave ? 'ingame.saveFailed' : 'ingame.exitFailed'), body: noSave ? t('ingame.saveFailedExit') : '' });
   }
 
   // Over the game itself there is no need for a picture of it.
