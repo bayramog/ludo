@@ -1,0 +1,26 @@
+route	phase	linux_host	discovery	install	selection	firmware	profile	launch	disc	save	state	conflict	offline	exit	source	tests	linux_play	windows_play
+retroarch	W3	desktop	config + executable	user Flatpak	override / info / platform	core BIOS gap	user + core paths	content + core	playlist and last disc	per core	manual and auto	P	Q	E	find_retroarch_executable	core_mapping,core_pin_slug,latest_state_shared_folder	open	open
+retrodeck	W3	RetroDECK	Flatpak + configured roots	user Flatpak	ES-DE alternatives	system folder	mapped dirs	menu vs single ROM	playlist	mapped dirs	core	P	Q	E	_retrodeck_core_for_slug	core_mapping,flatpak_launcher_path	open	open
+eden	W3.1	desktop	build scan	external	Switch active + build	firmware + key readiness	selected user and device	fullscreen -g	base with content	user and device	?	P	Q	E	build_standalone_launch_command	eden_users,eden_restore,switch_add_ons,switch_mods	open	open
+ryujinx	W3.1	desktop	Ryubing / Kenji-NX	external	Switch active + build	firmware + key readiness	current user	bare ROM argument	base with content	committed user data	?	P	Q	E	standalone_emulator_status	ryujinx,switch_add_ons,switch_mods	open	open
+cemu	W3.2	desktop	standalone builds	external	native or core	?	MLC account	fullscreen -g	RPX or packaged	account and common	?	P	Q	E	wiiu_on_core	cemu_standalone,cemu_saves,wiiu_launch_path	open	open
+cemu-rd	W3.2	RetroDECK	bundled	bundle	bundled options	?	MLC account	bundle options	RPX or packaged	account and common	?	P	Q	E	build_standalone_launch_command	retrodeck_cemu,cemu_sync	open	open
+cemu-core	W3.2	libretro	available core	core	explicit or fallback	core	core account	one resolved file	RPX or packaged	WiiUUnit	core	P	Q	E	wiiu_on_core	wiiu_core,wiiu_roms_folder	open	open
+pcsx2	W3.3	desktop	version + gamecfg	external	optional pin + fallback	region BIOS	slot 1	game config	selected disc	per-game card	?	P	Q	E	build_pcsx2_launch_command	pcsx2_standalone,ps2_channels,ps2_memcard	open	open
+armsx2	W3.3	ARM only	ARM build	external	ARM version check	region BIOS	slot 1	game config	selected disc	per-game card	?	P	Q	E	build_pcsx2_launch_command	pcsx2_standalone	open	open
+ps2-core	W3.3	libretro	installed cores	core	LRPS2 / ParaLLEl PS2 / PCEE2	region BIOS	card directory	core	playlist	Ps2Unit	core	P	Q	E	_ensure_pcee2_card	pcee2_card,ps2_sync,ps2_channels	open	open
+rpcs3	W3.4	desktop	portable + VFS	external	optional pin + fallback	prepare firmware	dev_hdd0 user	game root	disc or installed	Ps3Unit	?	P	Q	E	_pinned_standalone_status	rpcs3_standalone,ps3_launch_path,ps3_add_ons,ps3_saves	open	open
+rpcs3-rd	W3.4	RetroDECK	bundled	bundle	component	prepare firmware	dev_hdd0 user	bundle game root	disc or installed	Ps3Unit	?	P	Q	E	_retrodeck_emulator_status	retrodeck_rpcs3,ps3_saves	open	open
+rpcs3-core	W3.4	libretro	core index	core	core or pin	core	core drive	core	game root	PS3 title	core	P	Q	E	_ps3_bases	ps3_launch_path,ps3_saves	open	open
+xenia	W3.5	desktop	plain binary	external	Canary build	?	signed-in profile	absolute path	disc / folder / package	header + content	?	P	Q	E	_xbox360_units	xbox360_launch_path,xbox360_saves	open	open
+xemu-rd	W3.6	RetroDECK	component	bundle	bundled	BIOS + drive	title and console	prepared image	disc image	HDD title	?	P	Q	E	_xbox_collect	retrodeck_xemu,xbox_saves	open	open
+xemu-core	W3.6	libretro	core index	core	xemu	system directory	title and console	core	disc image	XboxUnit	core	P	Q	E	_xbox_images	xbox_saves,unit_channels	open	open
+hakux-lr	W3.6	Linux KVM	GitHub archive	Linux-only download	KVM check on x64	system directory	title	guarded core	disc image	folder drive	core	P	Q	E	_hakux_blocker	hakux,github_cores	open	open
+vita3k-rd	W3.7	RetroDECK	bundled	bundle + game	component	firmware	ux0 user	install then title ID	game source	VitaUnit	?	P	Q	E	_vita_standalone	retrodeck_vita3k,vita_launch_path,vita_saves	open	open
+vita3k-core	W3.7	libretro	core index	core	core	core	core paths	core	game source	VitaUnit	core	P	Q	E	_vita_base	vita_launch_path,vita_saves	open	open
+ppsspp-external	W5.1	desktop + RetroDECK	SAVEDATA directories	external	save roots	?	serial / slot	external	?	deduplicate linked roots	?	restore guard	Q	busy check	_psp_standalone_savedata_dirs	folder_saves,restore_folder	open	open
+ppsspp-core	W5.1	libretro	core index	core	core	core	serial / slot	core	game source	PspUnit	core	P	Q	E	_psp_savedata_dirs	folder_saves,unit_channels	open	open
+dolphin-gc	W5.1	libretro	core index	core	core	core	GCI folder	core	multi-disc	GciUnit	core	P	Q	E	_pack_gci_unit	gamecube_sync,dolphin_state_dir	open	open
+dolphin-wii	W5.1	libretro	core index	core	core	core	title ID	core	disc	WiiUnit	core	P	Q	E	_wii_units	wii_saves,dolphin_state_dir	open	open
+citra-azahar	W5.1	libretro	core and save roots	core	core	core	title ID	core	game file	title + extdata	core	P	Q	E	_n3ds_unit_for	folder_saves,unit_channels	open	open
+flycast	W5.1	libretro	core index	core	core	core	per-game VMU	core	playlist	per-game VMU	core	P	Q	E	_ensure_per_game_vmu	dreamcast_sync,playlist_monitoring	open	open

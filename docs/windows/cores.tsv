@@ -1,0 +1,70 @@
+core	routes	exact_names	keywords
+4do	retroarch	3DO	-
+beetle_lynx	retroarch	Atari - Lynx	-
+beetle_ngp	retroarch	-	neo geo pocket
+beetle_pce	retroarch	NEC - PC Engine|NEC - TurboGrafx-16	pc engine|turbografx
+beetle_pce_fast	retroarch	NEC - PC Engine|NEC - TurboGrafx-16	pc engine|turbografx
+beetle_psx	retroarch	PlayStation|Sony - PlayStation	playstation|psx|ps1
+beetle_psx_hw	retroarch	PlayStation|Sony - PlayStation	playstation|psx|ps1
+beetle_saturn	retroarch	Sega Saturn|Sega - Saturn	saturn
+blastem	retroarch	Sega Genesis|Sega - Genesis|Sega - Mega Drive	genesis|mega drive
+bluemsx	retroarch	Microsoft - MSX	msx
+bsnes	retroarch	Super Nintendo Entertainment System|Nintendo - Super Nintendo Entertainment System	snes|super nintendo|super famicom
+cemu	cemu-core	Nintendo Wii U|Wii U|wiiu	wii u|wiiu
+citra	citra-azahar	Nintendo - Nintendo 3DS|Nintendo 3DS|3ds|n3ds	-
+desmume	retroarch	Nintendo DS|Nintendo - Nintendo DS|nds	nintendo ds|nds
+dolphin	dolphin-gc,dolphin-wii	Nintendo GameCube|Nintendo - GameCube	wii|gamecube
+dosbox_pure	retroarch	-	win3|windows 3.
+fbalpha	retroarch	Arcade|FinalBurn Alpha	arcade|finalburn|neo geo
+fbneo	retroarch	Arcade|MAME|FinalBurn Neo|FinalBurn Alpha|SNK - Neo Geo	arcade|mame|finalburn|model 2|model2|neo geo|neo geo cd
+fceumm	retroarch	Nintendo Entertainment System|Nintendo - Nintendo Entertainment System	nes|nintendo entertainment
+flycast	flycast	Sega Dreamcast|Sega - Dreamcast	dreamcast|naomi|atomiswave
+fmsx	retroarch	Microsoft - MSX	msx
+fsuae	retroarch	Commodore - Amiga	-
+gambatte	retroarch	Game Boy|Game Boy Color|Nintendo - Game Boy|Nintendo - Game Boy Color	game boy color|gbc|game boy|gb
+genesis_plus_gx	retroarch	Sega Genesis|Sega - Genesis|Sega - Mega Drive|Sega - Mega-CD|Sega - CD	genesis|mega drive|master system|game gear|sega cd
+hakux-lr	hakux-lr	Xbox|Microsoft Xbox|Microsoft - Xbox|xbox	-
+handy	retroarch	Atari - Lynx	-
+kronos	retroarch	Sega Saturn|Sega - Saturn	saturn|st-v
+mame	retroarch	Arcade|MAME|AdvanceMAME|SNK - Neo Geo	arcade|mame|model 2|model2|neo geo
+mame2003	retroarch	AdvanceMAME	-
+mame2003_plus	retroarch	AdvanceMAME	-
+mednafen_ngp	retroarch	-	neo geo pocket
+mednafen_pce	retroarch	-	pc engine|turbografx
+mednafen_pce_fast	retroarch	-	pc engine|turbografx
+mednafen_psx	retroarch	-	playstation|psx|ps1
+mednafen_psx_hw	retroarch	-	playstation|psx|ps1
+mednafen_saturn	retroarch	-	saturn
+melonds	retroarch	Nintendo DS|Nintendo - Nintendo DS|nds	nintendo ds|nds
+melondsds	retroarch	Nintendo DS|Nintendo - Nintendo DS|nds	nintendo ds|nds
+mesen	retroarch	Nintendo Entertainment System|Nintendo - Nintendo Entertainment System	nes|nintendo entertainment
+mesen-s	retroarch	Super Nintendo Entertainment System|Nintendo - Super Nintendo Entertainment System	snes|super nintendo|super famicom
+mgba	retroarch	Game Boy Advance|Nintendo - Game Boy Advance	game boy advance|gba
+mupen64plus_next	retroarch	Nintendo 64|Nintendo - Nintendo 64	n64|nintendo 64
+neocd	retroarch	-	neo geo cd
+nestopia	retroarch	Nintendo Entertainment System|Nintendo - Nintendo Entertainment System	nes|nintendo entertainment
+opera	retroarch	3DO	-
+parallel_n64	retroarch	Nintendo 64|Nintendo - Nintendo 64	n64|nintendo 64
+pcee2	ps2-core	PlayStation 2|Sony - PlayStation 2	playstation 2|ps2
+pcsx2	ps2-core	PlayStation 2|Sony - PlayStation 2	playstation 2|ps2
+pcsx_rearmed	retroarch	PlayStation|Sony - PlayStation	playstation|psx|ps1
+picodrive	retroarch	Sega Genesis|Sega - Genesis|Sega - Mega Drive|Sega - Mega-CD|Sega - CD	genesis|mega drive|master system|game gear|sega cd|32x
+play	retroarch	PlayStation 2|Sony - PlayStation 2	playstation 2|ps2
+ppsspp	ppsspp-core	Sony - PlayStation Portable	playstation portable|psp
+prosystem	retroarch	Atari - 7800	-
+puae	retroarch	Commodore - Amiga	-
+redream	retroarch	Sega Dreamcast|Sega - Dreamcast	dreamcast
+retro8	retroarch	-	pico-8|pico8
+rpcs3	rpcs3-core	PlayStation 3|Sony PlayStation 3|Sony - PlayStation 3|ps3	playstation 3|ps3
+sameboy	retroarch	Game Boy|Game Boy Color|Nintendo - Game Boy|Nintendo - Game Boy Color	game boy color|gbc|game boy|gb
+snes9x	retroarch	Super Nintendo Entertainment System|Nintendo - Super Nintendo Entertainment System	snes|super nintendo|super famicom
+stella	retroarch	Atari 2600|Atari - 2600	-
+supermodel	retroarch	-	model 3|model3
+swanstation	retroarch	PlayStation|Sony - PlayStation	playstation|psx|ps1
+tgbdual	retroarch	Game Boy|Game Boy Color|Nintendo - Game Boy|Nintendo - Game Boy Color	game boy color|gbc|game boy|gb
+vba_next	retroarch	Game Boy Advance|Nintendo - Game Boy Advance	game boy advance|gba
+vbam	retroarch	Game Boy Advance|Nintendo - Game Boy Advance	game boy advance|gba
+vita3k	vita3k-core	PlayStation Vita|Sony PlayStation Vita|Sony - PlayStation Vita|psvita|vita	playstation vita|ps vita|psvita
+xemu	xemu-core	Xbox|Microsoft Xbox|Microsoft - Xbox|xbox	-
+yabasanshiro	retroarch	-	saturn
+yabause	retroarch	-	saturn
