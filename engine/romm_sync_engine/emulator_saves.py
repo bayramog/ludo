@@ -29,6 +29,7 @@ import re
 import shutil
 import signal
 import time
+import uuid
 import zipfile
 from pathlib import Path
 
@@ -1521,10 +1522,7 @@ def unpack_save(zip_path, title_id, extra_data_dir=None, backup_dir=None):
         replaced = {part: existing for part, (_prefix, existing) in parts.items()
                     if _newest_mtime(existing) is not None}
         if backup_dir is not None and replaced:
-            backup_dir = Path(backup_dir)
-            backup_dir.mkdir(parents=True, exist_ok=True)
-            backup = backup_dir / f"{title_id}-{int(time.time())}.zip"
-            pack_parts(replaced, title, backup)
+            backup = backup_parts(replaced, title_id, backup_dir)
 
         for staging, existing in staged:
             swap_in(staging, existing)
@@ -1629,6 +1627,12 @@ def pack_parts(parts, title_id, destination):
     title = str(title_id).upper()
     return _pack_folders([(title if part == 'account' else f'device/{title}', folder)
                           for part, folder in parts.items()], destination)
+
+
+def backup_parts(parts, title_id, backup_dir, *, name=None):
+    """Keep each replaced save, even when several restores run in one second."""
+    filename = f'{name or title_id}-{int(time.time())}-{uuid.uuid4().hex}.zip'
+    return pack_parts(parts, title_id, Path(backup_dir) / filename)
 
 
 def _pack_folders(folders, destination):

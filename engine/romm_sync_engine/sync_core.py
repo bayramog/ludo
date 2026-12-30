@@ -22023,7 +22023,10 @@ class AutoSyncManager(_SwitchAddOns):
         try:
             url = urljoin(self.romm_client.base_url, f"/api/roms/{entry.get('rom_id')}")
             r = self.romm_client.session.get(url, timeout=15)
-            if (r.status_code == 200 and not (r.json().get('user_saves') or [])
+            # Only a primary save can satisfy this automatic restore.
+            if (r.status_code == 200
+                    and not any(not isinstance(s, dict) or _is_battery_save_slot(s.get('slot'))
+                                for s in (r.json().get('user_saves') or []))
                     and not self._channel_holds_save(entry.get('rom_file_id'))):
                 self._set_eden_awaiting_restore(title_id)
                 return False
@@ -22930,9 +22933,19 @@ class AutoSyncManager(_SwitchAddOns):
         what the device has only when it is newer and different, and the
         others are left on the server untouched.
         """
+        drop = set()
         groups = {}
         for op in operations:
-            if op.get('slot') != 'autosave':
+            slot = op.get('slot')
+            if slot != 'autosave':
+                # RomM can offer every named slot, but Eden and Ryujinx
+                # replace the whole title directory on each restore.
+                if (op.get('action') in ('download', 'conflict')
+                        and not _is_battery_save_slot(slot)):
+                    platform = _platform_of(self._game_for_rom(op.get('rom_id')))
+                    emulator = str(op.get('emulator') or '').strip().lower()
+                    if platform == 'switch' or (not platform and emulator in switch_emulators.KEYS):
+                        drop.add(id(op))
                 continue
             game = self._game_for_rom(op.get('rom_id'))
             if not game or _platform_of(game) not in self.TILE_SAVE_PLATFORMS:
@@ -22943,7 +22956,6 @@ class AutoSyncManager(_SwitchAddOns):
             for owner in dict.fromkeys(owners.values()):
                 ids = {i for i, o in owners.items() if o == owner}
                 split.append((main, ids, [op for op in ops if op.get('rom_id') in ids]))
-        drop = set()
         foreign = self.__dict__.get('_foreign_saves', ())
         for main, ids, ops in split:
             local = next((e for e in inventory
