@@ -18046,7 +18046,7 @@ class AutoSyncManager(_SwitchAddOns):
             server_hash = RomMClient.compute_content_hash(staged)
             card_path.parent.mkdir(parents=True, exist_ok=True)
             if card_path.is_file():
-                shutil.copy2(card_path, str(card_path) + '.backup')
+                ps2_memcard.backup_card(card_path)
             shutil.copyfile(staged, card_path)
         except (ps2_memcard.CardError, OSError) as e:
             self.log(f"⚠️ Save-sync: could not restore {file_name}: {e}")
@@ -18496,7 +18496,7 @@ class AutoSyncManager(_SwitchAddOns):
             return None
         if not got:
             return None
-        out = Path(backups) / f"{got[0].save_id.lower()}-{int(time.time())}.zip"
+        out = folder_saves.backup_path(backups, got[0].save_id.lower(), '.zip')
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(got[1])
         return out
@@ -18611,8 +18611,8 @@ class AutoSyncManager(_SwitchAddOns):
             try:
                 here = self._ps3_collect_as(serial, (game, disc), base)
                 if here:
-                    out = (Path(backups) / 'ps3' / str(n)
-                           / f"{game.title_id.lower()}-{int(time.time())}.zip")
+                    out = folder_saves.backup_path(
+                        Path(backups) / 'ps3' / str(n), game.title_id.lower(), '.zip')
                     out.parent.mkdir(parents=True, exist_ok=True)
                     out.write_bytes(here[0])
                 base.mkdir(parents=True, exist_ok=True)
@@ -18701,8 +18701,7 @@ class AutoSyncManager(_SwitchAddOns):
         game, source = found
         here = self._vita_collect(rom_id)
         if here:
-            out = (Path(backups) / 'psvita'
-                   / f"{game.title_id.lower()}-{int(time.time())}.zip")
+            out = folder_saves.backup_path(Path(backups) / 'psvita', game.title_id.lower(), '.zip')
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_bytes(here[0])
         base.mkdir(parents=True, exist_ok=True)
@@ -19330,7 +19329,7 @@ class AutoSyncManager(_SwitchAddOns):
         if not got:
             return None
         game, result = got
-        out = Path(backups) / 'wii' / f"{game.title_id.lower()}-{int(time.time())}.zip"
+        out = folder_saves.backup_path(Path(backups) / 'wii', game.title_id.lower(), '.zip')
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(result.data)
         return out
@@ -22922,6 +22921,26 @@ class AutoSyncManager(_SwitchAddOns):
         except (TypeError, ValueError):
             return None
 
+    def _is_named_unit_save(self, op, game=None):
+        """A separate RomM slot that would overwrite the active card or folders.
+
+        Check the artifact too. A plain file on the same platform may have
+        its own destination. Explicit restores can still select any slot.
+        """
+        if _is_battery_save_slot(op.get('slot')):
+            return False
+        if game is None:
+            game = self._game_for_rom(op.get('rom_id'))
+        platform = _platform_of(game)
+        if not platform:
+            return self._is_standalone_emulator(op.get('emulator'))
+        if platform not in unit_channels.UNITS:
+            return False
+        name = str(op.get('file_name') or '').lower()
+        return (platform in ('switch', 'wiiu') or name.endswith('.zip')
+                or (platform == 'ps2' and name.endswith('.ps2'))
+                or (platform == 'gamecube' and name.endswith('.gci')))
+
     def _pick_tile_saves(self, operations, inventory):
         """One save per grouped game, or per title where its versions differ.
 
@@ -22938,14 +22957,9 @@ class AutoSyncManager(_SwitchAddOns):
         for op in operations:
             slot = op.get('slot')
             if slot != 'autosave':
-                # RomM can offer every named slot, but Eden and Ryujinx
-                # replace the whole title directory on each restore.
                 if (op.get('action') in ('download', 'conflict')
-                        and not _is_battery_save_slot(slot)):
-                    platform = _platform_of(self._game_for_rom(op.get('rom_id')))
-                    emulator = str(op.get('emulator') or '').strip().lower()
-                    if platform == 'switch' or (not platform and emulator in switch_emulators.KEYS):
-                        drop.add(id(op))
+                        and self._is_named_unit_save(op)):
+                    drop.add(id(op))
                 continue
             game = self._game_for_rom(op.get('rom_id'))
             if not game or _platform_of(game) not in self.TILE_SAVE_PLATFORMS:
@@ -23767,6 +23781,16 @@ class AutoSyncManager(_SwitchAddOns):
                     # A real console's are encrypted: the latest of the others.
                     user_saves = [s for s in user_saves if isinstance(s, dict) and str(
                         s.get('emulator') or '').lower() != shadps4.CONSOLE]
+
+                # Filter before ranking revisions. A newer checkpoint can
+                # otherwise hide the primary save or overwrite it at Play.
+                if user_saves and _platform_of(game) in unit_channels.UNITS:
+                    user_saves = [s for s in user_saves if isinstance(s, dict)
+                                  and not self._is_named_unit_save(s, game)]
+                    if not user_saves:
+                        # A channel may still hold the primary save.
+                        self._save_in_channel(
+                            rom_id, self.settings.get('Device', 'device_id', '') or None)
 
                 # Per-member selection: a multi-file/region ROM holds one save per
                 # member file, so pick the latest of EACH member (not one global

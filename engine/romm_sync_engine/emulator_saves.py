@@ -29,11 +29,10 @@ import re
 import shutil
 import signal
 import time
-import uuid
 import zipfile
 from pathlib import Path
 
-from . import ryujinx, switch_bios, switch_emulators, title_ids
+from . import folder_saves, ryujinx, switch_bios, switch_emulators, title_ids
 from .paths import machine_cache_dir
 
 log = logging.getLogger(__name__)
@@ -1631,8 +1630,8 @@ def pack_parts(parts, title_id, destination):
 
 def backup_parts(parts, title_id, backup_dir, *, name=None):
     """Keep each replaced save, even when several restores run in one second."""
-    filename = f'{name or title_id}-{int(time.time())}-{uuid.uuid4().hex}.zip'
-    return pack_parts(parts, title_id, Path(backup_dir) / filename)
+    dest = folder_saves.backup_path(backup_dir, name or title_id, '.zip')
+    return pack_parts(parts, title_id, dest)
 
 
 def _pack_folders(folders, destination):
