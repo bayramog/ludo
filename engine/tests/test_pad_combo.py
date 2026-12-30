@@ -107,6 +107,13 @@ def test_ones_own_buttons_with_a_trigger_that_is_an_axis():
         done(w, [pad])
 
 
+def test_it_loads_where_there_is_no_fcntl():
+    import subprocess
+    subprocess.run([sys.executable, '-c',
+                    'import sys; sys.modules["fcntl"] = None; from romm_sync_engine import pad_combo'],
+                   check=True, cwd=Path(__file__).resolve().parents[1])
+
+
 def test_what_can_be_a_combination():
     assert P.valid(['select', 'r1']) == ['select', 'r1']
     assert P.valid(('a', 'b', 'l2')) == ['a', 'b', 'l2']

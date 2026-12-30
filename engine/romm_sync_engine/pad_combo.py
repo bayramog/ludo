@@ -5,7 +5,6 @@ tells its own pages nothing. The pad Steam makes for the game is an ordinary
 input device though, and anyone may listen to it. The desktop shell reads its
 pads itself (desktop/electron/ingame.cjs).
 """
-import fcntl
 import logging
 import os
 import select
@@ -76,6 +75,7 @@ def pads(names=DEFAULT):
 
 def _axis_top(fd, axis):
     """How far an axis goes, asked of the kernel (EVIOCGABS)."""
+    import fcntl        # not on Windows, where this module is still imported
     try:
         info = fcntl.ioctl(fd, 2 << 30 | 24 << 16 | 0x45 << 8 | 0x40 + axis, bytes(24))
         return struct.unpack('<6i', info)[2] or 255
