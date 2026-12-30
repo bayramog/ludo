@@ -16,7 +16,7 @@ const kwin = require("./kwin.cjs");
 // native-input.cjs's buttons by the names the setting has (engine pad_combo.py).
 const NAMES = { 1: "a", 2: "b", 3: "x", 4: "y", 5: "start", 6: "select", 7: "l2", 8: "r2",
   9: "l1", 10: "r1", 15: "l3", 16: "r3" };
-const HOLD_MS = 900;
+const HOLD_MS = 350;
 // How long KWin gets to change over before it is done the other way.
 const KWIN_MS = 400;
 

@@ -17,8 +17,10 @@ import time
 CODES = {'a': 0x130, 'b': 0x131, 'x': 0x133, 'y': 0x134, 'l1': 0x136, 'r1': 0x137,
          'l2': 0x138, 'r2': 0x139, 'select': 0x13a, 'start': 0x13b,
          'l3': 0x13d, 'r3': 0x13e}
-# Triggers are an axis on most pads, a key on some.
-AXES = {'l2': 0x02, 'r2': 0x05}
+# Triggers are an axis on most pads, a key on some. Which axis: triggers().
+Z_RZ = {'l2': 0x02, 'r2': 0x05}
+BRAKE_GAS = {'l2': 0x0a, 'r2': 0x09}
+RX = 0x03
 PULLED = 0.3
 DEFAULT = ('l3', 'r3')
 
@@ -31,7 +33,7 @@ def valid(names):
     return list(names) if len(known) == len(names) and 2 <= len(names) <= 3 else None
 
 
-HOLD = 0.9
+HOLD = 0.35
 RESCAN = 2.0
 # How long a game may take to show up, and how often to look whether it's there.
 GRACE = 90.0
@@ -55,13 +57,27 @@ def _bits(node, kind):
     return bits
 
 
+def triggers(node):
+    """Name → axis of a pad's triggers. Where it has GAS and BRAKE, or no RX,
+    its Z and RZ are the right stick (an Xbox pad on Bluetooth). The desktop
+    shell has the same rule (desktop/electron/native-input.cjs)."""
+    axes = _bits(node, 'abs')
+    if any(axes >> a & 1 for a in BRAKE_GAS.values()):
+        found = BRAKE_GAS
+    elif axes and not axes >> RX & 1:
+        found = {}
+    else:
+        found = Z_RZ
+    return {n: a for n, a in found.items() if not axes or axes >> a & 1}
+
+
 def _has(node, names):
     keys = _bits(node, 'key')
     # Any pad has this one. A keyboard has none of them, a mouse has others.
     if not keys >> CODES['a'] & 1:
         return False
-    axes = _bits(node, 'abs')
-    return all(keys >> CODES[n] & 1 or (n in AXES and axes >> AXES[n] & 1) for n in names)
+    axes = triggers(node) if _bits(node, 'abs') else {}
+    return all(keys >> CODES[n] & 1 or n in axes for n in names)
 
 
 def pads(names=DEFAULT):
@@ -91,7 +107,7 @@ class ComboWatch:
         self._on_hold, self._alive, self._find = on_hold, alive, find
         self._buttons = tuple(buttons)
         self._keys = {CODES[n]: n for n in buttons}
-        self._axes = {AXES[n]: n for n in buttons if n in AXES}
+        self._axes = {}     # fd → axis → name, of its triggers among them
         self._tops = {}     # (fd, axis) → how far it goes
         self._stop = threading.Event()
         self._fds = {}      # path → fd
@@ -142,13 +158,16 @@ class ComboWatch:
             if path in self._fds:
                 continue
             try:
-                self._fds[path] = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+                fd = self._fds[path] = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+                self._axes[fd] = {a: n for n, a in triggers(os.path.basename(path)).items()
+                                  if n in self._buttons}
             except OSError as e:
                 logging.debug(f"[ingame] {path} not readable: {e}")
 
     def _close(self, path):
         fd = self._fds.pop(path)
         self._held.pop(fd, None)
+        self._axes.pop(fd, None)
         for key in [k for k in self._tops if k[0] == fd]:
             del self._tops[key]
         os.close(fd)
@@ -174,10 +193,10 @@ class ComboWatch:
             for *_, kind, code, value in _EVENT.iter_unpack(data[:len(data) // _EVENT.size * _EVENT.size]):
                 if kind == 1 and code in self._keys:
                     name, down = self._keys[code], bool(value)
-                elif kind == 3 and code in self._axes:
+                elif kind == 3 and code in self._axes[fd]:
                     if (fd, code) not in self._tops:
                         self._tops[fd, code] = _axis_top(fd, code)
-                    name, down = self._axes[code], value > PULLED * self._tops[fd, code]
+                    name, down = self._axes[fd][code], value > PULLED * self._tops[fd, code]
                 else:
                     continue
                 (held.add if down else held.discard)(name)

@@ -8,7 +8,11 @@ import { UserMenuRow } from "./kit";
 import { ChoiceModal } from "./pages/emulators";
 import { V2 } from "./theme";
 
-const HOLD_MS = 1000;
+const HOLD_MS = 700;
+// Once one is let go, how long the others get before the window closes anyway.
+const LET_GO_MS = 400;
+// The bar waits this long, so a button on its way to the others doesn't flash it.
+const BAR_AFTER_MS = 120;
 // By the names the backend has (pad_combo.py), in the order they are shown.
 const NAMES: Record<string, string> = {
   select: 'Select', start: 'Start', l1: 'L1', r1: 'R1', l2: 'L2', r2: 'R2', l3: 'L3', r3: 'R3',
@@ -59,7 +63,7 @@ function Cap({ children, on }: { children?: any; on?: boolean }) {
 function HoldButtonsModal({ onPick, closeModal }: { onPick: (buttons: string[]) => void; closeModal?: () => void }) {
   const [held, setHeld] = useState<string[]>([]);
   const [done, setDone] = useState(false);
-  const now = useRef({ held: [] as string[], most: 0, done: false, timer: undefined as any });
+  const now = useRef({ held: [] as string[], most: 0, done: false, closing: false, timer: undefined as any });
   const pressed = useRef<string[]>([]);      // where the page is told of each button
 
   const show = (all: string[]) => {
@@ -67,7 +71,14 @@ function HoldButtonsModal({ onPick, closeModal }: { onPick: (buttons: string[]) 
     if (was.join() === next.join()) return;
     s.held = next;
     // Stays until they are let go, or that would act on the page behind.
-    if (s.done) { if (!next.length) closeModal?.(); return; }
+    if (s.done) {
+      if (!next.length) { clearTimeout(s.timer); closeModal?.(); }
+      else if (next.length < was.length && !s.closing) {
+        s.closing = true;
+        s.timer = setTimeout(() => closeModal?.(), LET_GO_MS);
+      }
+      return;
+    }
     clearTimeout(s.timer);
     // B by itself is still the way back.
     if (!next.length && s.most === 1 && was[0] === 'b') { closeModal?.(); return; }
@@ -112,7 +123,7 @@ function HoldButtonsModal({ onPick, closeModal }: { onPick: (buttons: string[]) 
         <div style={{ height: '3px', margin: '4px 12px 12px', borderRadius: '2px', background: 'rgba(255,255,255,0.08)' }}>
           {enough && <div key={held.join()} style={{
             height: '100%', borderRadius: '2px', background: V2.brand,
-            ...(done ? { width: '100%' } : { animation: `igbFill ${HOLD_MS}ms linear both` }),
+            ...(done ? { width: '100%' } : { animation: `igbFill ${HOLD_MS - BAR_AFTER_MS}ms linear ${BAR_AFTER_MS}ms both` }),
           }} />}
         </div>
       </Focusable>

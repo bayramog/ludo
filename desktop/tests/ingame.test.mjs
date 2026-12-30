@@ -208,6 +208,14 @@ test("while buttons are being chosen the pads tell only that window", () => {
   assert.equal(p.heard.at(-1), "2+", "back to normal");
 });
 
+test("what is down before choosing starts is no part of it, until let go", () => {
+  const p = preload(), seen = [];
+  p.pad(7, true); p.pad(8, true);          // as a pad that says so for ever does
+  p.menu.capture((held) => seen.push([...held].join("+")));
+  p.pad(9, true); p.pad(8, false); p.pad(8, true);
+  assert.deepEqual(seen, ["l1", "l1", "l1+r2"]);
+});
+
 test("a button still down when the pads come back is not a press", () => {
   const p = preload();
   const buttons = Array.from({ length: 17 }, () => ({ pressed: false, value: 0 }));

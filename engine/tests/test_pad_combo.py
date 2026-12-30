@@ -94,7 +94,7 @@ def test_ones_own_buttons_with_a_trigger_that_is_an_axis():
     P.HOLD, was = 0.1, P.HOLD
 
     def pull(value):
-        os.write(pad, struct.pack('llHHi', 0, 0, 3, P.AXES['r2'], value))
+        os.write(pad, struct.pack('llHHi', 0, 0, 3, P.Z_RZ['r2'], value))
     try:
         press(pad, L3, R3, P.CODES['select']), pull(20), time.sleep(0.4)
         assert not fired                        # a finger resting on it
@@ -138,11 +138,16 @@ def test_only_devices_with_all_the_buttons():
         device('event3', 1, 30, 200)
         device('event7', A, L3, R3, 0x13c)
         device('event8', A, R3)
-        device('event7', 0, 1, 5, kind='abs')
+        device('event7', 0, 1, 3, 4, 5, kind='abs')
         device('event9', L3, R3)                # not a pad
         assert P.pads() == ['/dev/input/event7']
         assert P.pads(['r3', 'r2']) == ['/dev/input/event7']
         assert P.pads(['r3', 'l2']) == []
+        # An Xbox pad on Bluetooth: Z and RZ are its right stick.
+        device('event5', 0, 1, 2, 5, 9, 10, 16, 17, kind='abs')
+        assert P.triggers('event5') == {'l2': 10, 'r2': 9}
+        device('event6', 0, 1, 2, 5, 16, 17, kind='abs')
+        assert P.triggers('event6') == {}
     finally:
         P._INPUT = was
 
