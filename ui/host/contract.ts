@@ -279,7 +279,9 @@ export type LauncherHooks = {
    */
   // closeAfter: this shell was started only to run this game (a desktop
   // shortcut's --launch), so it may close once the game's saves are synced.
-  launchGame(romId: number, name: string, opts?: { closeAfter?: boolean }): void;
+  // Settles once the launch was handed over or given up. A game that isn't
+  // downloaded yet is downloaded first (#170), so that can take hours.
+  launchGame(romId: number, name: string, opts?: { closeAfter?: boolean }): void | Promise<void>;
 };
 
 /**
@@ -297,6 +299,40 @@ export type HostEvents = {
   subscribe(fn: (topic: string) => void): () => void;
 };
 
+/**
+ * Putting Ludo in front of a running game, for the in-game menu.
+ */
+export type HostInGame = {
+  /**
+   * Put the menu up as a page of its own instead of a modal, with the running
+   * game visible behind whatever it leaves clear. Only where Ludo shares its
+   * window with the game (Gaming Mode); undefined elsewhere. It can be taken
+   * off the screen by someone else: the page unmounts then.
+   */
+  present?(page: () => any): void;
+  /** The menu's buttons were held while a game had the screen. Returns unsubscribe. */
+  onCombo(cb: () => void): () => void;
+  /** Which buttons those are; none for []. Only for a shell that listens for
+   *  them itself: elsewhere the backend does. */
+  setButtons?(buttons: string[]): void;
+  /** While buttons are being chosen: `cb` gets those held down on one
+   *  controller, and nothing they do reaches the UI. Returns stop. Undefined
+   *  where the UI's own button events have to do, named by `buttonName`. */
+  capture?(cb: (held: string[]) => void): () => void;
+  /** The name of a GamepadButton, for those a combination can have. */
+  buttonName?(button: number): string | undefined;
+  /** Come in front of the game; the controllers are Ludo's until hide/back.
+   *  A shell that can tell when the game is covered resolves then. */
+  show(port: number | null): void | Promise<void>;
+  /** Give the screen and the controllers back to the game. */
+  hide(): void;
+  /** Fires every second while hidden behind the game. The page's own timers
+   *  can't be used for that: a hidden page gets as few as one a minute. */
+  onTick(cb: () => void): () => void;
+  /** The game is over: be on screen as before it. */
+  back(): void;
+};
+
 /** The shell, as the shared UI sees it. */
 export type HostShell = {
   /** Short identifier for logs and bug reports — never for branching. */
@@ -307,6 +343,8 @@ export type HostShell = {
   readonly launcher: HostLauncher;
   readonly focus: HostFocus;
   readonly events: HostEvents;
+  /** undefined where Ludo can't be shown over a game. */
+  readonly ingame: HostInGame | undefined;
 
   /**
    * The document the UI's focused element actually lives in.

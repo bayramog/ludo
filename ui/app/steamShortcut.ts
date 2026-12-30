@@ -11,7 +11,8 @@ import { useEffect, useState } from "react";
 import { t } from "./i18n";
 import { host } from "@ludo/host";
 import { toaster } from "./toast";
-import { getGameSteamShortcut, setGameSteamShortcut } from "./rpc";
+import { watchTopic } from "./push";
+import { finishSteamAdd, getGameSteamShortcut, getPendingSteamAdds, setGameSteamShortcut } from "./rpc";
 
 export type GameSteamShortcut = {
   /** False where this shell has no way to add one; hide the action. */
@@ -25,8 +26,43 @@ function viaVdf(): boolean {
   return !!host.capabilities.shortcutTile;
 }
 
-export function useGameSteamShortcut(romId: number | undefined, name: string, enabled: boolean): GameSteamShortcut {
-  const supported = enabled && romId != null && (viaVdf() || host.launcher.available);
+/** Can this shell give games their own shortcut at all? */
+export const steamShortcutsSupported = () => viaVdf() || host.launcher.available;
+
+/**
+ * Add the shortcuts of games downloaded with "Add games you download" on, as
+ * the backend reports them. No toasts: a collection can bring dozens. One that
+ * fails stays with the backend, for the next nudge or start. Returns stop.
+ */
+export function startSteamAutoAdd(): () => void {
+  let running: Promise<void> | null = null;
+  const add = async () => {
+    if (!steamShortcutsSupported()) return;
+    for (const romId of (await getPendingSteamAdds()) || []) {
+      try {
+        let ok = false;
+        if (viaVdf()) {
+          const spec = host.app.launchSpec();
+          if (!spec?.exe) return;
+          ok = !!(await setGameSteamShortcut(romId, true, spec.exe, spec.startDir || '', spec.args || ''))?.success;
+        } else {
+          ok = (await host.launcher.setGameShortcut(romId, true)).ok;
+        }
+        if (ok) await finishSteamAdd(romId);
+      } catch (e) { console.error('[RomM] add download to Steam', romId, e); }
+    }
+  };
+  // The start's own run and a nudge's must not add the same game twice.
+  const run = () => (running ??= add().finally(() => { running = null; }));
+  // Any left from last time, once a start's own work is out of the way.
+  const first = setTimeout(() => { run().catch(() => { /* the next nudge or tick */ }); }, 3000);
+  const stop = watchTopic('game', async () => { await running?.catch(() => { }); await run(); }, 30000, 300000);
+  return () => { clearTimeout(first); stop(); };
+}
+
+export function useGameSteamShortcut(romId: number | undefined, name: string, enabled: boolean,
+  downloaded = false): GameSteamShortcut {
+  const supported = enabled && romId != null && steamShortcutsSupported();
   const [installed, setInstalled] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -42,7 +78,8 @@ export function useGameSteamShortcut(romId: number | undefined, name: string, en
       } catch { /* leave as is */ }
     })();
     return () => { live = false; };
-  }, [supported, romId]);
+    // Deleting a game takes its shortcut away too, so look again then.
+  }, [supported, romId, downloaded]);
 
   const toggle = () => {
     if (busy || romId == null) return;

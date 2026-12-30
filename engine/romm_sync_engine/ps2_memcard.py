@@ -29,8 +29,13 @@ import datetime
 import io
 import os
 import re
+import shutil
 import struct
+import time
 import zipfile
+from pathlib import Path
+
+from . import folder_saves
 
 MAGIC = b'Sony PS2 Memory Card Format '
 PAGE = 512
@@ -426,6 +431,7 @@ def folder_matches(folder_name, save_id):
     return _without_region(folder).startswith(_without_region(stem))
 
 
+_WHOLE_ID = re.compile(r'[A-Z]{4}\d{5}$')
 # The console's own folders ("BADATA-SYSTEM", "BEEXEC-SYSTEM"...): browser
 # settings and system updates, which no game owns.
 _SYSTEM_FOLDER = re.compile(r'^B[AEI](DATA|EXEC)-', re.IGNORECASE)
@@ -540,6 +546,22 @@ def _zip_folders(zip_bytes, save_id):
     return out
 
 
+def backup_card(card_path, *, local=False, original=None):
+    """Keep the rolling .backup, retaining rapid replacements as local copies."""
+    card = Path(card_path)
+    saved = folder_saves.backup_path(card.parent, card.name + '.local')
+    # Finish the copy before moving the previous backup out of the way.
+    if original is None:
+        shutil.copyfile(card, saved)
+    else:
+        saved.write_bytes(original)
+    if not local:
+        backup = card.with_name(card.name + '.backup')
+        if backup.is_file() and time.time() - backup.stat().st_mtime < 1:
+            backup.replace(folder_saves.backup_path(card.parent, card.name + '.local'))
+        saved.replace(backup)
+
+
 def restore_zip(card_path, zip_bytes, save_id):
     """Put a game's save from an Argosy-shaped zip into a card image.
 
@@ -585,10 +607,44 @@ def restore_zip(card_path, zip_bytes, save_id):
         f.flush()
         os.fsync(f.fileno())
     if original:
-        with open(f'{card_path}.backup', 'wb') as f:
-            f.write(original)
+        backup_card(card_path, original=original)
     os.replace(tmp, card_path)
     return sorted(folders)
+
+
+def delete_saves(card_path, save_ids):
+    """Take these games' saves off a card image, every other one staying as it
+    is. Returns how many games had one; raises CardError, leaving the card
+    untouched, when it can't be read."""
+    with open(card_path, 'rb') as f:
+        original = f.read()
+    if not original.translate(None, b'\x00\xff'):
+        return 0        # never formatted
+    card = Card(original)
+    gone, games = set(), 0
+    for save_id in save_ids:
+        if not _WHOLE_ID.search(_normalize(save_id)):
+            continue    # a prefix would match other games' folders
+        names = {f.name for f in game_folders(card, save_id)} - gone
+        games += bool(names)
+        gone |= names
+    if not gone:
+        return 0
+    others = {f.name: card.files(f) for f in card.folders() if f.name not in gone}
+    for name in gone:
+        card.delete_folder(name)
+    # Read the result back through a fresh parser before anything touches disk.
+    check = Card(card.image())
+    if ({f.name: [d for _, d in check.files(f)] for f in check.folders()}
+            != {name: [d for _, d in files] for name, files in others.items()}):
+        raise CardError('another save changed while deleting')
+    tmp = f'{card_path}.tmp'
+    with open(tmp, 'wb') as f:
+        f.write(card.image())
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, card_path)
+    return games
 
 
 # ── comparing two saves ────────────────────────────────────────────────

@@ -34,6 +34,8 @@ from .i18n_msg import Msg
 SLUGS = ('ps4', 'ps4--1', 'playstation-4', 'playstation4', 'playstation_4',
          'sony-playstation-4', 'sony_playstation_4')
 KEY = 'shadps4'
+# How its launcher's processes start: the program, and EmuDeck's AppImage of it.
+LAUNCHER_NAMES = ('shadps4qt', 'shadps4-qt')
 EMULATOR = 'shadps4'
 APP_ID = 'net.shadps4.shadPS4'
 # RetroArch's shadPS4 core, and the folder it keeps its files in.
@@ -48,6 +50,8 @@ ZAR_MESSAGE = Msg('engine.ps4ZarOnCore',
                   "or shadPS4 itself.")
 OLD_SAVES = 'shadPS4 has saves in its old place. Open it once to move them'
 
+# Older ones keep saves elsewhere: savedata/1, with no users.
+_FIRST_WITH_USERS = (0, 16)
 _BACKUP = 'sce_bu_'
 _MARKER = 'corrupted'
 _SFO = ('sce_sys', 'param.sfo')
@@ -155,11 +159,60 @@ def save_id(rom_path):
 
 def data_dir(executable):
     """Where shadPS4 keeps its settings and saves (it may not exist yet), or
-    None when that can't be told: a build outside the flatpak goes by the
-    folder it was started in."""
-    if executable != f'flatpak:{APP_ID}':
+    None for another program's flatpak. A build that is none goes by the folder
+    it is started in too: see start_in()."""
+    executable = str(executable or '')
+    if executable == f'flatpak:{APP_ID}':
+        return Path.home() / '.var/app' / APP_ID / 'data/shadPS4'
+    if not executable or executable.startswith('flatpak:'):
         return None
-    return Path.home() / '.var/app' / APP_ID / 'data/shadPS4'
+    return _data_home() / 'shadPS4'
+
+
+def _data_home():
+    return Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share')
+
+
+def start_in(executable):
+    """What to put before a build that is not a flatpak, so that it uses
+    data_dir(): a folder called "user" where it starts would win over it."""
+    base = data_dir(executable)
+    base.mkdir(parents=True, exist_ok=True)
+    return ['env', '-C', str(base)]
+
+
+def from_launcher():
+    """(executable, label) of the shadPS4 picked in its Qt launcher, or None.
+
+    The launcher, which EmuDeck installs, is a window that downloads versions
+    of the emulator and starts one. Ludo starts that one itself.
+    """
+    folder = _data_home() / 'shadPS4QtLauncher'
+    try:
+        ini = (folder / 'qt_ui.ini').read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return None
+    section = re.search(r'^\[version_manager\]$(.*?)(?=^\[|\Z)', ini, re.M | re.S)
+    picked = section and re.search(r'^versionSelected=(.+)$', section.group(1), re.M)
+    if not picked:
+        return None
+    path = picked.group(1).strip().strip('"')
+    try:
+        known = [v for v in json.loads((folder / 'versions.json').read_text(encoding='utf-8'))
+                 if isinstance(v, dict) and v.get('path')]
+    except (OSError, ValueError, TypeError):
+        known = []
+    if not Path(path).is_file() and len(known) == 1:
+        path = str(known[0]['path'])    # Qt writes a name that isn't ASCII in its own way
+    if not Path(path).is_file():
+        return None
+    name = next((str(v.get('name') or '') for v in known if v['path'] == path), '')
+    number = re.search(r'(\d+)\.(\d+)\.\d+', name) or re.search(
+        r'(\d+)\.(\d+)\.\d+', Path(path).parent.name)
+    if number and tuple(map(int, number.groups())) < _FIRST_WITH_USERS:
+        logging.warning(f'shadPS4: {path} is too old for Ludo, which needs 0.16 or newer')
+        return None
+    return path, f'shadPS4 ({name})' if name else 'shadPS4'
 
 
 def core_data_dir(system_dir):
@@ -176,8 +229,9 @@ def packs(on_core):
 def endless_log(cmd):
     """Does this command start shadPS4 or its core? Both log without end, so
     nothing may keep what they print."""
-    return any(str(c) == APP_ID or Path(str(c)).name.startswith(f'{CORE}_libretro.')
-               for c in cmd)
+    first = Path(str(cmd[3])).name.lower() if cmd[:2] == ['env', '-C'] else ''
+    return first.startswith(KEY) or any(
+        str(c) == APP_ID or Path(str(c)).name.startswith(f'{CORE}_libretro.') for c in cmd)
 
 
 def _exists(path):
@@ -393,8 +447,8 @@ def newest(saves, packed=None):
 
 def is_running():
     """Is shadPS4 up? Its launcher window alone holds no save."""
-    return bool(set(emulator_saves._pids_named('shadps4'))
-                - set(emulator_saves._pids_named('shadps4qt')))
+    return bool(set(emulator_saves._pids_named('shadps4')).difference(
+        *map(emulator_saves._pids_named, LAUNCHER_NAMES)))
 
 
 # ── the zip ─────────────────────────────────────────────────────────────────

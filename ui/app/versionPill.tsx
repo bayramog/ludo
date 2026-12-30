@@ -66,6 +66,14 @@ function chipsFor(versions: Version[]): (Chip | null)[] {
   });
 }
 
+// The closed pill at rest: the flags are enough, unless another version here
+// has the same ones and only the rest tells the two apart.
+function shortChips(chips: (Chip | null)[]): (Chip | null)[] {
+  const region = (c: Chip | null) => (c ? `${c.flags.join('')}|${c.letters}` : '');
+  return chips.map((c, i) => (!c?.flags.length || chips.some((o, j) => j !== i && region(o) === region(c))
+    ? c : { ...c, verified: false, tag: '' }));
+}
+
 function VersionChip({ chip, current }: { chip: Chip; current?: boolean }) {
   const sep = <i style={{ width: '1px', height: '12px', background: 'rgba(255,255,255,0.2)', margin: '0 7px', flex: 'none' }} />;
   const seg: any[] = [];
@@ -78,9 +86,7 @@ function VersionChip({ chip, current }: { chip: Chip; current?: boolean }) {
   if (chip.tag) seg.push(<span key="t" style={{ fontSize: '12px', fontWeight: 600, color: V2.fg2, whiteSpace: 'nowrap' }}>{chip.tag}</span>);
   return (
     <span style={{
-      flex: 'none', display: 'inline-flex', alignItems: 'center', height: '24px', minWidth: '24px',
-      padding: '0 8px', boxSizing: 'border-box', borderRadius: V2.radiusPill, lineHeight: 1,
-      background: V2.surface, border: `1px solid ${V2.borderStrong}`,
+      flex: 'none', display: 'inline-flex', alignItems: 'center', height: '24px', lineHeight: 1,
     }}>
       {seg.map((s, i) => <span key={i} style={{ display: 'inline-flex', alignItems: 'center' }}>{i > 0 && sep}{s}</span>)}
     </span>
@@ -135,6 +141,7 @@ export function VersionPill({ versions, selected, defaultId, onSelect, onOpenCha
   const measureRef = useRef<HTMLDivElement | null>(null);
   const [widths, setWidths] = useState<{ closed: number[]; compact: number[]; open: number } | null>(null);
   const chips = chipsFor(versions);
+  const short = shortChips(chips);
   const selIdx = Math.max(0, versions.findIndex((v) => v.rom_id === selected));
   const sel = versions[selIdx];
 
@@ -223,7 +230,7 @@ export function VersionPill({ versions, selected, defaultId, onSelect, onOpenCha
         }}>
         {/* The pill's own line, which stays the list's head. */}
         <div style={{ ...lineStyle, height: '42px' }}>
-          <Line v={sel} chip={chips[selIdx]} lead={<Mdi d={MDI.cards} size={16} />} arrow={open ? 'up' : 'down'}
+          <Line v={sel} chip={(active || open ? chips : short)[selIdx]} lead={<Mdi d={MDI.cards} size={16} />} arrow={open ? 'up' : 'down'}
             compact={!active && !open} />
         </div>
         <div role="listbox" id={uid} style={{ borderTop: '1px solid rgba(255,255,255,0.08)' }}>
@@ -257,7 +264,7 @@ export function VersionPill({ versions, selected, defaultId, onSelect, onOpenCha
               <Line v={v} chip={chips[i]} lead={null} arrow="down" />
             </div>
             <div data-m="compact" style={{ ...lineStyle, display: 'inline-flex' }}>
-              <Line v={v} chip={chips[i]} lead={null} arrow="down" compact />
+              <Line v={v} chip={short[i]} lead={null} arrow="down" compact />
             </div>
             <div data-m="row" style={{ ...lineStyle, display: 'inline-flex' }}>
               <Line v={v} chip={chips[i]} lead={null} trailing={bookmarkMark(v.rom_id)} />

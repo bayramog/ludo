@@ -26,10 +26,15 @@ from .process_lock import ProcessLock
 from .owned_tasks import OwnedTasks
 from .save_channels import snapshots_supported
 from . import events as _events
+from . import kde_fullscreen
 from . import proc_watch
+from .flatpak_updates import progress_in
 from .i18n_msg import Msg, msg_fields
-from . import libretro_systems
-from . import (cemu_saves, eden_config, emulator_saves, folder_saves, gamecube_saves,
+from .emulator_config.language import EmulatorLanguage
+from .updates import GITHUB_ANSWER_LASTS, ROOM, CheckFailed, UpdateFailed, failure, https_only
+from . import bios_sync, core_system_files, core_updates, download_steps, libretro_systems
+from . import (cemu_saves, dolphin_standalone, eden_config, emulator_saves, folder_saves,
+               gamecube_saves, pad_combo,
                pcsx2_standalone, play_sessions, ps2_memcard, save_channels,
                save_convert, switch_content,
                ps3_games, ps3_install, ps3_link, unit_channels, retrodeck_cemu, retrodeck_rpcs3,
@@ -1348,6 +1353,8 @@ def ps2_card_by_core(saves, name, core_key):
 
 # How long a failed core list fetch stands before anything asks again.
 BUILDBOT_RETRY_SECONDS = 300
+# Several times the biggest core there is.
+CORE_SIZE_LIMIT = 2 << 30
 
 STANDALONE_EMULATORS = {
     'eden': {
@@ -1399,7 +1406,10 @@ STANDALONE_EMULATORS = {
         'name': 'shadPS4',
         'platforms': ('ps4', 'playstation 4', 'playstation-4', 'playstation4', 'playstation_4'),
         'flatpak_id': shadps4.APP_ID,
+        # Else the one picked in its launcher, the AppImage people find: that
+        # is no emulator itself.
         'binaries': ('shadPS4', 'shadPS4QtLauncher') if IS_WINDOWS else (),
+        **({} if IS_WINDOWS else {'bundled': shadps4.from_launcher}),
         'args': ('--fullscreen', 'true', '-g', '{rom}'),
         'resolve_rom': 'ps4',
         # It logs without end.
@@ -1411,10 +1421,22 @@ STANDALONE_EMULATORS = {
 # user pins one in the core picker ([CoreOverrides] holds its 'standalone:<key>'
 # value), and without that the platform stays on RetroArch. Same spec shape as
 # above, so detection and the build picker work unchanged.
-OPTIONAL_STANDALONE_EMULATORS = {**pcsx2_standalone.specs(), **rpcs3_standalone.specs()}
+OPTIONAL_STANDALONE_EMULATORS = {**pcsx2_standalone.specs(), **rpcs3_standalone.specs(),
+                                 **dolphin_standalone.specs()}
 if IS_WINDOWS:
     from . import windows_vita3k, windows_xemu
     OPTIONAL_STANDALONE_EMULATORS.update(xemu=windows_xemu.SPEC, vita3k=windows_vita3k.SPEC)
+
+
+# The standalone emulators Ludo offers to install, by the console the UI names.
+# Only what Flathub carries, for x86_64 alone, and no Switch emulator.
+INSTALLABLE_STANDALONES = {
+    'pcsx2': 'PlayStation 2',
+    'rpcs3': 'PlayStation 3',
+    shadps4.KEY: 'PlayStation 4',
+    'cemu': 'Wii U',
+    dolphin_standalone.KEY: 'GameCube / Wii',
+}
 
 
 def standalone_spec(key):
@@ -1661,7 +1683,8 @@ def find_standalone_builds(key, spec, settings=None):
 
     bundled = spec['bundled']() if 'bundled' in spec else None
     if bundled:
-        add(*bundled, 'flatpak')
+        add(*bundled, 'appimage' if bundled[0].lower().endswith('.appimage') else
+            'path' if bundled[0].startswith('/') else 'flatpak')
 
     # Mark what an unconfigured Ludo would pick, so the UI can label the
     # automatic choice with the build it actually resolves to rather than
@@ -2025,6 +2048,12 @@ class SettingsManager:
             SettingsManager._shared[str(self.config_file)] = self.config
             self.load_settings()
 
+    def refresh(self):
+        """Pick up what the other frontend, or a hand, wrote to settings.ini."""
+        with SettingsManager._lock:
+            if self._file_changed():
+                self.load_settings()
+
     def _file_changed(self):
         """True when settings.ini has been written since we last read it."""
         try:
@@ -2356,9 +2385,17 @@ class DownloadProgress:
         self.total_size = total_size
         self.filename = filename
         self.downloaded = 0
+        self.attempt = 1
         self.start_time = time.time()
         self.last_update = self.start_time
         
+    def retrying(self, attempt, attempts, resuming):
+        """The connection dropped and ``attempt`` is about to start. The update
+        to show meanwhile; the ones that follow carry the attempt too."""
+        self.attempt, self.attempts = attempt, attempts
+        return {**self.update(0), 'speed': 0, 'eta': 0,
+                'reconnecting': 'resume' if resuming else 'restart'}
+
     def rewind(self, downloaded):
         """Reset the byte count after a transfer restarted from scratch.
 
@@ -2378,7 +2415,7 @@ class DownloadProgress:
             progress = self.downloaded / self.total_size
         else:
             # For unknown size, show as ongoing (never complete until manually set)
-            progress = min(0.9, self.downloaded / (1024 * 1024))  # Approach 90% for 1MB downloaded
+            progress = min(0.8, self.downloaded / (10 * 1024 * 1024))
         
         # Calculate speed and ETA
         elapsed = current_time - self.start_time
@@ -2399,8 +2436,14 @@ class DownloadProgress:
             'total': self.total_size if self.total_size > 0 else self.downloaded,
             'speed': speed,
             'eta': eta,
-            'filename': self.filename
+            'filename': self.filename,
+            **self.attempt_fields(),
         }
+
+    def attempt_fields(self):
+        """Which attempt this is, once there has been more than one."""
+        return ({'attempt': self.attempt, 'attempts': self.attempts}
+                if self.attempt > 1 else {})
 
 class CoverArtManager:
     """Manages cover art downloads and local caching for Steam grid images"""
@@ -3288,6 +3331,28 @@ _REGION_SHORTCODES = {
     'nz': ('New Zealand',), 'oce': ('Oceania',), 'pe': ('Peru',), 'pl': ('Poland',),
     'pt': ('Portugal',), 'sk': ('Slovakia',), 'tr': ('Turkey',),
 }
+# Files no emulator starts a game from: install packages and their licences,
+# patches, and what comes along with a dump.
+_NOT_A_GAME_FILE = frozenset((
+    'pkg', 'rap', 'rif', 'edat', 'ips', 'bps', 'ups', 'xdelta', 'ppf', 'txt',
+    'nfo', 'pdf', 'jpg', 'jpeg', 'png', 'sfv', 'md5', 'sha1', 'url'))
+_ADD_ON_CATEGORIES = frozenset(('dlc', 'update', 'patch', 'mod', 'manual', 'cheat'))
+
+
+def only_packages(rom):
+    """True when nothing RomM has for this version is a game to start: a folder
+    of .pkg files, say. False when its files are unknown."""
+    files = [f for f in (rom.get('files') or []) if isinstance(f, dict)]
+    names = [str(f.get('file_name') or f.get('fs_name') or '') for f in files]
+    if not files:
+        ext = str(rom.get('fs_extension') or '').lower().lstrip('.')
+        return ext in _NOT_A_GAME_FILE
+    return all(str(f.get('category') or 'game').lower() in _ADD_ON_CATEGORIES
+               or ('.' in n and n.rpartition('.')[2].lower() in _NOT_A_GAME_FILE
+                   and not n.lower().endswith('.p8.png'))
+               for f, n in zip(files, names))
+
+
 _PRERELEASE_TAGS = ('demo', 'beta', 'proto', 'sample', 'kiosk', 'preview')
 
 
@@ -5228,7 +5293,16 @@ class RomMClient:
             # within each side.
             def _no_file(rom):
                 return rom.get('has_file_on_disk') is False
-            candidates = sorted(candidates, key=_no_file)
+
+            # Nor can one that is only packages while another can be started,
+            # unless the user marked it.
+            def _behind(rom):
+                if _no_file(rom):
+                    return 2
+                marked = (rom.get('rom_user') or {}).get('is_main_sibling')
+                return 1 if not marked and only_packages(rom) else 0
+            candidates = sorted(candidates, key=_behind)
+            best = _behind(candidates[0])
 
             # Nothing chosen by the user or the group's shape: rank like RomM's
             # own gallery, so both show the same version. Switch keeps its
@@ -5241,14 +5315,14 @@ class RomMClient:
             if not (any(_switch_content_row(r) for r in candidates)
                     or any(not r.get('fs_extension')
                            or (r.get('rom_user') or {}).get('is_main_sibling')
-                           for r in candidates if not _no_file(r))):
+                           for r in candidates if _behind(r) == best and best < 2)):
                 ranks = self.region_ranks() if self else {}
                 lang = RomMClient.preferred_language()
                 def _release_key(rom):
                     name = (rom.get('fs_name') or '').lower()
                     regions = rom.get('regions') or []
                     region = str(regions[0]).lower() if regions else ''
-                    return (_no_file(rom),
+                    return (_behind(rom),
                             any(f'({t}' in name for t in _PRERELEASE_TAGS),
                             bool(lang) and not speaks(lang, rom.get('languages'),
                                                       regions, rom.get('fs_name')),
@@ -5260,7 +5334,8 @@ class RomMClient:
                 is_main = rom.get('rom_user', {}).get('is_main_sibling', False)
 
                 # Folder ROMs have no extension or empty extension
-                if (not fs_extension or is_main) and not _no_file(rom):
+                if ((not fs_extension or is_main)
+                        and _behind(rom) == best and best < 2):
                     if main_rom is None:
                         main_rom = rom
                     else:
@@ -5283,15 +5358,22 @@ class RomMClient:
             # only the parent folder serves a zip of everything. So if a folder
             # ROM exists in the group, drop the file-member siblings — the folder
             # itself is the single downloadable unit. Groups with no folder ROM
-            # (e.g. separate per-region .nsp/.chd ROMs) keep all their siblings.
-            has_folder = any(
-                not (r.get('fs_extension') or '') and not _no_file(r)
-                for r in group_roms
-            )
-            if has_folder:
+            # (e.g. separate per-region .nsp/.chd ROMs) keep all their siblings,
+            # and so does a file that is not in the folder: an archive of the
+            # same game beside it is a download of its own.
+            folders = [r for r in group_roms
+                       if not (r.get('fs_extension') or '') and not _no_file(r)]
+            if folders:
+                members = {str(f.get('file_name') or f.get('fs_name') or '').lower()
+                           for r in folders for f in (r.get('files') or [])
+                           if isinstance(f, dict)} - {''}
+                # Without every folder's file list there is no telling: as members.
+                listed = bool(members) and all(r.get('files') for r in folders)
                 drop_ids = {
                     r.get('id') for r in group_roms
                     if r is not main_rom and (r.get('fs_extension') or '')
+                    and (not listed or not r.get('fs_name')
+                         or str(r['fs_name']).lower() in members)
                 }
                 if drop_ids:
                     sibling_files = [s for s in sibling_files
@@ -6092,7 +6174,7 @@ class RomMClient:
     _DOWNLOAD_CHUNK = 256 * 1024
 
     def _stream_download(self, response, sink, url, params, total_size,
-                         on_chunk=None, on_rewind=None,
+                         on_chunk=None, on_rewind=None, on_retry=None,
                          cancellation_checker=None, rom_name='', log=None):
         """Write a streamed body into ``sink``, reconnecting when it drops.
 
@@ -6151,6 +6233,8 @@ class RomMClient:
                 logging.info(note)
                 if log:
                     log(note)
+                if on_retry:
+                    on_retry(attempt + 1, self._DOWNLOAD_ATTEMPTS, accepts_ranges)
                 time.sleep(delay)
                 if cancellation_checker and cancellation_checker():
                     raise DownloadCancelledException(f"Download cancelled: {rom_name}")
@@ -6166,8 +6250,16 @@ class RomMClient:
                     logging.debug("reconnect for %s failed: %s", rom_name, reconnect_error)
                     response = _FailedResponse(reconnect_error)
                     continue
-                if headers and response.status_code == 206:
+                page = 'text/html' in (response.headers.get('content-type') or '')
+                if headers and response.status_code == 206 and not page:
                     continue                    # appending where we stopped
+                if response.status_code >= 500 or (page and response.status_code < 300):
+                    # A proxy or server that is not back yet, or its waiting
+                    # page: as a refusal above.
+                    response.close()
+                    response = _FailedResponse(requests.exceptions.ConnectionError(
+                        f"reconnect returned HTTP {response.status_code}"))
+                    continue
                 if response.status_code not in (200, 206):
                     raise requests.exceptions.ConnectionError(
                         f"reconnect returned HTTP {response.status_code}")
@@ -6192,6 +6284,38 @@ class RomMClient:
         """
         if not self.ensure_authenticated():
             return False, "Not authenticated"
+
+        made, ok = [], False
+        try:
+            ok, message = self._download_rom(
+                rom_id, rom_name, download_path, progress_callback,
+                cancellation_checker, file_ids, made)
+            return ok, message
+        finally:
+            if not ok:
+                # A game's folder is made before its first byte arrives: one
+                # that was cancelled or failed must not leave it empty. rmdir
+                # refuses a folder that holds anything.
+                for folder in made:
+                    try:
+                        folder.rmdir()
+                    except OSError:
+                        pass
+
+    def _download_rom(self, rom_id, rom_name, download_path, progress_callback,
+                      cancellation_checker, file_ids, made):
+        """download_rom's work. The game folders it creates are added to
+        ``made``, innermost first; the platform's own folder is not one."""
+        platform_dir = download_path.parent
+
+        def _make_folder(folder):
+            missing = []
+            for f in (folder, *folder.parents):
+                if f == platform_dir or f.exists():
+                    break
+                missing.append(f)
+            folder.mkdir(parents=True, exist_ok=True)
+            made[:0] = missing
 
         try:
             # First, get detailed ROM info to find the filename
@@ -6273,7 +6397,7 @@ class RomMClient:
             if is_folder:
                 folder_name = rom_details.get('fs_name', filename)
                 folder_path = download_path.parent / folder_name
-                folder_path.mkdir(parents=True, exist_ok=True)
+                _make_folder(folder_path)
 
                 # When downloading specific files (file_ids), save inside the folder
                 # When downloading entire folder, use the folder as download_path
@@ -6345,11 +6469,15 @@ class RomMClient:
                 progress = DownloadProgress(total_size, rom_name)
             
             # Ensure download directory exists
-            download_path.parent.mkdir(parents=True, exist_ok=True)
+            _make_folder(download_path.parent)
             
             # Download with progress tracking
             actual_downloaded = 0
             start_time = time.time()
+
+            def _retry(attempt, attempts, resuming):
+                if progress_callback:
+                    progress_callback(progress.retrying(attempt, attempts, resuming))
 
             # When using file_ids, we're downloading specific files (not a zip)
             # even if the parent ROM is a folder
@@ -6379,17 +6507,18 @@ class RomMClient:
                         # the resuming reader — a folder ROM is the largest
                         # thing here and so the likeliest to outlive a link.
                         def _folder_chunk(size):
-                            if progress_callback and total_size > 0:
+                            if progress_callback:
                                 progress_callback(progress.update(size))
 
                         def _folder_rewind():
-                            if progress_callback and total_size > 0:
+                            if progress_callback:
                                 progress.rewind(0)
                                 progress_callback(progress.update(0))
 
                         actual_downloaded = self._stream_download(
                             response, temp_file, full_url, params, total_size,
                             on_chunk=_folder_chunk, on_rewind=_folder_rewind,
+                            on_retry=_retry,
                             cancellation_checker=cancellation_checker,
                             rom_name=rom_name, log=getattr(self, 'log', None))
                 
@@ -6472,6 +6601,7 @@ class RomMClient:
                             return
                         # Unknown length: no fraction to report, so the bar
                         # creeps and the byte count carries the truth.
+                        progress.downloaded = _seen['n']
                         elapsed = time.time() - start_time
                         progress_callback({
                             'progress': min(0.8, _seen['n'] / (10 * 1024 * 1024)),
@@ -6480,6 +6610,7 @@ class RomMClient:
                             'speed': _seen['n'] / elapsed if elapsed > 0 else 0,
                             'eta': 0,
                             'filename': rom_name,
+                            **progress.attempt_fields(),
                         })
 
                     def _file_rewind():
@@ -6492,6 +6623,7 @@ class RomMClient:
                         actual_downloaded = self._stream_download(
                             response, f, full_url, params, total_size,
                             on_chunk=_file_chunk, on_rewind=_file_rewind,
+                            on_retry=_retry,
                             cancellation_checker=cancellation_checker,
                             rom_name=rom_name, log=getattr(self, 'log', None))
                     except BaseException:
@@ -6533,7 +6665,10 @@ class RomMClient:
 
                     if should_extract:
                         extract_dir = download_path.parent / download_path.stem
-                        if _extract_archive(download_path, extract_dir):
+                        if _extract_archive(
+                                download_path, extract_dir,
+                                lambda pct: progress_callback
+                                and progress_callback({'extracting': pct})):
                             download_path.unlink()
 
             # Verify the download
@@ -6777,6 +6912,15 @@ class RomMClient:
         except Exception as e:
             logging.warning(f"Error downloading {save_type} for ROM {rom_id}: {e}")
             return False
+
+    def rom_files(self, rom_id):
+        """The file rows of one ROM, or None when the server can't say."""
+        try:
+            r = self.session.get(urljoin(self.base_url, f'/api/roms/{rom_id}'), timeout=10)
+            return (r.json().get('files') or []) if r.status_code == 200 else None
+        except Exception as e:
+            logging.debug(f"files of rom {rom_id} not read: {e}")
+            return None
 
     def confirm_save_downloaded(self, save_id, save_type, device_id, content_hash=None):
         """Confirm to the server that a save/state was successfully downloaded by this device
@@ -8206,7 +8350,43 @@ class RomMClient:
         
         return None
 
-class RetroArchInterface:
+class _SwitchAddOns:
+    """The Switch updates/DLC folder: a launch and a sync both need it."""
+
+    def switch_rom_dir(self):
+        """The Switch platform's ROM directory, or None when there isn't one."""
+        try:
+            base = Path(self.settings.get('Download', 'rom_directory', '') or '')
+            if not str(base) or str(base) == '.':
+                return None
+            for name in (platform_folder_name('switch'), 'switch'):
+                candidate = base / name
+                if candidate.is_dir():
+                    return candidate
+        except Exception:
+            pass
+        return None
+
+    def switch_extcontent_dir(self):
+        """The existing updates/DLC folder, or None."""
+        rom_dir = self.switch_rom_dir()
+        return switch_content.extcontent_dir(rom_dir) if rom_dir else None
+
+    def refresh_ryujinx_add_ons(self):
+        """List the updates/DLC folder's files in Ryujinx, which takes add-ons
+        by path. Cheap when nothing changed. Returns False when it can't, or
+        when Ryujinx is not the emulator in use."""
+        if switch_emulators.active(self.settings) != 'ryujinx':
+            return False
+        folder = self.switch_extcontent_dir()
+        base = ryujinx.data_dir(self.settings)
+        if base is None or folder is None:
+            return False
+        ryujinx.refresh_add_ons(base, folder, emulator_saves.find_prod_keys())
+        return True
+
+
+class RetroArchInterface(_SwitchAddOns):
     """Interface for RetroArch network commands and file monitoring"""
     
     def __init__(self, settings=None):
@@ -10429,6 +10609,18 @@ class RetroArchInterface:
         target = shared if use_shared else own
         return target, target if target.is_file() else shared
 
+    def all_core_option_files(self, library_name):
+        """(the core's own options file, the one to start it from, [those of
+        its games and folders]), or None. RetroArch reads one of them only: a
+        game's, else its folder's, else the core's."""
+        files = self._core_option_files(library_name)
+        if not files:
+            return None
+        folder = Path(self.find_retroarch_config_dir() or self._unconfigured_tree()) \
+            / 'config' / library_name
+        return *files, sorted(p for p in folder.glob('*.opt')
+                              if p.name != f'{library_name}.opt')
+
     def core_option(self, library_name, key):
         """What a core's option is set to, or '' while it has its default."""
         files = self._core_option_files(library_name)
@@ -10570,6 +10762,7 @@ class RetroArchInterface:
         for optional, table in ((False, STANDALONE_EMULATORS),
                                 (True, OPTIONAL_STANDALONE_EMULATORS)):
             for key, spec in table.items():
+                platforms = list(spec['platforms'])
                 try:
                     exe = find_standalone_executable(key, spec, self.settings)
                 except Exception:
@@ -10583,6 +10776,11 @@ class RetroArchInterface:
                         active = bool(own)
                         if active:
                             exe = own['executable']
+                    if active and 'consoles' in spec:   # each one pinned by itself
+                        platforms = [t for slugs, tokens in spec['consoles'].values()
+                                     if self._pinned_standalone_status(
+                                         slugs[0], slugs[0]).get('key') == key for t in tokens]
+                        active = bool(platforms)
                 else:
                     active = key not in switch_emulators.KEYS or key == switch_key
                     if (key in _CORE_BESIDE_STANDALONE and not self.standalone_emulator_status(
@@ -10590,9 +10788,27 @@ class RetroArchInterface:
                         active = False      # its platform runs on the core
                 out.append({'key': key, 'name': spec['name'],
                             'installed': bool(exe), 'executable': exe,
-                            'platforms': list(spec['platforms']) if active else [],
-                            'optional': optional, 'active': active})
+                            'platforms': platforms if active else [],
+                            'optional': optional, 'active': active,
+                            # The console it is for when Ludo can install it.
+                            'installable': ('' if exe or self._cannot_install_standalone(key)
+                                            else INSTALLABLE_STANDALONES[key])})
         return out
+
+    @staticmethod
+    def _cannot_install_standalone(key):
+        """Why Ludo can't install standalone emulator `key` here, or ''."""
+        import platform as _plat
+        if key not in INSTALLABLE_STANDALONES:
+            return f'Not an emulator Ludo installs: {key}'
+        if sys.platform != 'linux' or _plat.machine().lower() not in ('x86_64', 'amd64'):
+            return 'Not available for this device'
+        if not shutil.which('flatpak'):
+            return 'Flatpak is not installed'
+        # Root's own flatpaks are invisible to the user who has to launch them.
+        if hasattr(os, 'geteuid') and os.geteuid() == 0:
+            return 'Ludo is running as root'
+        return ''
 
     @staticmethod
     def _eden_user_args(executable):
@@ -10623,19 +10839,6 @@ class RetroArchInterface:
         except Exception as e:
             logging.warning(f"Ryujinx user for this profile unavailable: {e}")
         return args
-
-    def refresh_ryujinx_add_ons(self):
-        """List the updates/DLC folder's files in Ryujinx, which takes add-ons
-        by path. Cheap when nothing changed. Returns False when it can't, or
-        when Ryujinx is not the emulator in use."""
-        if switch_emulators.active(self.settings) != 'ryujinx':
-            return False
-        folder = self.switch_extcontent_dir()
-        base = ryujinx.data_dir(self.settings)
-        if base is None or folder is None:
-            return False
-        ryujinx.refresh_add_ons(base, folder, emulator_saves.find_prod_keys())
-        return True
 
     @staticmethod
     def _cemu_account_args(executable):
@@ -10696,12 +10899,14 @@ class RetroArchInterface:
             grants = [f'--filesystem={grant_root}:ro']
             if key == 'cemu' and executable == retrodeck_cemu.EXECUTABLE:
                 grants += retrodeck_cemu.run_options()
-            if key == 'ryujinx':
-                # It opens updates and DLC where they are, and a data folder
-                # set by the user can be anywhere.
+            if key in ('eden', 'ryujinx'):
+                # They open updates and DLC where they are: beside the folder
+                # of a game that has its own.
                 extra = self.switch_extcontent_dir()
                 if extra:
                     grants.append(f'--filesystem={extra}:ro')
+            if key == 'ryujinx':
+                # A data folder set by the user can be anywhere.
                 custom = ryujinx.configured_data_dir()
                 if custom and custom.is_dir():
                     grants.append(f'--filesystem={custom}')
@@ -10710,6 +10915,8 @@ class RetroArchInterface:
                 # "user" where it starts would become its save folder.
                 grants += ['--command=shadps4', '--cwd=/app']
             return ['flatpak', 'run', *grants, executable.split(':', 1)[1]] + args
+        if key == shadps4.KEY:
+            return [*shadps4.start_in(executable), executable] + args
         return [executable] + args
 
     @staticmethod
@@ -10782,8 +10989,10 @@ class RetroArchInterface:
         # Per profile, beside the profile's other launch state: the card it
         # names is that profile's.
         out = cache_dir() / 'pcsx2' / f"{Path(rom_path).stem}.ini"
+        self._pcsx2_card = card
         pcsx2_standalone.write_game_config(
-            out, card, folders['MemoryCards'], base_settings=own)
+            out, card, folders['MemoryCards'], base_settings=own,
+            remote=bool(getattr(self, 'ingame_menu', False)))
         logging.info(f"{name}: memory card {card}"
                      + (f", settings from {own.name}" if own else ''))
         return out, [(card.parent, 'rw'), (out.parent, 'ro')]
@@ -10817,8 +11026,145 @@ class RetroArchInterface:
         grants = [(Path(disc).parent, 'ro'), *grants]
         return pcsx2_standalone.command(executable, disc, gamecfg, grants)
 
+    def _dolphin_user_dir(self, disc):
+        """The Dolphin core's "User" folder for this game: where RetroArch hands
+        the core its saves, as it sorts them. None without a save folder."""
+        saves = ((getattr(self, 'save_dirs', None) or {}).get('saves')
+                 or self._standalone_saves_dir())
+        if not saves:
+            return None
+        folder = {'core': 'dolphin-emu', 'content': Path(disc).parent.name}.get(
+            self.get_save_subdir_mode('saves'), '')
+        # Dolphin's flatpak sees the real folder, not a link to it.
+        return Path(os.path.realpath(Path(saves) / folder / 'User'))
+
+    def build_dolphin_launch_command(self, rom_path, executable,
+                                     platform_name=None, platform_slug=None):
+        """argv for standalone Dolphin, on the save folder its core uses.
+
+        None when it can't be: the disc doesn't say which game it is, or there
+        is no folder. Dolphin would then save to its own, which nothing syncs,
+        so the caller runs the game on the core instead.
+        """
+        dolphin = dolphin_standalone
+        try:
+            disc = Path(os.path.abspath(dolphin.disc_to_boot(rom_path)))
+            user = self._dolphin_user_dir(disc)
+            # Dolphin cuts a setting's value at a second "=".
+            if user is None or '=' in str(user):
+                logging.warning(f"Dolphin: can't use the save folder {user}; using the core")
+                return None
+            console = dolphin.console(platform_name, platform_slug)
+            source = disc
+            if disc.suffix.lower() == '.m3u':
+                source = pcsx2_standalone.disc_to_boot(disc)
+            found = title_ids.identify(source, platform=console) or {}
+            record = cache_dir() / 'dolphin' / 'brought.json'
+            if console == dolphin.GAMECUBE:
+                code = dolphin.card_code(found.get('save_id'))
+                if not code:
+                    logging.warning(f"Dolphin: {source.name} doesn't say which game it is; "
+                                    "using the core")
+                    return None
+                brought = dolphin.bring_card(executable, user, code, record)
+                folder = gamecube_saves.card_dir(user, code)
+                settings = {'Core.SlotA': dolphin.CARD_FOLDER,
+                            'Core.GCIFolderAPathOverride': folder}
+            else:
+                title = dolphin.wii_title(found.get('save_id'))
+                brought = dolphin.bring_wii(executable, user, title, record) if title else []
+                folder = user / 'Wii'
+                settings = {'General.NANDRootPath': folder}
+            folder.mkdir(parents=True, exist_ok=True)
+        except Exception as e:
+            logging.warning(f"Dolphin: could not prepare its save folder: {e}; using the core")
+            return None
+        if brought:
+            logging.info(f"Dolphin: copied its own save of this game: {', '.join(brought)}")
+        logging.info(f"Dolphin: saves in {folder}")
+        self._dolphin_saves = (folder / 'title' if console == dolphin.WII else folder)
+        return dolphin.command(executable, disc, settings,
+                               [(disc.parent, 'ro'), (folder, 'rw')])
+
+    # How long a launch waits for a core's files (Dolphin's are 3 MB, PPSSPP's
+    # 10), and how long before one that failed is tried again.
+    _SYSTEM_FILES_WAIT = 25
+    _SYSTEM_FILES_RETRY = 600
+
+    def add_core_system_files(self, core_name, installing=False):
+        """Download the data files this core needs in RetroArch's system folder
+        and doesn't find there. Returns (archives added, archives that could not
+        be). Never raises: a core can start without them."""
+        added, failed = [], []
+        try:
+            if 'retrodeck' in (self.retroarch_executable or '').lower():
+                return added, failed        # it comes with them
+            system_dir = self.bios_manager and self.bios_manager.ensure_system_directory()
+            if not system_dir:
+                return added, failed
+            tried = self.__dict__.setdefault('_system_files_failed', {})
+            missing = core_system_files.needed(
+                self._core_info_text(core_name, fetch=installing), system_dir)
+            for archive, files in missing.items():
+                at = tried.get(archive)
+                if not installing and at and time.monotonic() - at < self._SYSTEM_FILES_RETRY:
+                    failed.append(archive)
+                    continue
+                logging.info("[SYSTEM-FILES] %s needs %s: getting %s", core_name, files, archive)
+                try:
+                    core_system_files.add(archive, files, system_dir,
+                                          120 if installing else self._SYSTEM_FILES_WAIT)
+                    tried.pop(archive, None)
+                    added.append(archive)
+                except Exception as e:
+                    if not installing:      # the first launch after it tries
+                        tried[archive] = time.monotonic()
+                    failed.append(archive)
+                    logging.warning("[SYSTEM-FILES] %s: %s: %s", archive, type(e).__name__, e)
+        except Exception as e:
+            logging.warning("[SYSTEM-FILES] %s: %s", core_name, e, exc_info=True)
+        return added, failed
+
+    def _core_info_text(self, core_name, fetch=False):
+        """A core's .info: the buildbot's, as RetroArch's own can be too old to
+        name the archive, else that one; '' without either. Without ``fetch``
+        nothing waits for the network: a bundle not there yet is for next time."""
+        import zipfile
+        name = f'{core_name}_libretro.info'
+        bundle = self._info_bundle(fetch=fetch)
+        if not bundle and not fetch:
+            threading.Thread(target=self._info_bundle, kwargs={'fetch': True},
+                             daemon=True, name='core-info').start()
+        if bundle:
+            try:
+                with zipfile.ZipFile(bundle) as z:
+                    member = next((m for m in z.namelist() if m.rsplit('/', 1)[-1] == name), None)
+                    if member:
+                        return z.read(member).decode('utf-8', 'replace')
+            except (OSError, zipfile.BadZipFile) as e:
+                logging.debug("core info bundle: %s", e)
+        cfg_dir = self.find_retroarch_config_dir()
+        own = self._configured_info_dir(cfg_dir) if cfg_dir else None
+        info = own / name if own else None
+        return (info.read_text(encoding='utf-8', errors='replace')
+                if info and info.is_file() else '')
+
     def build_launch_command(self, rom_path, platform_name=None, core_name=None,
                              entry_slot=None, platform_slug=None, regions=None):
+        """_resolve_launch_command, with the emulator it starts put in the
+        user's language first (emulator_config.language)."""
+        cmd, err = self._resolve_launch_command(
+            rom_path, platform_name, core_name, entry_slot, platform_slug, regions)
+        if cmd and not err:
+            try:
+                EmulatorLanguage(self, self.settings).check(cmd, platform_name, platform_slug)
+            except Exception as e:
+                # The game starts all the same, in whatever language it was.
+                logging.warning(f"[LANGUAGE] check before a launch failed: {e}", exc_info=True)
+        return cmd, err
+
+    def _resolve_launch_command(self, rom_path, platform_name=None, core_name=None,
+                                entry_slot=None, platform_slug=None, regions=None):
         """Resolve the exact emulator argv for a ROM, without launching it.
 
         Returns (cmd_list, error). On success error is None. Shared by both the
@@ -10923,7 +11269,15 @@ class RetroArchInterface:
                 return retrodeck_vita3k.command(
                     source, vita_games.title_id(source),
                     getattr(getattr(self, 'bios_manager', None), 'system_dir', None))
-            if key in pcsx2_standalone.KEYS:
+            if key == dolphin_standalone.KEY:
+                cmd = self.build_dolphin_launch_command(
+                    rom_path, standalone['executable'], platform_name, platform_slug)
+                if cmd:
+                    return cmd, None
+                if not self.retroarch_executable:
+                    return None, "Could not set up Dolphin's save folder for this game"
+                # On to the core, below.
+            elif key in pcsx2_standalone.KEYS:
                 try:
                     cmd = self.build_pcsx2_launch_command(
                         rom_path, standalone['executable'], platform_name, platform_slug,
@@ -11043,6 +11397,10 @@ class RetroArchInterface:
             gamescope = False
         if not gamescope:
             cmd.append('-f')
+
+        # Before the overlay: this can wait for the network, and a RetroArch
+        # closing meanwhile would take the overlay's record for its own.
+        self.add_core_system_files(re.sub(r'_libretro\.[^.]+$', '', Path(core_path).name))
 
         # Network commands drive the OSD messages and the running/idle probe,
         # and RetroArch ships with them OFF. enable_retroarch_setting() can only
@@ -11262,7 +11620,7 @@ class RetroArchInterface:
         # Looked up again when there was none: the emulator may have been
         # picked since the folders were last resolved.
         saves = ((getattr(self, 'save_dirs', None) or {}).get('saves')
-                 or self._standalone_ps2_saves_dir())
+                 or self._standalone_saves_dir())
         if not saves:
             return None
         folder = Path(saves)
@@ -11637,11 +11995,16 @@ class RetroArchInterface:
           * Only when the user has expressed no preference ('0' is RetroArch's
             default for "no combo"). A chosen binding is theirs, and this file
             overrides retroarch.cfg for the session.
+
+        Nor when the same two open Ludo's in-game menu, which leads to
+        RetroArch's.
         """
         try:
             if not self._gamescope_running():
                 return ''
             if self.is_retrodeck_installation():
+                return ''
+            if self.ingame_menu and self.MENU_TOGGLE_L3_R3 in self._combos_within():
                 return ''
             current = self._retroarch_cfg_value('input_menu_toggle_gamepad_combo')
         except Exception:
@@ -11659,6 +12022,151 @@ class RetroArchInterface:
     # (or not) a state each time a game closes. None, the default, leaves
     # RetroArch's own savestate_auto_save as the user set it.
     save_state_on_quit = None
+
+    # Set by a shell that has the in-game menu (ingame.py).
+    ingame_menu = False
+    # The buttons that open it when held (names from pad_combo.CODES). Empty:
+    # none do, and all of them stay the emulator's and the game's.
+    ingame_combo = pad_combo.DEFAULT
+
+    # What launch_game started last: (emulator key, or '' for RetroArch, and
+    # its pid, or None when Steam started it). None until the process is there.
+    launched_emulator = None
+
+    # RetroArch's choices of buttons for its menu and for Quit that act at once.
+    # (L1 + R1 + Select + Start is one more than Ludo's can be.)
+    RETROARCH_COMBOS = {'2': {'l3', 'r3'}, '4': {'start', 'select'}, '5': {'l3', 'r1'},
+                        '6': {'l1', 'r1'}, '10': {'l2', 'r2'}}
+
+    def _combos_within(self):
+        """Those that holding the in-game menu's buttons would also press."""
+        held = set(self.ingame_combo or ())
+        return {n for n, both in self.RETROARCH_COMBOS.items() if both <= held}
+
+    def _ingame_menu_lines(self, menu_combo=''):
+        """Overlay lines the in-game menu needs, for this session only.
+
+        What RetroArch does on the buttons that open the menu is turned off:
+        RetroDECK has its own menu on L3 + R3 and quits on Start + Select. The
+        menu leads to both. Its states are shown with their pictures.
+        """
+        lines = ['savestate_thumbnail_enable = "true"',
+                 'notification_show_screenshot = "false"',
+                 # 2 = off. The menu's picture would flash the game white.
+                 'notification_show_screenshot_flash = "2"']
+        if not self.ingame_combo:
+            return lines
+        value = self._retroarch_cfg_value
+        taken = self._combos_within()
+        if value('input_quit_gamepad_combo') in taken:
+            lines.append('input_quit_gamepad_combo = "0"')
+        if not menu_combo and value('input_menu_toggle_gamepad_combo') in taken:
+            lines.append('input_menu_toggle_gamepad_combo = "0"')
+        if not {'select', 'start'} <= set(self.ingame_combo):
+            return lines
+        # The other common way to bind it: Select as the hotkey button, Start
+        # as Quit. Start's number depends on the pad; these are the usual ones.
+        quit_btn = value('input_exit_emulator_btn')
+        if value('input_enable_hotkey_btn') not in ('', 'nul') and quit_btn in (
+                '7', '9', '11', value('input_player1_start_btn') or '7'):
+            lines.append('input_exit_emulator_btn = "nul"')
+        return lines
+
+    def ingame_session(self, content, core_name=None, log_file=None):
+        """An InGame for the game just launched from `content`, or a Standalone
+        when an emulator of its own plays it. None while it's still starting."""
+        from . import ingame, ingame_pcsx2, ingame_standalone
+        if self.launched_emulator is None:
+            return None
+        key, pid = self.launched_emulator
+        if key:
+            # ARMSX2 is seen as the PCSX2 it is made from.
+            roots = self._standalone_save_roots(key)
+            if key not in pcsx2_standalone.KEYS:
+                return ingame_standalone.Standalone(key, pid, roots)
+            data = pcsx2_standalone.data_dir(find_standalone_executable(
+                key, standalone_spec(key), self.settings), key)
+            return ingame_pcsx2.Pcsx2(
+                pid, roots, pcsx2_standalone.folders(data)['Savestates'], log_file,
+                card=getattr(self, '_pcsx2_card', None),
+                loads=pcsx2_standalone.loads_states(data))
+        content = Path(content)
+        base = (getattr(self, 'save_dirs', {}) or {}).get('states')
+        base = base or self.get_retroarch_config_setting('savestate_directory', '')
+        if not base or not Path(base).is_absolute():
+            cfg_dir = self.find_retroarch_config_dir()
+            if not cfg_dir:
+                return None
+            base = Path(cfg_dir) / 'states'
+        mode = self.get_save_subdir_mode('states')
+        folder = Path(base)
+        if mode == 'content':
+            folder = folder / content.parent.name
+        elif mode == 'core' and core_name:
+            folder = folder / self.get_retroarch_directory_name(core_name)
+        shots = (self.get_retroarch_config_setting('screenshot_directory', '') or '').strip()
+        shots = content.parent if shots in ('', 'default') else Path(shots)
+        if not shots.is_absolute():
+            cfg_dir = self.find_retroarch_config_dir()
+            shots = Path(cfg_dir or '.') / str(shots).lstrip(':').lstrip('/\\')
+        return ingame.InGame(
+            self.port, content, folder, core_name or '', log_file, shots,
+            quit_twice=self._retroarch_cfg_value('quit_press_twice') != 'false',
+            can_save=self._core_saves_states(core_name))
+
+    def _core_saves_states(self, core_name):
+        """Will RetroArch save states with this core? It goes by the core's
+        .info file (the one `_info_dir_override` has it read), and refuses
+        without a word on the network."""
+        if not core_name or self._retroarch_cfg_value('core_info_savestate_bypass') == 'true':
+            return True
+        text = ''
+        try:
+            cfg_dir = self.find_retroarch_config_dir()
+            own = self._configured_info_dir(cfg_dir) if cfg_dir else None
+            info = own / f'{core_name}_libretro.info' if own else None
+            if info and info.is_file():
+                text = info.read_text(encoding='utf-8', errors='replace')
+            if not self._INFO_SYSTEMID.search(text):
+                text = self._core_info_text(core_name)
+        except OSError as e:
+            logging.debug(f"[ingame] {core_name}'s info not read: {e}")
+        return not re.search(r'^\s*savestate\s*=\s*"?false', text, re.M)
+
+    def _standalone_save_roots(self, key):
+        """The folders the games of this emulator save in. Best effort: they
+        only say when it is safe to close it."""
+        try:
+            if key in ('eden', 'ryujinx'):
+                return emulator_saves.switch_save_roots(self.settings.get(
+                    'Emulators', 'eden_data_dir', '') or None)
+            if key in pcsx2_standalone.KEYS:
+                return [d for d in (self._standalone_saves_dir(),) if d]
+            if key == dolphin_standalone.KEY:
+                return [d for d in (getattr(self, '_dolphin_saves', None),) if d]
+            spec = standalone_spec(key)
+            exe = find_standalone_executable(key, spec, self.settings) if spec else ''
+            if key == 'cemu':
+                return [i.mlc / 'usr/save' for i in cemu_saves.installs(exe or None)]
+            if key == 'rpcs3':
+                drive, _ = self.rpcs3_drive()
+                if drive is None and (data := retrodeck_rpcs3.data_dir()):
+                    drive = data / 'dev_hdd0'
+                return [drive / 'home'] if drive else []
+            if key == 'xemu':       # its saves are inside its drive's image
+                return xbox_saves.standalone_hdds()
+            if key == 'vita3k':
+                data = retrodeck_vita3k.data_dir()
+                return [data / 'ux0/user'] if data else []
+            if key == xenia.KEY:
+                base = xenia.data_dir(exe)
+                return [xenia.content_dir(base)] if base else []
+            if key == shadps4.KEY:
+                base = shadps4.data_dir(exe)
+                return [base / 'home'] if base else []
+        except Exception as e:
+            logging.debug(f"[ingame] save folders of {key} not known: {e}")
+        return []
 
     def saves_state_on_quit(self):
         """RetroArch's (or RetroDECK's) own savestate_auto_save, off if unset."""
@@ -11735,6 +12243,8 @@ class RetroArchInterface:
             combo = self._menu_toggle_combo()
             if combo:
                 lines.append(f'input_menu_toggle_gamepad_combo = "{combo}"')
+            if self.ingame_menu:
+                lines += self._ingame_menu_lines(combo)
             # For this session only (OVERLAY_RESTORE_KEYS): a launch without
             # them leaves both as the user has them in RetroArch.
             if layout and not layout.states_enabled:
@@ -11745,6 +12255,9 @@ class RetroArchInterface:
                     lines.append(f'savestate_auto_save = "{on}"')
                 if load_auto_state:
                     lines.append('savestate_auto_load = "true"')
+            if core_path and Path(core_path).name.split('_libretro')[0] \
+                    in self._CATEGORY_OVERFLOW_CORES:
+                lines.append('core_option_category_enable = "false"')
             own = self._profile_save_dirs()
             if layout:
                 own = {'saves': layout.saves, 'states': layout.states}
@@ -11776,6 +12289,12 @@ class RetroArchInterface:
             print(f"⚠️  Could not write the launch config overlay: {e}")
             return ''
 
+    # Cores with more categories of options than options. RetroArch up to 1.22.2
+    # makes room for as many categories as options and writes past it, then
+    # crashes, at the start or as the game loads (fixed upstream in
+    # libretro/RetroArch#19668). Without categories, the options are one list.
+    _CATEGORY_OVERFLOW_CORES = ('vita3k',)
+
     # Overlay keys that must not outlive the session. RetroArch saves its whole
     # running config on exit (config_save_on_exit, on by default), appended
     # values included, so without this a second profile's save folders became
@@ -11785,7 +12304,13 @@ class RetroArchInterface:
                             'libretro_info_path',
                             'input_menu_toggle_gamepad_combo',
                             'savefile_directory', 'savestate_directory',
-                            'savestate_auto_save', 'savestate_auto_load')
+                            'savestate_auto_save', 'savestate_auto_load',
+                            'core_option_category_enable',
+                            'savestate_thumbnail_enable',
+                            'notification_show_screenshot',
+                            'notification_show_screenshot_flash',
+                            'input_quit_gamepad_combo',
+                            'input_exit_emulator_btn')
     OVERLAY_RESTORE_FILE = 'ludo-launch.restore.json'
 
     @staticmethod
@@ -11991,6 +12516,7 @@ class RetroArchInterface:
     def launch_game(self, rom_path, platform_name=None, core_name=None,
                     entry_slot=None, platform_slug=None):
         """Launch a game in RetroArch (or the platform's standalone emulator)."""
+        self.launched_emulator = None
         standalone = self._standalone_for_launch(platform_name, platform_slug, rom_path)
         # The RetroArch guard is skipped for standalone platforms on purpose:
         # Eden playing a Switch ROM does not need RetroArch to be installed.
@@ -12029,13 +12555,17 @@ class RetroArchInterface:
                     cwd = str(windows_shadps4.working_directory(cmd[0]))
                 elif standalone.get('key') in ('xemu', 'vita3k'):
                     cwd = str(Path(cmd[0]).parent)
+            env = self._host_subprocess_env()
+            if not IS_WINDOWS and '-L' in cmd and '-f' in cmd:
+                kde_fullscreen.watch(env)
             result = subprocess.Popen(cmd,
                                     cwd=cwd,
                                     stdout=output,
                                     stderr=output,
                                     text=True,
-                                    env=self._host_subprocess_env())
+                                    env=env)
             proc_watch.expect_launch(result.pid)
+            self.launched_emulator = ((standalone or {}).get('key') or '', result.pid)
 
             # On Steam Deck Gaming Mode (gamescope) the daemon-spawned window
             # won't gain focus on its own; tag it so gamescope shows it.
@@ -12384,7 +12914,7 @@ class RetroArchInterface:
         if save_type == 'saves' and (
                 self._unconfigured_tree()
                 or (not cfg_dir and not self.retroarch_executable
-                    and self._plays_ps2_standalone())):
+                    and (self._plays_ps2_standalone() or self._plays_on_dolphin()))):
             return 'content'
         # No config yet. Guessing wrong puts the save where the emulator will
         # never read it, so use the best evidence available, in order.
@@ -12575,7 +13105,7 @@ class RetroArchInterface:
                     break
 
         if 'saves' not in save_dirs:
-            cards = self._standalone_ps2_saves_dir()
+            cards = self._standalone_saves_dir()
             if cards:
                 save_dirs['saves'] = cards
         return save_dirs
@@ -12593,14 +13123,21 @@ class RetroArchInterface:
                 return True
         return False
 
-    def _standalone_ps2_saves_dir(self):
-        """Save folder for standalone PCSX2/ARMSX2 when RetroArch has none, or None.
+    def _plays_on_dolphin(self):
+        """True when a standalone Dolphin plays GameCube or Wii games here."""
+        return any(self._pinned_standalone_status(slugs[0], slugs[0]).get('key')
+                   == dolphin_standalone.KEY
+                   for slugs, _ in dolphin_standalone.CONSOLES.values())
 
-        They keep each game's card in RetroArch's save folder, but don't need
+    def _standalone_saves_dir(self):
+        """Save folder for standalone PCSX2/ARMSX2 and Dolphin when RetroArch has
+        none, or None.
+
+        They keep each game's save in RetroArch's save folder, but don't need
         RetroArch to run. A RetroArch that is installed and hasn't run yet
         gets the folder it will use; with none, it is Ludo's own.
         """
-        if not self._plays_ps2_standalone():
+        if not (self._plays_ps2_standalone() or self._plays_on_dolphin()):
             return None
         return Path(self.expected_save_dir() or library_dir() / 'saves')
 
@@ -13112,8 +13649,8 @@ class RetroArchInterface:
         ("<date> <crc32> <filename>"), cached on disk for a day — the nightly
         only rebuilds once a day, and this must not become a fetch per UI paint.
 
-        The CRC is that of the EXTRACTED core, not of the zip, so it doubles as
-        the post-extract integrity check in download_core(). Empty dict when
+        The CRC is that of the EXTRACTED core, not of the zip. It can be a build
+        late: see core_updates.newer_than_list(). Empty dict when
         offline or on an unsupported platform: callers treat "no downloadable
         cores" as a normal state, never an error.
 
@@ -13148,6 +13685,7 @@ class RetroArchInterface:
         try:
             resp = requests.get(f'{base}/.index-extended', timeout=(5, 20))
             resp.raise_for_status()
+            https_only(resp)
             suffix = f'_libretro{ext}.zip'
             for line in resp.text.splitlines():
                 parts = line.split(None, 2)
@@ -13158,8 +13696,12 @@ class RetroArchInterface:
                 # core installed?" is a plain dict lookup on both sides.
                 cores[fname[:-len(suffix)]] = {'file': fname, 'crc': crc.lower(),
                                                'date': date}
+            if not cores:
+                # A captive portal's page, for one: not "no core exists".
+                raise ValueError('the answer is not a core list')
         except Exception as e:
             print(f"⚠️ Could not fetch libretro core index: {e}")
+            logging.warning(f"libretro core index: {e}")
             self._buildbot_index_failed_at = time.monotonic()
             return self._stale_core_index()
 
@@ -13191,6 +13733,7 @@ class RetroArchInterface:
                                 r'hakux-lr-[\w.]+-{arch}\.tar\.gz'),
     }
     _github_cores = {}      # {core: (monotonic time, entry or None)}
+    _github_unanswered = set()
 
     def _github_core(self, core_name):
         """{'url', 'sha256', 'size', 'date'} of the core in its project's latest
@@ -13212,6 +13755,7 @@ class RetroArchInterface:
             return known[1]
         repo, pattern = self._GITHUB_CORES[core_name]
         entry = None
+        self._github_unanswered.discard(core_name)
         try:
             api = f'https://api.github.com/repos/{repo}'
             answers = []
@@ -13230,7 +13774,20 @@ class RetroArchInterface:
                     break
         except Exception as e:
             print(f"⚠️ {core_name} is not offered for download: {e}")
+            self._github_unanswered.add(core_name)
         self._github_cores[core_name] = (time.monotonic(), entry)
+        return entry
+
+    def github_core_release(self, core_name):
+        """_github_core as of a few minutes ago at most. Raises CheckFailed when
+        GitHub doesn't answer, which isn't the same as no release."""
+        known = self._github_cores.get(core_name)
+        if known and (core_name in self._github_unanswered
+                      or time.monotonic() - known[0] >= GITHUB_ANSWER_LASTS):
+            del self._github_cores[core_name]
+        entry = self._github_core(core_name)
+        if not entry and core_name in self._github_unanswered:
+            raise CheckFailed(f'{core_name}: GitHub did not answer')
         return entry
 
     def core_index_unavailable(self):
@@ -13445,9 +14002,8 @@ class RetroArchInterface:
     # so there are three useful things in it: which step of how many, the
     # percentage of THAT step, and the transfer rate. The step counter matters —
     # RetroArch pulls its runtime first, so a bare percentage runs 0→100 more
-    # than once and looks like the install restarting.
-    _FLATPAK_PCT_RE = re.compile(r'(\d{1,3})%')
-    _FLATPAK_STEP_RE = re.compile(r'(\d+)\s*/\s*(\d+)')
+    # than once and looks like the install restarting. flatpak_updates.progress_in
+    # reads the first two.
     # Rate uses the locale's decimal separator, hence [.,].
     _FLATPAK_RATE_RE = re.compile(r'(\d+(?:[.,]\d+)?\s*[kKMGT]?i?B/s)')
     # A row of the pre-install table, e.g.
@@ -13504,7 +14060,8 @@ class RetroArchInterface:
     def install_emulator(self, progress_callback=None, app_id=None):
         """Install an emulator as a per-user flatpak.
 
-        `app_id` is RETROARCH_APP_ID or RETRODECK_APP_ID. It defaults to
+        `app_id` is RETROARCH_APP_ID, RETRODECK_APP_ID or the flatpak of one of
+        INSTALLABLE_STANDALONES. It defaults to
         RetroArch, not to emulator_install_target(): this module is shared, and
         a caller written before RetroDECK was installable must keep getting what
         it asked for. Ludo passes the target explicitly.
@@ -13520,21 +14077,28 @@ class RetroArchInterface:
 
         Returns {'success': bool, 'message': str, 'status': emulator_status()}.
         """
-        support = self.emulator_install_support()
-        if not support['available']:
-            return {'success': False, 'message': support['reason'],
+        standalone = next((k for k in INSTALLABLE_STANDALONES
+                           if app_id and standalone_spec(k)['flatpak_id'] == app_id), '')
+        if standalone:
+            refused = self._cannot_install_standalone(standalone)
+        else:
+            support = self.emulator_install_support()
+            refused = '' if support['available'] else support['reason']
+        if refused:
+            return {'success': False, 'message': refused,
                     'status': self.emulator_status()}
 
         import subprocess
 
         app_id = app_id or self.RETROARCH_APP_ID
-        if app_id not in (self.RETROARCH_APP_ID, self.RETRODECK_APP_ID):
+        if not standalone and app_id not in (self.RETROARCH_APP_ID, self.RETRODECK_APP_ID):
             return {'success': False, 'message': f'Not an emulator Ludo installs: {app_id}',
                     'status': self.emulator_status()}
         if app_id == self.RETRODECK_APP_ID and not self.retrodeck_exists_here():
             return {'success': False, 'message': 'RetroDECK is not available for this device',
                     'status': self.emulator_status()}
-        name = self._INSTALL_LABELS[app_id]
+        name = (standalone_spec(standalone)['name'] if standalone
+                else self._INSTALL_LABELS[app_id])
 
         env = self._host_subprocess_env()
 
@@ -13582,6 +14146,12 @@ class RetroArchInterface:
         total_bytes, step_sizes = self._probe_install_size(env, app_id)
         if total_bytes:
             print(f"📦 {name} install: {total_bytes / 1000 ** 2:.0f} MB to download")
+        # Unpacked, a download takes about twice its size, beside the download.
+        if standalone and total_bytes:
+            free = shutil.disk_usage(Path.home()).free
+            if free < 3 * total_bytes + ROOM:
+                return {'success': False, 'status': self.emulator_status(),
+                        'message': f'Not enough free space: {free / 1000 ** 2:.0f} MB left'}
 
         # 3. The install itself. Hundreds of MB plus the runtime, so the timeout
         #    is generous and progress is streamed rather than waited on.
@@ -13627,26 +14197,17 @@ class RetroArchInterface:
                     tail.append(line)
                     del tail[:-8]
 
-                    m = self._FLATPAK_PCT_RE.search(line)
-                    step = self._FLATPAK_STEP_RE.search(line)
+                    i, total, pct = progress_in(line)
                     rate = self._FLATPAK_RATE_RE.search(line)
 
-                    if step:
-                        i, total = int(step.group(1)), max(1, int(step.group(2)))
-                        i = min(i, total)
-                        phase = f'Downloading {i} of {total}'
-                    else:
-                        phase = 'Downloading'
+                    phase = f'Downloading {i} of {total}' if total else 'Downloading'
 
-                    pct, done = None, None
-                    if m:
-                        pct = min(100, int(m.group(1)))
-                        if step:
+                    done = None
+                    if pct is not None:
+                        if total:
                             # Fold the step's own percentage into one number that
                             # only ever goes up: finished steps plus this one's
                             # share. Otherwise the bar resets per component.
-                            i, total = int(step.group(1)), max(1, int(step.group(2)))
-                            i = min(i, total)
                             frac = pct / 100
                             if total_bytes and len(step_sizes) == total:
                                 # Weight by real sizes when the probe's ref list
@@ -13686,7 +14247,9 @@ class RetroArchInterface:
         #    command) was resolved against "no emulator" and is now wrong.
         report('Finishing')
         status = self.refresh_installation()
-        if not status.get('installed'):
+        found = (find_standalone_executable(standalone, standalone_spec(standalone), self.settings)
+                 if standalone else status.get('installed'))
+        if not found:
             return {'success': False,
                     'message': f'{name} installed but could not be detected — try restarting Ludo',
                     'status': status}
@@ -13729,13 +14292,14 @@ class RetroArchInterface:
                     'reason': 'No writable RetroArch cores directory found'}
         return {'available': True, 'kind': 'ok', 'reason': ''}
 
-    def download_core(self, core_name, progress_callback=None):
+    def download_core(self, core_name, progress_callback=None, before_swap=None):
         """Fetch one core from the libretro buildbot, or its own project's
         releases (_GITHUB_CORES), and install it.
 
         Returns {'success': bool, 'core', 'path'|'message'}. progress_callback
         receives (downloaded_bytes, total_bytes) — total is 0 when the server
-        sends no Content-Length.
+        sends no Content-Length. before_swap receives the path of the core about
+        to be replaced, if there is one.
         """
         support = self.core_download_support()
         if not support['available']:
@@ -13754,6 +14318,8 @@ class RetroArchInterface:
             where = ('from its project right now' if core_name in self._GITHUB_CORES
                      else 'on the libretro buildbot')
             return {'success': False, 'core': core_name,
+                    'why': 'offline' if (core_name in self._GITHUB_CORES
+                                         or self.core_index_unavailable()) else '',
                     'message': f'Core not available {where}: {core_name}'}
 
         dest_dir = self.find_writable_cores_directory()
@@ -13761,64 +14327,15 @@ class RetroArchInterface:
             return {'success': False, 'core': core_name,
                     'message': 'No writable RetroArch cores directory found'}
 
-        core_file = f'{core_name}_libretro{ext}'
-        final = dest_dir / core_file
-        tmp_zip = dest_dir / f'.{core_file}.part'
         try:
-            url = github['url'] if github else f"{base}/{entry['file']}"
-            with requests.get(url, stream=True, timeout=60) as r:
-                r.raise_for_status()
-                total = int(r.headers.get('Content-Length') or 0)
-                done = 0
-                with open(tmp_zip, 'wb') as fh:
-                    for chunk in r.iter_content(65536):
-                        fh.write(chunk)
-                        done += len(chunk)
-                        if progress_callback:
-                            try:
-                                progress_callback(done, total)
-                            except Exception:
-                                pass
-
-            info = None
-            if github:
-                payload, info = self._read_github_core(tmp_zip, github['sha256'],
-                                                       f'{core_name}_libretro')
-            else:
-                import zipfile
-                with zipfile.ZipFile(tmp_zip) as z:
-                    member = next((m for m in z.infolist()
-                                   if m.filename.endswith(f'_libretro{ext}')), None)
-                    if member is None:
-                        raise ValueError('archive contains no libretro core')
-                    # Nightly builds can change while the cached index is still fresh.
-                    if f'{member.CRC:08x}' != entry['crc']:
-                        entry = self.list_downloadable_cores(force_refresh=True).get(core_name)
-                        if not entry or f'{member.CRC:08x}' != entry['crc']:
-                            raise ValueError('checksum mismatch — download corrupted')
-                    payload = z.read(member)
-
-            # Write beside the target and rename, so a half-written core is
-            # never visible to a launch happening concurrently.
-            tmp_core = dest_dir / f'.{core_file}.new'
-            tmp_core.write_bytes(payload)
-            if not IS_WINDOWS:
-                tmp_core.chmod(0o755)
-            os.replace(tmp_core, final)
-            if info:
-                # Kept beside the core: no libretro bundle has it.
-                final.with_suffix('.info').write_bytes(info)
+            path, unchanged = self._install_core(core_name, entry, github, base, ext, dest_dir,
+                                                 progress_callback, before_swap)
         except Exception as e:
             if github:
                 self._github_cores.pop(core_name, None)     # ask again
-            print(f"❌ Core download failed ({core_name}): {e}")
-            return {'success': False, 'core': core_name, 'message': str(e)}
-        finally:
-            for leftover in (tmp_zip, dest_dir / f'.{core_file}.new'):
-                try:
-                    leftover.unlink()
-                except OSError:
-                    pass
+            logging.warning("core download failed (%s): %s: %s",
+                            core_name, type(e).__name__, e)
+            return {**failure(e), 'core': core_name}
 
         # A first-ever download can create the cores dir that didn't exist at
         # init, so adopt it — otherwise get_available_cores() keeps returning {}.
@@ -13826,20 +14343,122 @@ class RetroArchInterface:
             self.cores_dir = dest_dir
         self._fetch_core_info(core_name)
         self._info_core_index_cache = None
-        print(f"✅ Installed core {core_name} → {final}")
-        return {'success': True, 'core': core_name, 'path': str(final)}
+        logging.info("installed core %s: %s", core_name, path)
+        _, lacking = self.add_core_system_files(core_name, installing=True)
+        return {'success': True, 'core': core_name, 'path': str(path),
+                **({'files_missing': lacking} if lacking else {}),
+                **({'unchanged': True} if unchanged else {})}
+
+    def _install_core(self, core_name, entry, github, base, ext, dest_dir,
+                      progress_callback, before_swap, again=True):
+        """download_core()'s transfer, checks and swap. Returns the core's path
+        and whether it was that very build already. An archive that arrives damaged is
+        fetched once more."""
+        import zipfile
+        core_file = f'{core_name}_libretro{ext}'
+        final = dest_dir / core_file
+        tmp_zip = dest_dir / f'.{core_file}.part'
+        tmp_core = dest_dir / f'.{core_file}.new'
+        try:
+            for leftover in (tmp_zip, tmp_core):        # of a shutdown
+                leftover.unlink(missing_ok=True)
+            url = github['url'] if github else f"{base}/{entry['file']}"
+            with requests.get(url, stream=True, timeout=60) as r:
+                r.raise_for_status()
+                https_only(r)
+                total = int(r.headers.get('Content-Length') or 0)
+                done = 0
+                with open(tmp_zip, 'xb') as fh:
+                    for chunk in r.iter_content(65536):
+                        fh.write(chunk)
+                        done += len(chunk)
+                        if done > CORE_SIZE_LIMIT:
+                            raise UpdateFailed('damaged', 'the download is too big for a core')
+                        if progress_callback:
+                            try:
+                                progress_callback(done, total)
+                            except Exception:
+                                pass
+
+            # Write beside the target and rename, so a half-written core is
+            # never visible to a launch happening concurrently.
+            info = crc = built = None
+            if github:
+                payload, info = self._read_github_core(tmp_zip, github['sha256'],
+                                                       f'{core_name}_libretro')
+                tmp_core.write_bytes(payload)
+            else:
+                with zipfile.ZipFile(tmp_zip) as z:
+                    member = next((m for m in z.infolist()
+                                   if m.filename.endswith(f'_libretro{ext}')), None)
+                    if member is None:
+                        raise UpdateFailed('damaged', 'archive contains no libretro core')
+                    # Nightly builds can change while the cached index is still fresh.
+                    crc = f'{member.CRC:08x}'
+                    built = '%d-%02d-%02d' % member.date_time[:3]
+                    if crc != entry['crc']:
+                        entry = self.list_downloadable_cores(force_refresh=True).get(core_name)
+                        if self.core_index_unavailable():
+                            raise UpdateFailed('offline', 'the core list could not be refreshed')
+                        if not entry:
+                            raise UpdateFailed('damaged', 'checksum mismatch — no longer listed')
+                        if crc != entry['crc']:
+                            seen = (f"{member.filename} built {built} with CRC {crc}, "
+                                    f"listed {entry.get('date')} with {entry['crc']}")
+                            if (Path(member.filename).name != core_file
+                                    or not core_updates.newer_than_list(built, entry)):
+                                raise UpdateFailed('damaged', f'checksum mismatch — {seen}')
+                            # The list is late. The archive's own CRC, checked
+                            # below, still tells a damaged download.
+                            logging.info("core %s is newer than the buildbot's list: %s",
+                                         core_name, seen)
+                    if member.file_size > CORE_SIZE_LIMIT:
+                        raise UpdateFailed('damaged', 'the archive holds more than a core')
+                    # In blocks: MAME's core is over 400 MB. Checks the CRC too.
+                    with z.open(member) as src, open(tmp_core, 'xb') as fh:
+                        shutil.copyfileobj(src, fh, 1 << 20)
+            with open(tmp_core, 'rb+') as fh:
+                os.fsync(fh.fileno())
+            if not IS_WINDOWS:
+                # A core replaced keeps the rights the user gave it.
+                tmp_core.chmod(final.stat().st_mode & 0o7777 if final.exists() else 0o755)
+            # The same build again must not take the place of the one before it.
+            unchanged = bool(crc) and final.is_file() and core_updates.crc_of(final) == crc
+            if not unchanged:
+                if before_swap and final.exists():
+                    before_swap(final)
+                os.replace(tmp_core, final)
+            if info:
+                # Kept beside the core: no libretro bundle has it.
+                final.with_suffix('.info').write_bytes(info)
+            if crc:
+                core_updates.installed_from_list(core_name, crc, built, entry)
+            return final, unchanged
+        except (zipfile.BadZipFile, zlib.error, EOFError) as e:
+            if not again:
+                raise UpdateFailed('damaged', f'damaged archive: {e}') from e
+            logging.warning("core %s arrived damaged, fetching it again: %s", core_name, e)
+        finally:
+            for leftover in (tmp_zip, tmp_core):
+                try:
+                    leftover.unlink()
+                except OSError:
+                    pass
+        return self._install_core(core_name, entry, github, base, ext, dest_dir,
+                                  progress_callback, before_swap, again=False)
 
     @staticmethod
     def _read_github_core(archive, sha256, stem):
         """(core, .info or None) as bytes, out of a release's .tar.gz."""
         import tarfile
         if hashlib.sha256(Path(archive).read_bytes()).hexdigest() != sha256:
-            raise ValueError('checksum mismatch — download corrupted')
+            raise UpdateFailed('damaged', 'checksum mismatch — download corrupted')
         found = {}
         with tarfile.open(archive, 'r:gz') as t:
             for m in t:
                 name = m.name.rsplit('/', 1)[-1]
-                if m.isfile() and name in (f'{stem}.so', f'{stem}.info'):
+                if (m.isfile() and m.size <= CORE_SIZE_LIMIT
+                        and name in (f'{stem}.so', f'{stem}.info')):
                     found[name] = t.extractfile(m).read()
         if f'{stem}.so' not in found:
             raise ValueError('archive contains no libretro core')
@@ -14914,7 +15533,7 @@ class RetroArchInterface:
         except Exception as e:
             return False, f"Failed to toggle setting: {e}"
 
-class AutoSyncManager:
+class AutoSyncManager(_SwitchAddOns):
     """Manages automatic synchronization of saves/states between RetroArch and RomM"""
     
     def __init__(self, romm_client, retroarch, settings, log_callback, get_games_callback, parent_window=None, rom_removed_callback=None):
@@ -15156,11 +15775,20 @@ class AutoSyncManager:
             rom_id = int(rom_id)
         except (TypeError, ValueError):
             return
-        if rom_id not in self.save_download_blocked:
+        # A version downloaded again brings its game's saves back.
+        ids = {rom_id, (self._game_for_rom(rom_id) or {}).get('rom_id')}
+        if not ids & self.save_download_blocked:
             return
-        self.save_download_blocked.discard(rom_id)
+        self.save_download_blocked -= ids
         self._save_save_download_block()
         logging.info(f"save-sync: downloads re-enabled for rom {rom_id}")
+
+    def _save_downloads_blocked(self, rom_id):
+        """Were this game's saves deleted here? A block on the tile covers
+        every version of it."""
+        blocked = self.save_download_blocked
+        return bool(blocked) and (rom_id in blocked or (
+            (self._game_for_rom(rom_id) or {}).get('rom_id') in blocked))
 
     def _record_synced(self, path):
         """Record the current (size, mtime) of a file as its last-synced state.
@@ -15756,6 +16384,7 @@ class AutoSyncManager:
             pcsx2_was_running = False
             vita3k_was_running = False
             shadps4_was_running = False
+            dolphin_was_running = False
             last_network_state = False  # Local variable, not self._last_network_state
             startup_grace_period = True
             network_retry_count = 0
@@ -15769,7 +16398,7 @@ class AutoSyncManager:
                     (retroarch_running, eden_running, cemu_running,
                      xemu_running, rpcs3_running, ryujinx_running,
                      xenia_running, pcsx2_running, vita3k_running,
-                     shadps4_running) = self._emulators_running()
+                     shadps4_running, dolphin_running) = self._emulators_running()
 
                     # 2. Check if RetroArch network is responding (also returns content path).
                     # With no RetroArch process there is nothing to answer, and
@@ -15806,7 +16435,7 @@ class AutoSyncManager:
                                        or cemu_running or xemu_running
                                        or rpcs3_running or ryujinx_running
                                        or xenia_running or pcsx2_running or vita3k_running
-                                       or shadps4_running)
+                                       or shadps4_running or dolphin_running)
                     if now_running != self.game_running:
                         self.game_running = now_running
                         _events.publish('game')
@@ -15857,6 +16486,15 @@ class AutoSyncManager:
                             self.upload_debounce.clear()
                             self.trigger_session_save_sync("PCSX2 closed")
                         pcsx2_was_running = pcsx2_running
+                    # Dolphin too plays from RetroArch's save folder.
+                    if dolphin_running != dolphin_was_running:
+                        if dolphin_running:
+                            self.log("🎮 Dolphin launched")
+                        else:
+                            self.log("🎮 Dolphin closed")
+                            self.upload_debounce.clear()
+                            self.trigger_session_save_sync("Dolphin closed")
+                        dolphin_was_running = dolphin_running
                     if eden_running != eden_was_running:
                         if eden_running:
                             self.log("🎮 Eden launched")
@@ -15987,18 +16625,18 @@ class AutoSyncManager:
 
     def _emulators_running(self):
         """(retroarch, eden, cemu, xemu, rpcs3, ryujinx, xenia, pcsx2, vita3k,
-        shadps4) running, for the monitor and the play watch."""
+        shadps4, dolphin) running, for the monitor and the play watch."""
         watch = getattr(self, '_proc_watch', None)
         if watch is not None:
             up = watch.poll()
             return (up['retroarch'], up['eden'], up['cemu'], up['xemu'],
                     up['rpcs3'], up['ryujinx'], up['xenia'], up['pcsx2'],
-                    up['vita3k'], up['shadps4'])
+                    up['vita3k'], up['shadps4'], up['dolphin'])
         return (self.is_retroarch_running(), emulator_saves.eden_is_running(),
                 emulator_saves.cemu_is_running(), self._xemu_running(),
                 ps3_games.is_running(), emulator_saves.ryujinx_is_running(),
                 xenia.is_running(), bool(self._pcsx2_running()),
-                self._vita_running(), self._shadps4_running())
+                self._vita_running(), self._shadps4_running(), bool(self._dolphin_running()))
 
     def _pcsx2_running(self):
         """The running standalone PCSX2 or ARMSX2, by name, or ''. It holds
@@ -16017,6 +16655,17 @@ class AutoSyncManager:
             if emulator_saves._pids_named(key):
                 return name
         return ''
+
+    @staticmethod
+    def _dolphin_running():
+        """'Dolphin' while the standalone one runs, or ''. The same direct look."""
+        return 'Dolphin' if emulator_saves._pids_named('dolphin-emu') else ''
+
+    def _dolphin_saves_in_use(self):
+        """Name of the emulator holding GameCube and Wii saves open, or ''."""
+        if self.is_retroarch_running():
+            return 'RetroArch'
+        return self._dolphin_running()
 
     def _ps2_card_in_use(self):
         """Name of the emulator holding PS2 cards open, or ''."""
@@ -16869,9 +17518,13 @@ class AutoSyncManager:
     # conflict left (it settled meanwhile) must not linger and decide some
     # later, unrelated one, so it expires.
     CONFLICT_ANSWER_TTL = 600
-    # Syncs whose conflicts are asked about on the spot: the game is about to
-    # start or has just closed, so a prompt interrupts nothing.
-    PROMPT_TRIGGERS = ('launch', 'RetroArch closed', 'Eden closed', 'Ryujinx closed')
+
+    @staticmethod
+    def _asks_on_the_spot(trigger):
+        """Is this a sync whose conflicts are asked about right away? The game
+        is about to start or has just closed ("Cemu closed"), so a prompt
+        interrupts nothing."""
+        return trigger == 'launch' or str(trigger or '').endswith(' closed')
 
     def _conflicts(self):
         state = getattr(self, '_conflict_state', None)
@@ -16918,12 +17571,17 @@ class AutoSyncManager:
                              if g.get('rom_id') == rom_id), None)
             except Exception:
                 pass
-            if getattr(self, '_sync_trigger', '') in self.PROMPT_TRIGGERS:
+            if self._asks_on_the_spot(getattr(self, '_sync_trigger', '')):
                 state['prompt'].add(cid)
-            announce = cid not in state['seen'] and cid not in state['prompt']
-            state['seen'].add(cid)
+            # Nothing about it over a game, not even word that it exists: the
+            # sync that runs when the game closes finds it again.
+            playing = getattr(self, 'game_running', False)
+            announce = not playing and cid not in state['seen'] and cid not in state['prompt']
+            if not playing:
+                state['seen'].add(cid)
             state['pending'][cid] = {
                 'prompt': cid in state['prompt'],
+                'untracked': bool(op.get('untracked')),
                 'id': cid, 'rom_id': rom_id,
                 'game': game or display_game_name(Path(local_path).stem),
                 'file_name': Path(local_path).name,
@@ -17114,7 +17772,7 @@ class AutoSyncManager:
                 # accumulate with nothing to prune them — including the ones a
                 # switch away from core mode strands in the old per-core folders.
                 # The content dir is knowable, so reconcile it like any other.
-                sub = self._content_dir_for_game(game) or platform_folder_name(game.get('platform_slug'))
+                sub = self._content_dir_for_game(game) or self._flat_content_dir(game)
                 if not sub:
                     return ''
                 target_dir = base / sub
@@ -17225,7 +17883,7 @@ class AutoSyncManager:
 
         mode = self.retroarch.get_save_subdir_mode('states')
         if mode == 'content':
-            sub = self._content_dir_for_game(game) or platform_folder_name(game.get('platform_slug'))
+            sub = self._content_dir_for_game(game) or self._flat_content_dir(game)
             if not sub:
                 return None, None, ''
             target_dir = base / sub
@@ -17758,21 +18416,35 @@ class AutoSyncManager:
             op.get('save_id'), 'saves', staged,
             device_id=device_id, session_id=session_id)
 
+    def _confirm_restored(self, op, device_id, content_hash):
+        """Tell RomM this device has a server save, once it is in place.
+
+        Downloading with a device_id says so before the save is unpacked: if
+        that then fails, the server never offers it again and the next upload
+        from here replaces it.
+        """
+        if device_id and op.get('save_id'):
+            self.romm_client.confirm_save_downloaded(
+                op['save_id'], 'saves', device_id, content_hash=content_hash)
+
     def _restore_gci_save(self, op, device_id, session_id):
         """Put a GameCube save from the server into the game's card folder.
 
-        Deferred (False) while RetroArch runs: Dolphin reads the folder when
-        a game boots and writes it back as it plays.
+        Deferred (False) while RetroArch or Dolphin runs: it reads the folder
+        when a game boots and writes it back as it plays.
         """
-        if self.is_retroarch_running():
-            self.log("ℹ️ Save-sync: RetroArch is running; the GameCube save "
+        user = self._dolphin_saves_in_use()
+        if user:
+            self.log(f"ℹ️ Save-sync: {user} is running; the GameCube save "
                      "will restore once it is closed.")
             return False
         file_name = op.get('file_name') or 'save.gci'
         staged = cache_dir() / 'incoming_saves' / Path(file_name).name
         staged.parent.mkdir(parents=True, exist_ok=True)
-        if not self._stage_save(op, staged, device_id, session_id):
+        # No device_id: see _confirm_restored.
+        if not self._stage_save(op, staged, None, session_id):
             return False
+        server_hash = RomMClient.compute_content_hash(staged)
         try:
             members = gamecube_saves.incoming_members(staged)
             codes = {d[:4].decode('ascii', 'replace').upper() for _n, d in members}
@@ -17798,6 +18470,7 @@ class AutoSyncManager:
             staged.unlink(missing_ok=True)
         unit = self._pack_gci_unit(written, op.get('rom_id'))
         self._record_synced(str(unit))
+        self._confirm_restored(op, device_id, server_hash)
         self.log(f"✅ Restored {len(written)} GameCube save file(s) for {code}")
         return True
 
@@ -17885,20 +18558,21 @@ class AutoSyncManager:
         staged.parent.mkdir(parents=True, exist_ok=True)
         if not self.romm_client.download_save_by_id(
                 op.get('save_id'), 'saves', staged,
-                device_id=device_id, session_id=session_id):
+                device_id=None, session_id=session_id):  # see _confirm_restored
             return False
         try:
             ps2_memcard.Card.open(staged)
             server_hash = RomMClient.compute_content_hash(staged)
             card_path.parent.mkdir(parents=True, exist_ok=True)
             if card_path.is_file():
-                shutil.copy2(card_path, str(card_path) + '.backup')
+                ps2_memcard.backup_card(card_path)
             shutil.copyfile(staged, card_path)
         except (ps2_memcard.CardError, OSError) as e:
             self.log(f"⚠️ Save-sync: could not restore {file_name}: {e}")
             return False
         finally:
             staged.unlink(missing_ok=True)
+        self._confirm_restored(op, device_id, server_hash)
         self.log(f"✅ Restored memory card {card_path.name}")
         self._record_synced(str(card_path))
         restored = self._pack_ps2_card(card_path, op.get('rom_id'))
@@ -17998,10 +18672,11 @@ class AutoSyncManager:
         staged.parent.mkdir(parents=True, exist_ok=True)
         if not self.romm_client.download_save_by_id(
                 op.get('save_id'), 'saves', staged,
-                device_id=device_id, session_id=session_id):
+                device_id=None, session_id=session_id):  # see _confirm_restored
             return False
         try:
             data = staged.read_bytes()
+            server_hash = RomMClient.compute_content_hash(staged)
             ids = ps2_memcard.zip_save_ids(data)
             if len(ids) != 1:
                 self.log(f"⚠️ Save-sync: {file_name} holds "
@@ -18015,6 +18690,7 @@ class AutoSyncManager:
             return False
         finally:
             staged.unlink(missing_ok=True)
+        self._confirm_restored(op, device_id, server_hash)
         self.log(f"✅ Restored {', '.join(folders)} into {card_path.name}")
         self._record_synced(str(card_path))
         restored = self._pack_ps2_card(card_path, op.get('rom_id'))
@@ -18071,7 +18747,7 @@ class AutoSyncManager:
                 if serial not in newest or when > newest[serial][0]:
                     newest[serial] = (when, folders)
         for serial, (_when, folders) in sorted(newest.items()):
-            rom_id = self._rom_id_for_title_id(serial)
+            rom_id = self._rom_id_for_save(serial, 'psp')
             if rom_id:
                 units.append((rom_id, serial, folders))
         return units
@@ -18084,7 +18760,7 @@ class AutoSyncManager:
                  for rom_id, serial, folders in self._psp_units()]
         for sd_root in folder_saves.n3ds_sd_roots(roots):
             for tid, unit in folder_saves.n3ds_units(sd_root).items():
-                rom_id = self._rom_id_for_title_id(tid)
+                rom_id = self._rom_id_for_save(tid, '3ds')
                 if rom_id:
                     units.append(('3ds', rom_id, tid,
                                   lambda d, u=unit: folder_saves.n3ds_pack(u, d),
@@ -18114,7 +18790,7 @@ class AutoSyncManager:
     def _disc_game(self, rom_id, platform):
         """(Sigil game, disc path) for a downloaded game, or None. Read once
         per disc."""
-        game = self._game_for_rom(rom_id) or {}
+        game = self._version_for_rom(rom_id) or {}
         local = Path(game.get('local_path') or '')
         if platform == 'ps3':
             if IS_WINDOWS:
@@ -18181,9 +18857,7 @@ class AutoSyncManager:
         units = []
         if not sigil_saves.available():
             return units
-        for g in (self.get_games() or []):
-            if not g.get('is_downloaded') or _platform_of(g) != 'wii':
-                continue
+        for g in self._versions_with_saves('wii'):
             rom_id = g.get('rom_id')
             try:
                 got = self._wii_collect(rom_id)
@@ -18284,8 +18958,7 @@ class AutoSyncManager:
         that follows the close picks the save up.
         """
         units = []
-        games = [g for g in (self.get_games() or [])
-                 if g.get('is_downloaded') and _platform_of(g) == 'xbox']
+        games = self._versions_with_saves('xbox')
         if not games or not sigil_saves.available():
             return units
         if self._xbox_running():
@@ -18416,7 +19089,7 @@ class AutoSyncManager:
             return None
         if not got:
             return None
-        out = Path(backups) / f"{got[0].save_id.lower()}-{int(time.time())}.zip"
+        out = folder_saves.backup_path(backups, got[0].save_id.lower(), '.zip')
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(got[1])
         return out
@@ -18443,15 +19116,15 @@ class AutoSyncManager:
 
     def _ps3_save_id(self, rom_id, saves):
         """ps3_games.save_id for a game that is here. '' too when another game
-        here has the same title: the save could be either's."""
+        here, or another edition of this one, has the same title: the save
+        could be either's."""
         game, disc = self._disc_game(rom_id, 'ps3')
         names = ps3_games.titles(disc)
         serial = ps3_games.save_id(game.title_id, names, saves)
         if serial and serial != game.title_id.upper():
-            tile = (self._game_for_rom(rom_id) or {}).get('rom_id')
-            for other in self.get_games() or []:
-                if (other.get('is_downloaded') and _platform_of(other) == 'ps3'
-                        and other.get('rom_id') != tile):
+            own = self._save_rom_id(rom_id)
+            for other in self._versions_with_saves('ps3'):
+                if other.get('rom_id') != own:
                     found = self._disc_game(other.get('rom_id'), 'ps3')
                     if found and names & ps3_games.titles(found[1]):
                         return ''
@@ -18475,8 +19148,7 @@ class AutoSyncManager:
         sync that follows the close picks the save up.
         """
         units = []
-        games = [g for g in (self.get_games() or [])
-                 if g.get('is_downloaded') and _platform_of(g) == 'ps3']
+        games = self._versions_with_saves('ps3')
         if not games or not sigil_saves.available():
             return units
         with ps3_link.LOCK:
@@ -18539,8 +19211,8 @@ class AutoSyncManager:
             try:
                 here = self._ps3_collect_as(serial, (game, disc), base)
                 if here:
-                    out = (Path(backups) / 'ps3' / str(n)
-                           / f"{game.title_id.lower()}-{int(time.time())}.zip")
+                    out = folder_saves.backup_path(
+                        Path(backups) / 'ps3' / str(n), game.title_id.lower(), '.zip')
                     out.parent.mkdir(parents=True, exist_ok=True)
                     out.write_bytes(here[0])
                 base.mkdir(parents=True, exist_ok=True)
@@ -18580,7 +19252,7 @@ class AutoSyncManager:
             return retrodeck_vita3k.data_dir()
         # Standalone Windows saves have a separate, profile-aware adapter.
         base = (self.retroarch.save_dirs or {}).get('saves')
-        local = Path((self._game_for_rom(rom_id) or {}).get('local_path') or '')
+        local = Path((self._version_for_rom(rom_id) or {}).get('local_path') or '')
         if (base and self.retroarch.get_save_subdir_mode('saves') == 'content'
                 and local.exists()):
             target = vita_games.resolve_rom(local)
@@ -18611,9 +19283,7 @@ class AutoSyncManager:
         if (not sigil_saves.available() or self.is_retroarch_running()
                 or self._vita_running()):
             return units
-        for g in (self.get_games() or []):
-            if not g.get('is_downloaded') or _platform_of(g) != 'psvita':
-                continue
+        for g in self._versions_with_saves('psvita'):
             rom_id = g.get('rom_id')
             try:
                 if IS_WINDOWS:
@@ -18653,8 +19323,7 @@ class AutoSyncManager:
         game, source = found
         here = self._vita_collect(rom_id)
         if here:
-            out = (Path(backups) / 'psvita'
-                   / f"{game.title_id.lower()}-{int(time.time())}.zip")
+            out = folder_saves.backup_path(Path(backups) / 'psvita', game.title_id.lower(), '.zip')
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_bytes(here[0])
         base.mkdir(parents=True, exist_ok=True)
@@ -18673,7 +19342,7 @@ class AutoSyncManager:
 
     def _xbox360_title(self, rom_id):
         """The game's title id: from its file, else RomM's scan. Read once."""
-        game = self._game_for_rom(rom_id) or {}
+        game = self._version_for_rom(rom_id) or {}
         local = Path(game.get('local_path') or '')
         cache = self.__dict__.setdefault('_xbox360_titles', {})
         try:
@@ -18698,8 +19367,7 @@ class AutoSyncManager:
         the save up.
         """
         units = []
-        games = [g for g in (self.get_games() or [])
-                 if g.get('is_downloaded') and _platform_of(g) == 'xbox360']
+        games = self._versions_with_saves('xbox360')
         if IS_WINDOWS:
             from . import windows_xenia
             return windows_xenia.units(self, games)
@@ -18761,7 +19429,7 @@ class AutoSyncManager:
 
     def _ps4_title(self, rom_id):
         """The name of the game's save folder, from its own files, or None."""
-        local = (self._game_for_rom(rom_id) or {}).get('local_path')
+        local = (self._version_for_rom(rom_id) or {}).get('local_path')
         if IS_WINDOWS and local:
             from . import windows_shadps4
             try:
@@ -18777,8 +19445,7 @@ class AutoSyncManager:
         the save up.
         """
         units = []
-        games = [g for g in (self.get_games() or [])
-                 if g.get('is_downloaded') and _platform_of(g) == 'ps4']
+        games = self._versions_with_saves('ps4')
         if IS_WINDOWS:
             from . import windows_shadps4
             return list(windows_shadps4.units(self, games))
@@ -18817,8 +19484,17 @@ class AutoSyncManager:
         return shadps4.packs(self._ps4_on_core())
 
     def _ps4_packed(self, rom_id, title):
-        """Where _pack_folder_unit keeps the zip packed last."""
-        return cache_dir() / 'folder_saves' / self._ps4_pack_kind() / str(rom_id) / f'{title}.zip'
+        """Where _pack_folder_unit keeps the zip packed last. The version
+        played before may have packed it, under its own id."""
+        base = cache_dir() / 'folder_saves' / self._ps4_pack_kind()
+        out = base / str(rom_id) / f'{title}.zip'
+        if not out.is_file():
+            last = [p for p in (base / str(i) / out.name for i in self._same_save_ids(rom_id))
+                    if p.is_file()]
+            if last:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(max(last, key=lambda p: p.stat().st_mtime), out)
+        return out
 
     def _restore_ps4_save(self, rom_id, staged, backups):
         """Write a server save into shadPS4's folder; what was restored."""
@@ -18903,7 +19579,7 @@ class AutoSyncManager:
 
     def _rom_save_id(self, rom_id, platform):
         """The game's own save id: RomM's scan of it, else Sigil reading the ROM."""
-        game = self._game_for_rom(rom_id) or {}
+        game = self._version_for_rom(rom_id) or {}
         data = game.get('romm_data') or {}
         for value in (data.get('save_target'), data.get('title_id')):
             if value:
@@ -18936,9 +19612,9 @@ class AutoSyncManager:
         if mode == 'core':
             return base / core_dir
         if mode == 'content':
-            game = self._game_for_rom(rom_id) or {}
+            game = self._version_for_rom(rom_id) or {}
             return base / (self._content_dir_for_game(game)
-                           or platform_folder_name(game.get('platform_slug')) or core_dir)
+                           or self._flat_content_dir(game) or core_dir)
         return base
 
     # Standalone PPSSPP keeps its memory stick in its own config tree, which
@@ -19019,7 +19695,7 @@ class AutoSyncManager:
         if not base:
             return None
         cards = [base / name / 'sdmc' / 'Nintendo 3DS' for name in self._N3DS_CORE_DIRS]
-        core = str(self._core_for_game(self._game_for_rom(rom_id) or {}) or '').lower()
+        core = str(self._core_for_game(self._version_for_rom(rom_id) or {}) or '').lower()
         if 'azahar' in core:
             cards.reverse()
         return next((c for c in cards if c.is_dir()), cards[0])
@@ -19071,6 +19747,8 @@ class AutoSyncManager:
                 return None
         platform = _platform_of(game)
         if platform not in ('wii', 'wiiu', 'gamecube', 'psp', '3ds', 'psvita') or self.is_retroarch_running():
+            return None
+        if platform in ('wii', 'gamecube') and self._dolphin_running():
             return None
         rom_id = game.get('rom_id')
         try:
@@ -19198,6 +19876,10 @@ class AutoSyncManager:
             return False
         rom_id = op.get('rom_id')
         platform = _platform_of(self._game_for_rom(rom_id))
+        if platform == 'wii' and self._dolphin_running():
+            self.log("ℹ️ Save-sync: Dolphin is running; the save will restore "
+                     "once it is closed.")
+            return False
         if platform == 'psp' and self._ppsspp_standalone_running():
             self.log("ℹ️ Save-sync: PPSSPP is running; the save will restore "
                      "once it is closed.")
@@ -19268,24 +19950,17 @@ class AutoSyncManager:
         file_name = Path(op.get('file_name') or 'save.zip').name
         incoming = cache_dir() / 'incoming_saves'
         incoming.mkdir(parents=True, exist_ok=True)
-        # A device ID makes the downloader acknowledge immediately. These
-        # Windows restores can still be deferred after a successful download.
-        guarded = IS_WINDOWS and platform in ('ps3', 'ps4', 'psvita', 'xbox', 'xbox360')
-        if guarded:
-            fd, path = tempfile.mkstemp(dir=incoming, suffix='.zip')
-            os.close(fd)
-            staged = Path(path)
-        else:
-            staged = incoming / file_name
+        # Confirm only after the guarded restore succeeds, using the downloaded bytes.
+        fd, path = tempfile.mkstemp(dir=incoming, suffix='.zip')
+        os.close(fd)
+        staged = Path(path)
         backups = cache_dir() / 'save_backups'
         try:
-            if not self._stage_save(op, staged, None if guarded else device_id, session_id):
+            if not self._stage_save(op, staged, None, session_id):
                 return False
             if not _zipfile.is_zipfile(staged):
                 raise ValueError('not a zip')
-            confirm = guarded and device_id and op.get('save_id') and op.get('_data') is None
-            if confirm:
-                pack_hash = RomMClient.compute_content_hash(staged)
+            server_hash = RomMClient.compute_content_hash(staged)
             if platform == 'ps3':
                 what = self._restore_ps3_save(rom_id, staged.read_bytes(), backups, ps3_before)
             elif platform == 'psvita':
@@ -19308,6 +19983,11 @@ class AutoSyncManager:
                     restored = folder_saves.psp_restore(
                         staged, savedata, serial,
                         backups if i == 0 else backups / 'ppsspp-standalone')
+                mine = self._version_title(self._version_for_rom(rom_id) or {})
+                if mine and self._plain_id(serial) != mine and op.get('save_id'):
+                    # Another edition's save, kept beside this one's: not to be
+                    # taken for a newer copy of it.
+                    self.__dict__.setdefault('_foreign_saves', set()).add(op['save_id'])
                 what = (f"{len(restored)} PSP save folder(s) for {serial}"
                         + (f", in {len(targets)} emulators' folders" if len(targets) > 1 else ''))
             elif platform == 'wii':
@@ -19322,6 +20002,8 @@ class AutoSyncManager:
                                     str(base), game_ids=[game.title_id],
                                     overwrite_local=True)
                 what = f"the Wii save for {game.raw_serial or game.title_id}"
+            elif platform != '3ds':
+                raise ValueError(f'no game here for ROM {rom_id}')
             else:
                 tid = self._rom_save_id(rom_id, '3ds')
                 unit = self._n3ds_unit_for(rom_id, tid) if tid else None
@@ -19331,14 +20013,27 @@ class AutoSyncManager:
                 what = f"3DS {' + '.join(restored)} for {self._title_id_key(tid)}"
         except (ValueError, OSError, _zipfile.BadZipFile, sigil_saves.SigilError) as e:
             self.log(f"⚠️ Save-sync: could not restore {file_name!r}: {e}")
+            if op.get('save_id') and self._save_of_another_game(rom_id, platform, staged):
+                self.__dict__.setdefault('_foreign_saves', set()).add(op['save_id'])
             return False
         finally:
             staged.unlink(missing_ok=True)
-        if confirm:
-            self.romm_client.confirm_save_downloaded(
-                op['save_id'], 'saves', device_id, content_hash=pack_hash)
+        self._confirm_restored(op, device_id, server_hash)
         self.log(f"✅ Restored {what}")
         return True
+
+    def _save_of_another_game(self, rom_id, platform, zipped):
+        """Is this server save not one the version here can use, such as one
+        of another region with its own title? Asked after a failed restore."""
+        try:
+            unit = unit_channels.UNITS[platform](self, self._version_for_rom(rom_id))
+            data = Path(zipped).read_bytes()
+            return bool(unit.refuses(data, unit.contents(data)))
+        except unit_channels.UnreadableSave:
+            return True
+        except Exception as e:
+            logging.debug(f"rom {rom_id}: could not tell whose save it is: {e}")
+            return False
 
     def _backup_wii_save(self, rom_id, backups):
         """Zip the Wii save a restore is about to replace into ``backups``."""
@@ -19349,13 +20044,14 @@ class AutoSyncManager:
         if not got:
             return None
         game, result = got
-        out = Path(backups) / 'wii' / f"{game.title_id.lower()}-{int(time.time())}.zip"
+        out = folder_saves.backup_path(Path(backups) / 'wii', game.title_id.lower(), '.zip')
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_bytes(result.data)
         return out
 
     def _folder_unit_hash(self, rom_id):
         """The content hash of this game's PSP/3DS save as it would upload, or None."""
+        rom_id = self._save_rom_id(rom_id)
         for kind, rid, key, pack, _folders in self._folder_units():
             if rid == rom_id:
                 packed = self._pack_folder_unit(kind, rid, key, pack)
@@ -19529,6 +20225,14 @@ class AutoSyncManager:
         ra = getattr(self, 'retroarch', None)
         return bool(ra) and ra.wiiu_on_core()
 
+    def _cemu_executable(self):
+        """The standalone Cemu here, or ''."""
+        try:
+            return find_standalone_executable('cemu', STANDALONE_EMULATORS['cemu'],
+                                              self.settings) or ''
+        except Exception:
+            return ''
+
     def _cemu_target(self, create=False, rom_id=None, *, recheck=False):
         """(install, account id) whose Wii U saves this profile syncs, or None.
 
@@ -19562,11 +20266,7 @@ class AutoSyncManager:
                 return None
             return inst, cemu_saves.core_account(
                 inst, self.retroarch.core_option(cemu_saves.CORE_DIR, 'cemu_account'))
-        try:
-            exe = find_standalone_executable('cemu', STANDALONE_EMULATORS['cemu'],
-                                             self.settings) or ''
-        except Exception:
-            exe = ''
+        exe = self._cemu_executable()
         found = cemu_saves.installs(exe or None)
         if not found and not create:
             return None
@@ -19743,10 +20443,8 @@ class AutoSyncManager:
     def _no_keys_message():
         name = switch_emulators.name()
         folder = 'system/' if emulator_saves.ryujinx_active() else 'keys/'
-        return (f'Firmware is installed, but prod.keys is missing, so {name} cannot '
-                'decrypt any of it. Upload prod.keys to the Switch platform on RomM '
-                '(it is recognised on its own, beside the firmware), or place it in '
-                f"{name}'s {folder} directory.")
+        return ('Switch games need prod.keys. Upload it to the Switch platform on '
+                f"RomM, or put it in {name}'s {folder} folder.")
 
     @staticmethod
     def _switch_firmware_ready():
@@ -19756,17 +20454,21 @@ class AutoSyncManager:
                     or (emulator_saves.ryujinx_active()
                         and emulator_saves.switch_data_dirs()))
 
-    def _sync_switch_keys(self, bios, progress=None):
+    def _sync_switch_keys(self, bios, progress=None, replace_older=False):
         """Fetch independent prod/title keys uploads. Returns {'installed', ...}.
 
         Best-effort by design: a missing or failed key fetch must not abort a
         firmware install that would otherwise succeed. The caller reports the
         combined state, and 'no-keys' is what tells the user the set cannot
         boot -- not an exception from here.
+
+        ``replace_older`` also replaces keys the user put there, when RomM's
+        open more: only ever on request.
         """
         installed = 0
         errors = []
         changed_files = set()
+        unreachable = False
         try:
             entries = bios.find_keys_entries('switch')
         except Exception:
@@ -19782,18 +20484,21 @@ class AutoSyncManager:
                     emulator_saves.key_file_name(entry.get('file_name')) or 'prod.keys']
                 # Reapply a newer selected entry if an older one just changed its files.
                 if (not changed_files.intersection(names)
-                        and emulator_saves.keys_are_current(entry)):
+                        and emulator_saves.keys_are_current(entry)
+                        and not (replace_older and self._better_switch_keys(bios, entry))):
                     continue
                 path = bios.download_firmware_entry(
                     entry, machine_cache_dir() / 'firmware' / entry['file_name'],
                     progress=progress)
                 if not path:
+                    unreachable |= names != ['title.keys']      # those are optional
                     raise ValueError('download failed')
                 if emulator_saves.identify_upload(path) != 'keys':
                     raise ValueError('upload contains no valid key data')
                 files = []
                 written = emulator_saves.install_keys_file(
-                    path, installed_files=files, preserve_manual=True)
+                    path, installed_files=files, preserve_manual=True,
+                    replace_older=replace_older)
                 if written:
                     emulator_saves.write_keys_marker(
                         entry.get('file_name'), entry.get('md5_hash'), files)
@@ -19810,7 +20515,46 @@ class AutoSyncManager:
                               'check the RomM upload and connection, then retry')
         return {'installed': installed,
                 'status': 'failed' if errors else ('installed' if installed else 'up-to-date'),
+                'unreachable': unreachable,
                 'message': '; '.join(errors)}
+
+    @staticmethod
+    def _better_switch_keys(bios, entry):
+        """Would RomM's `entry` improve on keys the user put there? Its content
+        has to be compared: 14 KB, downloaded once."""
+        size = entry.get('file_size_bytes') or 0
+        if not emulator_saves.manual_key_files() or size > emulator_saves.KEYS_MAX_BYTES:
+            return False
+        path = bios.download_firmware_entry(
+            entry, machine_cache_dir() / 'firmware' / entry['file_name'])
+        return bool(path and emulator_saves.better_keys(path))
+
+    def switch_bios_changes(self):
+        """What RomM has newer than the emulator in use, as bios_sync's changes:
+        [{'kind', 'name', 'old', 'size', 'newer'}]. Older or equal is not a
+        change; ``newer`` is False when that can't be told."""
+        bios = getattr(self.retroarch, 'bios_manager', None)
+        if not bios or not self._switch_firmware_ready():
+            return []
+
+        def change(kind, entry, old='', newer=False):
+            return {'kind': kind, 'name': entry.get('file_name') or '', 'old': old or '',
+                    'size': entry.get('file_size_bytes') or 0, 'newer': bool(newer)}
+        found = []
+        entry = bios.find_firmware_entry('switch')
+        newer = entry and emulator_saves.firmware_is_newer(entry)
+        if entry and not emulator_saves.firmware_is_current(entry) and newer is not False:
+            here = (emulator_saves.firmware_status() or {}).get('count')
+            found.append(change(bios_sync.CHANGED if here else bios_sync.ADDED, entry,
+                                emulator_saves.installed_firmware_version() if here else '',
+                                newer))
+        for entry in bios.find_keys_entries('switch'):
+            if not emulator_saves.keys_are_current(entry):
+                missing = emulator_saves.keys_completeness([entry])['missing']
+                found.append(change(bios_sync.ADDED if missing else bios_sync.CHANGED, entry))
+            elif self._better_switch_keys(bios, entry):
+                found.append(change(bios_sync.CHANGED, entry, newer=True))
+        return found
 
     def ensure_switch_keys(self, progress=None):
         """Install prod.keys from RomM when it is missing or out of date.
@@ -19877,7 +20621,8 @@ class AutoSyncManager:
         # same count guard; this makes the label agree with it.
         if not status.get('count'):
             installed_version = None
-        if emulator_saves.firmware_is_current(entry):
+        if (emulator_saves.firmware_is_current(entry)
+                or emulator_saves.firmware_is_newer(entry) is False):
             return {'available': False, 'file_name': entry.get('file_name'),
                     'installed': status.get('count', 0), 'keys_ok': keys_ok,
                     'version': server_version,
@@ -19927,16 +20672,17 @@ class AutoSyncManager:
         if not self._switch_firmware_ready():
             return {'status': 'no-emulator',
                     'message': f'{name} is not installed on this device'}
-        if emulator_saves.ryujinx_active() and emulator_saves.ryujinx_is_running():
-            # Its firmware is swapped as a set, with the old files in use.
+        open_now = emulator_saves.firmware_user_running()
+        if open_now:
+            # The firmware is swapped as a set, with the old files in use.
             return {'status': 'failed',
-                    'message': f'Close {name} before installing firmware'}
+                    'message': f'Close {open_now} before installing firmware'}
 
         # Keys first, and independently. They are ~11 KB against the firmware's
         # ~324 MB, they are uploaded separately because that is how they
         # circulate, and firmware that is already correct on disk must not be
         # re-downloaded merely because the keys beside it are missing.
-        keys_result = self._sync_switch_keys(bios, progress=progress)
+        keys_result = self._sync_switch_keys(bios, progress=progress, replace_older=True)
         key_count = keys_result.get('installed', 0)
         keys_failed = keys_result.get('status') == 'failed'
 
@@ -19957,7 +20703,8 @@ class AutoSyncManager:
         # so re-running the same firmware was always harmless -- but it only
         # discovered that after pulling ~324 MB. Compare the server's md5 to
         # what the last successful install recorded instead.
-        if emulator_saves.firmware_is_current(entry):
+        if (emulator_saves.firmware_is_current(entry)
+                or emulator_saves.firmware_is_newer(entry) is False):
             skipped = (emulator_saves.firmware_status() or {}).get('count', 0)
             if not emulator_saves.switch_keys_present():
                 return {'status': 'no-keys', 'installed': 0, 'skipped': skipped,
@@ -19970,6 +20717,12 @@ class AutoSyncManager:
                     'keys': keys_result.get('installed', 0),
                     'message': (f'Installed {key_count} Switch key file(s); firmware already installed'
                                 if key_count else f"{entry.get('file_name')} is already installed")}
+
+        if keys_result.get('unreachable') and emulator_saves.switch_keys_present() and (
+                emulator_saves.firmware_status() or {}).get('count'):
+            # What is here works. Newer firmware with older keys would not.
+            return {'status': 'failed', 'installed': 0, 'skipped': 0,
+                    'keys': key_count, 'message': keys_result['message']}
 
         archive = bios.download_firmware_entry(
             entry, machine_cache_dir() / 'firmware' / entry['file_name'], progress=progress)
@@ -19985,7 +20738,8 @@ class AutoSyncManager:
             if kind == 'keys':
                 files = []
                 written = emulator_saves.install_keys_file(
-                    archive, installed_files=files, preserve_manual=True)
+                    archive, installed_files=files, preserve_manual=True,
+                    replace_older=True)
                 if written:
                     emulator_saves.write_keys_marker(
                         entry.get('file_name'), entry.get('md5_hash'), files)
@@ -19996,7 +20750,12 @@ class AutoSyncManager:
             return {'status': 'failed', 'keys': key_count,
                     'message': f"{entry.get('file_name')} contains no firmware"}
 
+        open_now = emulator_saves.firmware_user_running()
+        if open_now:        # opened since
+            return {'status': 'failed', 'keys': key_count,
+                    'message': f'Close {open_now} before installing firmware'}
         try:
+            self.log(f"📦 Switch firmware goes to {emulator_saves.switch_firmware_dir(create=True)}")
             result = emulator_saves.install_firmware_zip(archive)
         except Exception as e:
             self.log(f"❌ Firmware install failed: {e}")
@@ -20197,25 +20956,6 @@ class AutoSyncManager:
         if mode == switch_content.MODE_EXTCONTENT:
             self.register_switch_extcontent_dir()
         return mode
-
-    def switch_rom_dir(self):
-        """The Switch platform's ROM directory, or None when there isn't one."""
-        try:
-            base = Path(self.settings.get('Download', 'rom_directory', '') or '')
-            if not str(base) or str(base) == '.':
-                return None
-            for name in (platform_folder_name('switch'), 'switch'):
-                candidate = base / name
-                if candidate.is_dir():
-                    return candidate
-        except Exception:
-            pass
-        return None
-
-    def switch_extcontent_dir(self):
-        """The existing updates/DLC folder, or None."""
-        rom_dir = self.switch_rom_dir()
-        return switch_content.extcontent_dir(rom_dir) if rom_dir else None
 
     def register_switch_extcontent_dir(self):
         """Create the extcontent folder and tell the emulator about it.
@@ -20613,6 +21353,36 @@ class AutoSyncManager:
         self._channel_sync_obj = (device_id, sync)
         return sync
 
+    def _save_is_superseded(self, api, rom_id, path, content_hash, current, states):
+        """Is the save here one its channel held before ``current``?
+
+        For a save nothing is held for: identical to an older version, it is
+        only out of date, and there is nothing to ask. False when unsure:
+        history unreadable, or a state here that isn't in ``current``, which
+        is progress of its own.
+        """
+        questions = self._conflicts()
+        with questions['lock']:
+            if self._conflict_id(rom_id, path) in questions['answers']:
+                return False  # the user has already chosen
+        if save_channels.states_dirty(save_channels.bank_of(current), states):
+            return False
+        # A question left open comes back every sync, and what RomM had before
+        # this snapshot doesn't change: look once.
+        key = ((current or {}).get('id'), content_hash)
+        looked = self.__dict__.setdefault('_not_superseded', set())
+        if key in looked:
+            return False
+        snapshots = api.channel_history(save_channels.channel_of(current))
+        saves = self.romm_client.get_save_history(rom_id)[0] if snapshots else None
+        if not saves:
+            return False
+        if save_channels.is_older_version(saves, snapshots, content_hash, current):
+            self.log(f"ℹ️ {Path(path).name} is an older version of RomM's: updating it")
+            return True
+        looked.add(key)
+        return False
+
     def _run_channel_save_sync(self, inventory, device_id, summary):
         """Sync the inventory's channel-eligible saves through RomM's save
         channels (rommapp/romm#5175). Counts into ``summary`` the way the
@@ -20634,7 +21404,7 @@ class AutoSyncManager:
 
         for entry in inventory:
             if entry.get('_channel_unit'):
-                game = games.get(entry['rom_id'])
+                game = games.get(entry['rom_id']) or self._version_for_rom(entry['rom_id'])
                 if not game:
                     continue
                 unit = unit_channels.UNITS[entry['_channel_unit']](self, game, entry)
@@ -20672,11 +21442,18 @@ class AutoSyncManager:
                 # The same preference that settles a negotiate conflict,
                 # dated by when the other device pushed its snapshot.
                 device = ((current or {}).get('device') or {}).get('name')
-                self.log(f"⚠️ {Path(entry['_path']).name} changed here and on "
-                         f"{device or 'another device'}")
+                untracked = (current or {}).get('untracked')
+                if untracked and self._save_is_superseded(
+                        sync.api, entry['rom_id'], entry['_path'], entry['content_hash'],
+                        current, states):
+                    return 'server'
+                self.log(f"⚠️ {Path(entry['_path']).name} " + (
+                    "differs from RomM's, and which came first isn't known" if untracked
+                    else f"changed here and on {device or 'another device'}"))
                 return self._resolve_save_conflict(
                     {'server_updated_at': (current or {}).get('created_at'),
-                     'rom_id': entry['rom_id'], 'device_name': device},
+                     'rom_id': entry['rom_id'], 'device_name': device,
+                     'untracked': untracked},
                     entry['_path'], entry.get('updated_at'))
 
             try:
@@ -20841,8 +21618,18 @@ class AutoSyncManager:
 
     def _unit_rom_file(self, game):
         """The file a packed save's channel is keyed to: the one Play boots."""
+        files = (game.get('romm_data') or {}).get('files')
+        if not files and game.get('_version_of'):
+            # The library keeps the files of a tile's main ROM only.
+            known = self.__dict__.setdefault('_version_files', {})
+            if game['rom_id'] not in known:
+                found = self.romm_client.rom_files(game['rom_id'])
+                if found is None:
+                    return None     # asked again next time
+                known[game['rom_id']] = found
+            files = known[game['rom_id']]
         return save_channels.rom_file_for_game(
-            (game.get('romm_data') or {}).get('files'),
+            files,
             _content_stems(game.get('local_path'))[1])
 
     @staticmethod
@@ -20906,10 +21693,16 @@ class AutoSyncManager:
             if local and server == unit.contents(local.data):
                 return 'local'
             device = ((current or {}).get('device') or {}).get('name')
-            self.log(f"⚠️ {unit.name} changed here and on {device or 'another device'}")
+            untracked = (current or {}).get('untracked')
+            if untracked and server and self._save_is_superseded(
+                    sync.api, rom_id, entry['_path'], hashes.content, current, states):
+                return 'server'
+            self.log(f"⚠️ {unit.name} " + (
+                "differs from RomM's, and which came first isn't known" if untracked
+                else f"changed here and on {device or 'another device'}"))
             return self._resolve_save_conflict(
                 {'server_updated_at': (current or {}).get('created_at'),
-                 'rom_id': rom_id, 'device_name': device},
+                 'rom_id': rom_id, 'device_name': device, 'untracked': untracked},
                 entry['_path'], entry.get('updated_at'))
 
         def push(start_channel):
@@ -21095,7 +21888,7 @@ class AutoSyncManager:
         told: the fetch leaves a save it finds alone."""
         try:
             synced = Path(self._unit_channel_roms[rom_id]).read_bytes()
-            game = next(g for g in (self.get_games() or []) if g.get('rom_id') == rom_id)
+            game = self._version_for_rom(rom_id)
             unit = self._unit_without_save(
                 game, (self.retroarch.get_save_files() or {}).get('saves', []))
             return bool(unit and unit.occupied(unit.contents(synced)))
@@ -21126,21 +21919,33 @@ class AutoSyncManager:
         restore an older copy over. ``at_play`` includes a game whose save was
         deleted here on purpose: starting it asks for one again.
         """
-        wanted, handled = {}, set()
+        wanted, handled, older = {}, set(), {}
         saves = (self.retroarch.get_save_files() or {}).get('saves', [])
-        for game in (self.get_games() or []):
-            rom_id = game.get('rom_id')
-            if (rom_id in have or not game.get('is_downloaded')
-                    or (rom_ids is not None and rom_id not in rom_ids)
-                    or (not at_play and rom_id in self.save_download_blocked)
-                    # The version played here is another ROM of the tile, whose
-                    # save is filed under that one.
-                    or self._save_rom_id(rom_id) != rom_id):
+        for tile in (self.get_games() or []):
+            if not tile.get('is_downloaded'):
                 continue
-            unit = self._unit_without_save(game, saves)
-            rom_file = unit and unit.rom_file()
-            if rom_file:
-                wanted[int(rom_file['id'])] = unit
+            versions = [tile]
+            if _platform_of(tile) in self.TILE_SAVE_PLATFORMS:
+                # The one being started is the one played, though not yet noted.
+                versions = self._save_versions(
+                    tile, first=next(iter(rom_ids)) if at_play and rom_ids else None)
+            for game in versions:
+                rom_id = game.get('rom_id')
+                if (rom_id in have
+                        or (rom_ids is not None and rom_id not in rom_ids)
+                        or (not at_play and self._save_downloads_blocked(rom_id))):
+                    continue
+                unit = self._unit_without_save(game, saves)
+                rom_file = unit and unit.rom_file()
+                if rom_file:
+                    wanted[int(rom_file['id'])] = unit
+                if unit and game is versions[0] and game.get('_version_of'):
+                    # Older Ludo filed every version's save under the main ROM.
+                    main_file = self._unit_rom_file({**tile, 'local_path': None})
+                    if main_file:
+                        older[int(main_file['id'])] = unit
+        for file_id, unit in older.items():
+            wanted.setdefault(file_id, unit)
         sync = self._channel_sync(device_id) if wanted else None
         ids = list(wanted)
         for start in range(0, len(ids), 50):
@@ -21148,6 +21953,11 @@ class AutoSyncManager:
             listed = self._list_channels_by_file(sync.api, batch)
             for file_id in batch:
                 unit = wanted[file_id]
+                from_main = older.get(file_id) is unit
+                if from_main and unit.rom_id in handled:
+                    continue
+                if listed.get(file_id) is None and from_main:
+                    continue
                 if listed.get(file_id) is None:
                     # Unknown is not empty: leave this one alone this time.
                     handled.add(unit.rom_id)
@@ -21160,7 +21970,8 @@ class AutoSyncManager:
                 save = snapshot.get('save')
                 if not save:
                     continue
-                handled.add(unit.rom_id)
+                if not from_main:
+                    handled.add(unit.rom_id)
                 try:
                     if self.__dict__.get('_channel_saves_read', {}).get(save['id']) == {}:
                         continue  # holds no save, already looked at
@@ -21181,6 +21992,11 @@ class AutoSyncManager:
                         states)
                 except Exception as e:
                     out = save_channels.ChannelOutcome('failed', reason=str(e))
+                if from_main:
+                    # It may be another edition's: then it is not missing here.
+                    if out.kind not in ('downloaded', 'deferred'):
+                        continue
+                    handled.add(unit.rom_id)
                 self._count_unit_outcome(out, unit, summary)
         return handled
 
@@ -21502,7 +22318,7 @@ class AutoSyncManager:
             # A grouped game's other ROMs share its save folder: an older save
             # on one of them would land over the channel's.
             for r in {r for r, slot in channel_keys if slot == 'autosave'}:
-                channel_keys |= {(i, 'autosave') for i in self._tile_scope(r)}
+                channel_keys |= {(i, 'autosave') for i in self._same_save_ids(r)}
             inventory = [e for e in inventory
                          if (e['rom_id'], e['slot']) not in channel_keys]
         session_id, operations = self.romm_client.negotiate_sync(device_id, inventory)
@@ -21535,8 +22351,8 @@ class AutoSyncManager:
             if _games:
                 installed_roms = {g.get('rom_id') for g in _games
                                   if g.get('is_downloaded')}
-                # A grouped Wii U / Switch tile's save can be filed under any
-                # of its ROMs (_pick_tile_saves keeps one).
+                # A grouped tile's save can be filed under any of its ROMs
+                # (_pick_tile_saves keeps one).
                 for g in _games:
                     if g.get('is_downloaded') and _platform_of(g) in self.TILE_SAVE_PLATFORMS:
                         installed_roms.update(self._tile_rom_ids(g))
@@ -21677,7 +22493,7 @@ class AutoSyncManager:
                     # The user deleted this game's local saves. The server copy
                     # survives on purpose, but restoring it here unasked would
                     # undo the deletion on the very next sync.
-                    if rom_id in self.save_download_blocked:
+                    if self._save_downloads_blocked(rom_id):
                         summary['blocked'] = summary.get('blocked', 0) + 1
                         logging.info(f"[SYNC-OP] skipping download for rom {rom_id}: "
                                      f"saves were deleted locally")
@@ -21968,7 +22784,10 @@ class AutoSyncManager:
         try:
             url = urljoin(self.romm_client.base_url, f"/api/roms/{entry.get('rom_id')}")
             r = self.romm_client.session.get(url, timeout=15)
-            if (r.status_code == 200 and not (r.json().get('user_saves') or [])
+            # Only a primary save can satisfy this automatic restore.
+            if (r.status_code == 200
+                    and not any(not isinstance(s, dict) or _is_battery_save_slot(s.get('slot'))
+                                for s in (r.json().get('user_saves') or []))
                     and not self._channel_holds_save(entry.get('rom_file_id'))):
                 self._set_eden_awaiting_restore(title_id)
                 return False
@@ -22668,7 +23487,11 @@ class AutoSyncManager:
             games = self.get_games() or []
             found = next((g for g in games if g.get('rom_id') == rom_id), None)
             if found is None and rom_id:
-                key = (id(games), len(games))
+                # The sizes too: a download or a refresh adds versions to a
+                # tile in place.
+                key = (id(games), len(games), sum(
+                    len(g.get('_variant_downloads') or ()) + len(g.get('_sibling_files') or ())
+                    + len(g.get('sibling_roms') or ()) for g in games))
                 cached = getattr(self, '_tile_index', None)
                 if not cached or cached[0] != key:
                     index = {}
@@ -22686,7 +23509,9 @@ class AutoSyncManager:
     # folder is the title's either way. Argosy files a save under the ROM it
     # played and only reads saves on that ROM, so Ludo does the same when
     # writing and, when reading, takes the newest save on any ROM of the tile.
-    TILE_SAVE_PLATFORMS = ('wiiu', 'switch')
+    # Editions with titles of their own (two regions) each have their own save.
+    TILE_SAVE_PLATFORMS = ('wiiu', 'switch', 'psp', '3ds', 'wii', 'xbox', 'ps3',
+                           'psvita', 'xbox360', 'ps4')
 
     @staticmethod
     def _tile_rom_ids(game):
@@ -22705,18 +23530,24 @@ class AutoSyncManager:
                 out.append(i)
         return out
 
+    @staticmethod
+    def _variants_on_disk(game):
+        """{rom id: its row in _variant_downloads} of the ones still here."""
+        out = {}
+        for key, v in (game.get('_variant_downloads') or {}).items():
+            path = v.get('local_path') if isinstance(v, dict) else None
+            try:
+                if path and Path(path).exists():
+                    out[int(key)] = v
+            except (TypeError, ValueError, OSError):
+                continue
+        return out
+
     def _played_rom_id(self, game):
         """The ROM of ``game``'s tile whose file this device plays: the version
         last launched while it is still on disk, else the one at local_path."""
         main = game.get('rom_id')
-        on_disk = {}
-        for key, v in (game.get('_variant_downloads') or {}).items():
-            path = (v or {}).get('local_path') if isinstance(v, dict) else None
-            try:
-                if path and Path(path).exists():
-                    on_disk[int(key)] = path
-            except (TypeError, ValueError, OSError):
-                continue
+        on_disk = {i: v['local_path'] for i, v in self._variants_on_disk(game).items()}
         local = game.get('local_path')
         main_on_disk = bool(local) and local not in on_disk.values()
         try:
@@ -22730,16 +23561,140 @@ class AutoSyncManager:
         return next((vid for vid, path in on_disk.items() if path == local),
                     next(iter(on_disk)))
 
+    def _versions_here(self, game, first=None):
+        """Each version of ``game``'s tile on this device as a game of its own,
+        the one played (or ``first``) at the front."""
+        on_disk = self._variants_on_disk(game)
+        main, local = game.get('rom_id'), game.get('local_path')
+        here = {}
+        if local and local not in [v['local_path'] for v in on_disk.values()]:
+            here[main] = game
+        rows = {}
+        for key in ('sibling_roms', '_region_save_siblings', '_sibling_files'):
+            for row in (game.get(key) or []) if on_disk else ():
+                if isinstance(row, dict) and row.get('id'):
+                    rows[row['id']] = {**rows.get(row['id'], {}), **row}
+        for i, v in on_disk.items():
+            here.setdefault(i, {
+                **game, 'rom_id': i, 'local_path': v['local_path'], 'is_downloaded': True,
+                'file_name': v.get('file_name') or Path(v['local_path']).name,
+                'romm_data': rows.get(i) or {}, '_variant_downloads': {},
+                '_version_of': main})
+        front = first if first in here else self._played_rom_id(game)
+        return sorted(here.values(), key=lambda v: v['rom_id'] != front)
+
+    def _version_for_rom(self, rom_id):
+        """``rom_id`` as the version of its game it is, when that is on this
+        device; any other id of the tile is the version played here."""
+        game = self._game_for_rom(rom_id)
+        if not game or _platform_of(game) not in self.TILE_SAVE_PLATFORMS:
+            return game
+        here = self._versions_here(game)
+        return next((v for v in here if v['rom_id'] == rom_id), here[0] if here else game)
+
+    @staticmethod
+    def _plain_id(value):
+        return re.sub(r'[^0-9A-Z]', '', str(value or '').upper())
+
+    def _version_title(self, version):
+        """What names this version's save, or '' when that can't be told."""
+        platform, rom_id = _platform_of(version), version.get('rom_id')
+        try:
+            if platform in ('wii', 'xbox', 'ps3', 'psvita'):
+                found = self._disc_game(rom_id, platform)
+                return self._plain_id(found[0].title_id) if found else ''
+            if platform == 'xbox360':
+                return self._plain_id(self._xbox360_title(rom_id))
+            if platform == 'ps4':
+                return self._plain_id(self._ps4_title(rom_id))
+            if platform in ('psp', '3ds'):
+                path = Path(version.get('local_path') or '')
+                cache = self.__dict__.setdefault('_version_titles', {})
+                key = (rom_id, str(path), path.stat().st_mtime)
+                if key not in cache:
+                    found = self._rom_save_id(rom_id, platform)
+                    cache[key] = self._plain_id(
+                        self._title_id_key(found) if platform == '3ds' else str(found or '')[:9])
+                return cache[key]
+        except Exception as e:
+            logging.debug(f"rom {rom_id}: title not read: {e}")
+        return ''       # Wii U and Switch: one save per tile
+
+    def _save_versions(self, game, first=None):
+        """The versions of a tile on this device, one for each save it can
+        have: the one played, then those with another title."""
+        here = self._versions_here(game, first)
+        if len(here) < 2:
+            return here or [game]
+        titles = [self._version_title(v) for v in here]
+        return [v for i, (v, t) in enumerate(zip(here, titles))
+                if not i or (titles[0] and t and t not in titles[:i])]
+
+    def _versions_with_saves(self, platform):
+        """_save_versions of every downloaded game of a platform."""
+        return [v for g in (self.get_games() or [])
+                if g.get('is_downloaded') and _platform_of(g) == platform
+                for v in self._save_versions(g)]
+
+    def _save_owners(self, game):
+        """{each ROM id of the tile: the version here its save belongs to}."""
+        versions = self._save_versions(game)
+        ids = self._tile_rom_ids(game)
+        owner = versions[0].get('rom_id')
+        out = dict.fromkeys(ids, owner)
+        if len(versions) < 2:
+            return out
+        titles = {self._version_title(v): v['rom_id'] for v in versions}
+        for v in self._versions_here(game):
+            out[v['rom_id']] = titles.get(self._version_title(v), owner)
+        rows = [game.get('romm_data') or {}] + [
+            r for key in ('_sibling_files', '_region_save_siblings')
+            for r in (game.get(key) or []) if isinstance(r, dict)]
+        here = {v['rom_id'] for v in self._versions_here(game)}
+        for row, i in [(rows[0], game.get('rom_id'))] + [(r, r.get('id')) for r in rows[1:]]:
+            if i in here:
+                continue
+            for value in (row.get('save_target'), row.get('title_id')):
+                if self._plain_id(value) in titles:
+                    out[i] = titles[self._plain_id(value)]
+                    break
+        return out
+
     def _save_rom_id(self, rom_id):
-        """The ROM id a Wii U or Switch save from this device is filed under:
-        the version played here (see TILE_SAVE_PLATFORMS). Others unchanged."""
+        """The ROM id a save from this device is filed under: the version
+        played here (see TILE_SAVE_PLATFORMS). Others unchanged."""
         game = self._game_for_rom(rom_id)
         if not game or _platform_of(game) not in self.TILE_SAVE_PLATFORMS:
             return rom_id
-        return self._played_rom_id(game) or rom_id
+        return self._save_owners(game).get(rom_id) or rom_id
+
+    def _same_save_ids(self, rom_id):
+        """Every ROM id of the tile whose save is the same one as ``rom_id``'s."""
+        game = self._game_for_rom(rom_id)
+        if not game or _platform_of(game) not in self.TILE_SAVE_PLATFORMS:
+            return {rom_id}
+        owners = self._save_owners(game)
+        return {i for i, o in owners.items() if o == owners.get(rom_id)} | {rom_id}
+
+    def _rom_id_for_save(self, title_id, platform):
+        """The ROM id a PSP or 3DS save found here is filed under, or None."""
+        rom_id = self._rom_id_for_title_id(title_id)
+        game = self._game_for_rom(rom_id) if rom_id else None
+        if not game or _platform_of(game) != platform:
+            return rom_id
+        versions = self._save_versions(game)
+        if versions[0] is game and len(versions) == 1:
+            return game.get('rom_id')
+        titles = [self._version_title(v) for v in versions]
+        want = self._plain_id(title_id)
+        if want in titles:
+            return versions[titles.index(want)]['rom_id']
+        # Another edition's, no longer here: not the save of the one that is.
+        return rom_id if all(titles) else versions[0]['rom_id']
 
     def _tile_scope(self, rom_id):
-        """ROM ids a one-game sync covers: the whole tile for Wii U and Switch."""
+        """ROM ids a one-game sync covers: the whole tile where its versions
+        can share a save."""
         game = self._game_for_rom(rom_id)
         if game and _platform_of(game) in self.TILE_SAVE_PLATFORMS:
             return set(self._tile_rom_ids(game)) | {rom_id}
@@ -22755,8 +23710,28 @@ class AutoSyncManager:
         except (TypeError, ValueError):
             return None
 
+    def _is_named_unit_save(self, op, game=None):
+        """A separate RomM slot that would overwrite the active card or folders.
+
+        Check the artifact too. A plain file on the same platform may have
+        its own destination. Explicit restores can still select any slot.
+        """
+        if _is_battery_save_slot(op.get('slot')):
+            return False
+        if game is None:
+            game = self._game_for_rom(op.get('rom_id'))
+        platform = _platform_of(game)
+        if not platform:
+            return self._is_standalone_emulator(op.get('emulator'))
+        if platform not in unit_channels.UNITS:
+            return False
+        name = str(op.get('file_name') or '').lower()
+        return (platform in ('switch', 'wiiu') or name.endswith('.zip')
+                or (platform == 'ps2' and name.endswith('.ps2'))
+                or (platform == 'gamecube' and name.endswith('.gci')))
+
     def _pick_tile_saves(self, operations, inventory):
-        """One save per grouped Wii U / Switch game.
+        """One save per grouped game, or per title where its versions differ.
 
         A tile's autosave can sit on several of its ROMs (another device
         played the other version), and every one of them unpacks into the
@@ -22766,28 +23741,41 @@ class AutoSyncManager:
         what the device has only when it is newer and different, and the
         others are left on the server untouched.
         """
+        drop = set()
         groups = {}
         for op in operations:
-            if op.get('slot') != 'autosave':
+            slot = op.get('slot')
+            if slot != 'autosave':
+                if (op.get('action') in ('download', 'conflict')
+                        and self._is_named_unit_save(op)):
+                    drop.add(id(op))
                 continue
             game = self._game_for_rom(op.get('rom_id'))
             if not game or _platform_of(game) not in self.TILE_SAVE_PLATFORMS:
                 continue
-            groups.setdefault(game.get('rom_id'), (game, []))[1].append(op)
-        drop = set()
-        for main, (game, ops) in groups.items():
-            ids = set(self._tile_rom_ids(game))
+            groups.setdefault(game.get('rom_id'), (self._save_owners(game), []))[1].append(op)
+        split = []
+        for main, (owners, ops) in groups.items():
+            for owner in dict.fromkeys(owners.values()):
+                ids = {i for i, o in owners.items() if o == owner}
+                split.append((main, ids, [op for op in ops if op.get('rom_id') in ids]))
+        foreign = self.__dict__.get('_foreign_saves', ())
+        for main, ids, ops in split:
             local = next((e for e in inventory
                           if e.get('slot') == 'autosave' and e.get('rom_id') in ids), None)
             local_id = local.get('rom_id') if local else None
             others = [op for op in ops if op.get('rom_id') != local_id
                       and op.get('action') in ('download', 'conflict')]
+            if local:
+                # Tried, and it is not this version's save.
+                drop.update(id(op) for op in others if op.get('save_id') in foreign)
+                others = [op for op in others if id(op) not in drop]
             if not others:
                 continue
             best = max(others, key=lambda op: self._stamp(op.get('server_updated_at')) or 0)
             best_t = self._stamp(best.get('server_updated_at')) or 0
             own = [op for op in ops if op.get('rom_id') == local_id]
-            own_t = max([self._stamp(op.get('server_updated_at')) or 0 for op in own] + [0])
+            own_t = max([self._stamp(op.get('server_updated_at')) or 0 for op in own] + [-1])
             local_t = self._stamp(local.get('updated_at')) if local else None
             wins = (best_t > own_t
                     and (local is None
@@ -23142,10 +24130,20 @@ class AutoSyncManager:
             slug = (game or {}).get('platform_slug', '')
             if content_dir is None and game:
                 content_dir = self._content_dir_for_game(game)
-            subdir = (content_dir or platform_folder_name(slug)
+            subdir = (content_dir or self._flat_content_dir(game)
                       or self.get_platform_slug_from_emulator(romm_emulator))
             return base_dir / subdir if subdir else base_dir
         return base_dir
+
+    @staticmethod
+    def _flat_content_dir(game):
+        """The content directory of a game without a folder of its own: the
+        folder it lies in. That isn't always the one Ludo downloads to now
+        (platform_folder_candidates): RetroArch reads saves/ngc for a game in
+        roms/ngc, while a new one goes to roms/gc."""
+        local = Path((game or {}).get('local_path') or '')
+        return (local.parent.name if local.is_file() else ''
+                ) or platform_folder_name((game or {}).get('platform_slug'))
 
     def _content_dir_for_game(self, game):
         """The ROM's content directory (its parent folder name), or None.
@@ -23598,6 +24596,16 @@ class AutoSyncManager:
                     user_saves = [s for s in user_saves if isinstance(s, dict) and str(
                         s.get('emulator') or '').lower() != shadps4.CONSOLE]
 
+                # Filter before ranking revisions. A newer checkpoint can
+                # otherwise hide the primary save or overwrite it at Play.
+                if user_saves and _platform_of(game) in unit_channels.UNITS:
+                    user_saves = [s for s in user_saves if isinstance(s, dict)
+                                  and not self._is_named_unit_save(s, game)]
+                    if not user_saves:
+                        # A channel may still hold the primary save.
+                        self._save_in_channel(
+                            rom_id, self.settings.get('Device', 'device_id', '') or None)
+
                 # Per-member selection: a multi-file/region ROM holds one save per
                 # member file, so pick the latest of EACH member (not one global
                 # latest) — restoring every region's save under its own filename.
@@ -23729,8 +24737,12 @@ class AutoSyncManager:
                         current = any(
                             sync.get('device_id') == device_id and sync.get('is_current')
                             for sync in (latest_save.get('device_syncs') or []))
-                        if not current and latest_save.get('content_hash'):
-                            current = self._folder_unit_hash(rom_id) == latest_save.get('content_hash')
+                        if not current:
+                            here = self._folder_unit_hash(rom_id)
+                            # A save here filed under another version was already
+                            # weighed against this one by the sync before a start.
+                            current = bool(here) and (here == latest_save.get('content_hash')
+                                                      or self._save_rom_id(rom_id) != rom_id)
                         if current:
                             skipped_count += 1
                         else:
@@ -24468,6 +25480,7 @@ def build_sync_status(romm_client, collection_sync, auto_sync, available_games,
                 total_roms      = None
                 _dl_speed       = 0
                 _dl_pct         = None
+                _dl_step        = ('', '')
 
                 if is_auto_sync:
                     # Read counts from CollectionSyncManager's cache (no extra API calls)
@@ -24489,6 +25502,7 @@ def build_sync_status(romm_client, collection_sync, auto_sync, available_games,
                             sync_state      = 'syncing'
                             _dl_speed       = progress.get('speed', 0)
                             _dl_pct         = progress.get('downloaded_pct', None)
+                            _dl_step        = progress.get('step', _dl_step)
                             logging.info(f"[STATUS] Active download for "
                                          f"{collection_name}: {downloaded_roms}/{total_roms}")
                 # Non-auto-sync collections: use the cached rom_ids set and compute
@@ -24518,6 +25532,9 @@ def build_sync_status(romm_client, collection_sync, auto_sync, available_games,
                     collection_data['speed'] = _dl_speed
                 if sync_state == 'syncing' and _dl_pct is not None:
                     collection_data['downloaded_pct'] = _dl_pct
+                for field, said in zip(('step', 'step_detail'), _dl_step):
+                    if said:
+                        collection_data.update({field: said}, **msg_fields(field, said))
 
                 # Steam sync status per collection
                 if steam_manager:
@@ -24588,6 +25605,9 @@ def build_sync_status(romm_client, collection_sync, auto_sync, available_games,
     return status
 
 class CollectionSyncManager:
+    # Told the rom id of each game this downloads.
+    on_game_downloaded = None
+
     """Manages collection synchronization"""
     
     def __init__(self, romm_client, settings, selected_collections, sync_interval, available_games, log_callback, steam_manager=None):
@@ -24928,13 +25948,16 @@ class CollectionSyncManager:
             # games being downloaded), not in coarse per-game steps.
             def _chunk_progress(info, _coll=collection_name, _done=sync_done,
                                  _total_dl=total_to_download):
-                frac  = info.get('progress', 0.0)   # 0.0–1.0 within this ROM
+                # 0.0–1.0 within this ROM; one being unpacked is all here.
+                frac  = (1.0 if info.get('extracting') is not None
+                         else info.get('progress', 0.0))
                 speed = info.get('speed',    0.0)   # bytes/sec
                 pct = round((_done + frac) / _total_dl * 100.0, 1) if _total_dl > 0 else 0.0
                 if _coll in self.download_progress:
                     self.download_progress[_coll]['downloaded']     = _done
                     self.download_progress[_coll]['downloaded_pct'] = pct
                     self.download_progress[_coll]['speed']          = speed
+                    self.download_progress[_coll]['step'] = download_steps.step(info)
 
             # Download the ROM
             self.log(f"  ⬇️ Downloading {rom.get('name')}...")
@@ -24945,6 +25968,7 @@ class CollectionSyncManager:
                 self.download_progress[collection_name]['downloaded'] = sync_done
                 self.download_progress[collection_name]['downloaded_pct'] = round(sync_done / total_to_download * 100.0, 1) if total_to_download > 0 else 0.0
                 self.download_progress[collection_name]['speed'] = 0.0
+                self.download_progress[collection_name]['step'] = ('', '')
 
             success, message = self.romm_client.download_rom(
                 rom.get('id'),
@@ -24995,6 +26019,8 @@ class CollectionSyncManager:
                         game['local_path'] = str(local_path)
                         game['local_size'] = local_path.stat().st_size if local_path.exists() else 0
                         break
+                if self.on_game_downloaded:
+                    self.on_game_downloaded(rom.get('id'))
             else:
                 self.log(f"  ❌ Failed to download {rom.get('name')}: {message}")
         

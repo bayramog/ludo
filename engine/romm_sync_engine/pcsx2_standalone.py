@@ -238,7 +238,8 @@ def _read_text(path):
 
 
 def folders(data, *, text=None):
-    """Configured PCSX2 folders, resolved against the data directory.
+    """{'MemoryCards', 'Bios', 'GameSettings', 'Savestates'} -> Path, as PCSX2
+    resolves them.
 
     A folder in PCSX2.ini may be absolute or relative to the data directory;
     one it does not name is the default under it. PCSX2 takes the first value
@@ -291,8 +292,8 @@ def user_game_settings(gamesettings_dir, serial):
     return hits[0] if len(hits) == 1 else None
 
 
-def with_memory_cards(text, values):
-    """``text``, a PCSX2 ini, with ``values`` set in [MemoryCards].
+def with_settings(text, name, values):
+    """``text``, a PCSX2 ini, with ``values`` set in its section ``name``.
 
     Every other line is kept as it is: repeated keys are normal in these files
     (one "Enable = <name>" per enabled patch) and must all survive.
@@ -302,23 +303,36 @@ def with_memory_cards(text, values):
     out = []
     placed = False
     for section, key, _, line in _ini_lines(text) if text else ():
-        if section == 'memorycards' and key in replaced:
+        if section == name.lower() and key in replaced:
             continue
         out.append(line)
-        if section == 'memorycards' and not placed:
+        if section == name.lower() and not placed:
             out += ours         # right under the section's header
             placed = True
     if not placed:
-        out += ['[MemoryCards]', *ours]
+        out += [f'[{name}]', *ours]
     return ('\r\n' if '\r\n' in text else '\n').join([*out, ''])
 
 
-def write_game_config(out_path, card, memcards_dir, base_settings=None, *, slot_path=None):
+def loads_states(data):
+    """Whether PCSX2 will load a state: not in the hardcore mode of
+    RetroAchievements, where it refuses."""
+    on = {}
+    for section, key, value, _ in _ini_lines(_read_text(Path(data) / 'inis' / 'PCSX2.ini')):
+        if section == 'achievements' and key:
+            on.setdefault(key, value.lower() == 'true')
+    return not (on.get('enabled') and on.get('challengemode'))
+
+
+def write_game_config(out_path, card, memcards_dir, base_settings=None, remote=False, *, slot_path=None):
     """Write the -gamecfg file for one launch. Returns its path.
 
     ``base_settings``: the user's own per-game settings file, kept whole -- the
     override replaces it for this run, and a game tuned in PCSX2 must not lose
     its tuning (or one of its patches) because Ludo launched it.
+
+    ``remote``: PCSX2 takes orders from this machine during this run (PINE), for
+    the in-game menu's states; see ingame_pcsx2.
     """
     values = {
         'Slot1_Enable': 'true',
@@ -330,7 +344,9 @@ def write_game_config(out_path, card, memcards_dir, base_settings=None, *, slot_
         for port in (1, 2):
             for slot in (2, 3, 4):
                 values[f'Multitap{port}_Slot{slot}_Enable'] = 'false'
-    text = with_memory_cards(_read_text(base_settings) if base_settings else '', values)
+    text = with_settings(_read_text(base_settings) if base_settings else '', 'MemoryCards', values)
+    if remote:
+        text = with_settings(text, 'EmuCore', {'EnablePINE': 'true'})
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_name(out.name + '.tmp')

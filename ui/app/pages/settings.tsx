@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import { applyAppImageUpdate, getPlayTime, setMostPlayedHome, checkForUpdate, clearRecentActivity, downloadUpdate, enablePlatform, refreshFromRomm, deleteOrphanGame, getAccountUsername, getCheckOnStartup, getConfig, getFetchBenchmark, getLibraryAutoUpdate, getLoggingEnabled, getOrphanGames, getPlatformSync, getPluginVersion, getRecentActivity, getResumeStateEnabled, getSaveStateOnQuit, setSaveStateOnQuit, getRetrodeckButtonEnabled, getSteamTileStatus, getUpdateChannel, getVirtualCollectionsVisible, getScreenshotMode, setScreenshotModeRpc, isDebugMode, logout, rebuildLibrary, setCheckOnStartup, setLibraryAutoUpdate, setResumeStateEnabled, setRetrodeckButtonEnabled, setSteamTile, setSyncIndicatorRpc, setUpdateChannel, setVirtualCollectionsVisibleRpc, timeColdFetch, updateLoggingEnabled, getSyncIndicator} from "../rpc";
+import { applyAppImageUpdate, getPlayTime, setMostPlayedHome, checkForUpdate, clearRecentActivity, downloadUpdate, enablePlatform, refreshFromRomm, deleteOrphanGame, getAccountUsername, getCheckOnStartup, getConfig, getFetchBenchmark, getLibraryAutoUpdate, getLoggingEnabled, getOrphanGames, getPlatformSync, getPluginVersion, getRecentActivity, getResumeStateEnabled, getSaveStateOnQuit, setSaveStateOnQuit, getInGameCombo, setInGameCombo, getSteamAutoAdd, setSteamAutoAdd, getRetrodeckButtonEnabled, getSteamTileStatus, getUpdateChannel, getVirtualCollectionsVisible, getScreenshotMode, setScreenshotModeRpc, isDebugMode, logout, rebuildLibrary, setCheckOnStartup, setLibraryAutoUpdate, setResumeStateEnabled, setRetrodeckButtonEnabled, setSteamTile, setSyncIndicatorRpc, setUpdateChannel, setVirtualCollectionsVisibleRpc, timeColdFetch, updateLoggingEnabled, getSyncIndicator} from "../rpc";
 import { cachedRegionOrder, loadRegionOrder } from "../regionOrder";
 import { LOCALES, detectedLocale, getLocaleSetting, t, tLanguage, tMsg } from "../i18n";
 import { EMOJI_FONT } from "../tiles";
-import { GameActionButton, UpdateActionBtn, V2Button, V2Segment, V2SettingsRow, V2SettingsSection, V2Switch, _gameLabel, V2CardRow, RSwitchTrack} from "../kit";
+import { GameActionButton, spokenPct, UpdateActionBtn, V2Button, V2Segment, V2SettingsRow, V2SettingsSection, V2Switch, _gameLabel, V2CardRow, RSwitchTrack} from "../kit";
 import { V2, fmtAgo, fmtBytes, fmtPlayTime } from "../theme";
-import { FaGlobe, FaBell, FaLanguage, FaBookmark, FaBug, FaCameraRetro, FaCheck, FaCheckCircle, FaChevronDown, FaChevronLeft, FaChevronRight, FaClock, FaCloudUploadAlt, FaDownload, FaExternalLinkAlt, FaGithub, FaHistory, FaLayerGroup, FaPlay, FaRedo, FaRegWindowMaximize, FaStopwatch, FaSync, FaTimes, FaTimesCircle, FaTrash, FaUndo, FaWifi, FaExclamationTriangle, FaSave, FaUser} from "react-icons/fa";
-import { Focusable, Navigation, host } from "@ludo/host";
+import { FaGlobe, FaBell, FaLanguage, FaBookmark, FaBug, FaCameraRetro, FaCheck, FaCheckCircle, FaChevronDown, FaChevronLeft, FaChevronRight, FaClock, FaCloudUploadAlt, FaDownload, FaExternalLinkAlt, FaGamepad, FaGithub, FaHistory, FaLayerGroup, FaMicrochip, FaPlay, FaRedo, FaRegWindowMaximize, FaStopwatch, FaSync, FaTimes, FaTimesCircle, FaTrash, FaUndo, FaWifi, FaExclamationTriangle, FaSave, FaUser} from "react-icons/fa";
+import { Focusable, Navigation, host, showModal } from "@ludo/host";
+import { MenuButtonsModal, STICKS, buttonsText, sameButtons } from "../ingameButtons";
 import { toaster, notificationPrefs, saveNotificationPrefs, loadNotificationPrefs } from "../toast";
 import { useAutoFocus } from "../shell";
 import { _broadcastLibRefresh } from "../events";
@@ -123,7 +124,8 @@ function _startBenchPoll(before: string | null) {
 // work that happened while no UI was open.
 const ACTIVITY_ICONS: Record<string, any> = {
   download: FaDownload, install: FaDownload, sync: FaSync, save: FaSave, delete: FaTrash,
-  account: FaUser, error: FaExclamationTriangle,
+  account: FaUser, error: FaExclamationTriangle, emulator_update: FaMicrochip,
+  emulator_config: FaLanguage,
 };
 
 // Settings' shape — whether the RetroDECK and Steam sections exist, and the
@@ -688,6 +690,13 @@ export function SettingsPage() {
       .then((v) => setSaveOnQuit(!!v))
       .catch(() => { /* leave the default */ });
   }, []);
+  // Gameplay: the buttons that open the in-game menu, where the shell has one.
+  const [menuButtons, setMenuButtons] = useState<string[]>(STICKS);
+  useEffect(() => {
+    getInGameCombo()
+      .then((v) => { if (Array.isArray(v)) setMenuButtons(v); })
+      .catch(() => { /* leave the default */ });
+  }, []);
   // Saves: the live upload pill. No local mirror of the value — the pill's own
   // cached pref IS the state, and writing to it re-renders this row and the
   // pill together, so the switch and the thing it controls cannot disagree.
@@ -830,6 +839,16 @@ export function SettingsPage() {
     }
   };
 
+  const pickMenuButtons = async (buttons: string[]) => {
+    const before = menuButtons;
+    setMenuButtons(buttons);
+    let now = before;
+    try { now = await setInGameCombo(buttons); } catch { /* reported below */ }
+    setMenuButtons(now);
+    if (sameButtons(now, buttons)) host.ingame?.setButtons?.(now);
+    else toaster.toast({ title: t('settings.ingameMenuNotSaved'), body: '' });
+  };
+
   const handleRdButtonToggle = async (enabled: boolean) => {
     setRdButton(enabled);
     try {
@@ -839,6 +858,18 @@ export function SettingsPage() {
       try { window.dispatchEvent(new Event('romm:rdbutton')); } catch { /* ignore */ }
     } catch { setRdButton(!enabled); }
   };
+
+  // Steam: a shortcut for each game downloaded. Off unless asked for.
+  const [steamAutoAdd, setSteamAutoAddState] = useState<boolean>(false);
+  useEffect(() => {
+    getSteamAutoAdd().then((v) => setSteamAutoAddState(!!v)).catch(() => { /* leave the default */ });
+  }, []);
+  const handleSteamAutoAddToggle = async (enabled: boolean) => {
+    setSteamAutoAddState(enabled);
+    try { setSteamAutoAddState(!!(await setSteamAutoAdd(enabled))); } catch { setSteamAutoAddState(!enabled); }
+  };
+  // The Deck plugin's own tile is always there, so it has no switch.
+  const tileRow = !!host.capabilities.shortcutTile && tileState.available;
 
   const handleSteamTileToggle = async (enabled: boolean) => {
     if (tileBusy) return;
@@ -1246,7 +1277,9 @@ export function SettingsPage() {
         toaster.toast({
           title: t('account.loggedOut'),
           body: wipeData
-            ? t('account.deletedAndSignedOut', { count: result.deleted_roms ?? 0 })
+            ? [t('account.deletedAndSignedOut', { count: result.deleted_roms ?? 0 }),
+               result.kept_saves?.length && t('account.savesKept', { names: result.kept_saves.join(', ') }),
+              ].filter(Boolean).join(' ')
             : t('account.signedOutKept'),
         });
         // Hand back to the setup wizard so the user can sign in again. Pop the
@@ -1256,7 +1289,7 @@ export function SettingsPage() {
         try { Navigation.NavigateBack(); } catch { /* ignore */ }
         setTimeout(() => { Navigation.Navigate("/romm-sync-setup"); Navigation.CloseSideMenus(); }, 60);
       } else {
-        toaster.toast({ title: t('account.logoutFailed'), body: result?.error ?? t('common.unknownError') });
+        toaster.toast({ title: t('account.logoutFailed'), body: result?.error ? tMsg(result.error_key, result.error_vars, result.error) : t('common.unknownError') });
       }
     } catch (error) {
       toaster.toast({ title: t('account.logoutFailed'), body: String(error) });
@@ -1377,6 +1410,21 @@ export function SettingsPage() {
             onClick={() => handleSaveOnQuitToggle(!saveOnQuit)}
             right={<V2Switch checked={saveOnQuit} />}
           />
+          {host.ingame && (
+            <V2CardRow
+              divider
+              icon={<FaGamepad size={16} />}
+              title={t('settings.ingameMenu')}
+              subtitle={menuButtons.length ? t('settings.ingameMenuHint', { buttons: buttonsText(menuButtons) }) : t('settings.ingameMenuOffHint')}
+              onClick={() => showModal(<MenuButtonsModal chosen={menuButtons} onPick={(b) => { void pickMenuButtons(b); }} />)}
+              right={(
+                <span style={{ display: 'flex', alignItems: 'center', gap: '10px', fontSize: '13px', color: V2.fgMuted, whiteSpace: 'nowrap' }}>
+                  {menuButtons.length ? buttonsText(menuButtons) : t('settings.ingameMenuOff')}
+                  <FaChevronRight size={12} style={{ color: V2.fgFaint }} />
+                </span>
+              )}
+            />
+          )}
           <V2CardRow
             divider
             icon={<FaClock size={16} />}
@@ -1415,16 +1463,33 @@ export function SettingsPage() {
         </V2SettingsSection>
       )}
 
-      {host.capabilities.shortcutTile && tileState.available && (
+      {(tileRow || host.launcher.available) && (
         <V2SettingsSection title={t('settings.steam')}>
-          <V2SettingsRow
-            icon={<FaExternalLinkAlt size={16} />}
-            title={t('settings.addToSteamLibrary')}
-            subtitle={tileNote
-              || t('settings.addToSteamLibraryHint')}
-            onClick={() => handleSteamTileToggle(!tileState.installed)}
-            right={<V2Switch checked={tileState.installed} />}
-          />
+          <div style={{
+            display: 'flex', flexDirection: 'column',
+            borderRadius: V2.radiusCard, background: V2.surface,
+            border: `1px solid ${V2.border}`, overflow: 'hidden',
+          }}>
+            {tileRow && (
+              <V2CardRow
+                first
+                icon={<FaExternalLinkAlt size={16} />}
+                title={t('settings.addToSteamLibrary')}
+                subtitle={tileNote
+                  || t('settings.addToSteamLibraryHint')}
+                onClick={() => handleSteamTileToggle(!tileState.installed)}
+                right={<V2Switch checked={tileState.installed} />}
+              />
+            )}
+            <V2CardRow
+              first={!tileRow} last divider={tileRow}
+              icon={<FaDownload size={16} />}
+              title={t('settings.steamAutoAdd')}
+              subtitle={t('settings.steamAutoAddHint')}
+              onClick={() => handleSteamAutoAddToggle(!steamAutoAdd)}
+              right={<V2Switch checked={steamAutoAdd} />}
+            />
+          </div>
         </V2SettingsSection>
       )}
 
@@ -1554,6 +1619,7 @@ export function SettingsPage() {
                 : updateInfo?.restartRequired ? t('updates.restartToFinish')
                   : updateInfo?.available ? t('updates.installVersion', { version: updateInfo.latest })
                     : t('updates.checkForUpdates')}
+            spoken={updating ? (updatePhase ?? `${t('port.installing')}${installPct != null ? ` ${spokenPct(installPct)}%` : ''}`) : undefined}
             icon={updateInfo?.restartRequired ? <FaSync size={13} />
               : updateInfo?.available && !updating ? <FaDownload size={13} />
                 : <FaSync size={13} />}

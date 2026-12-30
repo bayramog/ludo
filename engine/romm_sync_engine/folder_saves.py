@@ -28,6 +28,7 @@ import os
 import re
 import shutil
 import time
+import uuid
 import zipfile
 from pathlib import Path
 
@@ -81,14 +82,24 @@ def zip_roots(zip_path):
         return {i.filename.split('/', 1)[0] for i in z.infolist() if '/' in i.filename}
 
 
+def backup_path(directory, name, suffix=''):
+    """Give each restore its own backup, even within the same second."""
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    return Path(directory) / f'{name}-{stamp}-{uuid.uuid4().hex}{suffix}'
+
+
+def _back_up(folder, backup_dir):
+    dest = backup_path(backup_dir, folder.name)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(folder), str(dest))
+
+
 def _replace_with_root(z, root, destination, backup_dir):
     """Replace ``destination`` with the zip's ``root``/ subtree."""
     destination = Path(destination)
     if destination.exists():
         if backup_dir:
-            dest = Path(backup_dir) / f'{destination.name}-{time.strftime("%Y%m%d-%H%M%S")}'
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(destination), str(dest))
+            _back_up(destination, backup_dir)
         else:
             shutil.rmtree(destination)
     destination.mkdir(parents=True, exist_ok=True)
@@ -220,9 +231,7 @@ def psp_restore(zip_path, savedata, serial, backup_dir=None):
 def _replace_with_root_none(folder, backup_dir):
     """Remove a folder the incoming save no longer has, keeping a backup."""
     if backup_dir:
-        dest = Path(backup_dir) / f'{folder.name}-{time.strftime("%Y%m%d-%H%M%S")}'
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(folder), str(dest))
+        _back_up(folder, backup_dir)
     else:
         shutil.rmtree(folder)
 

@@ -58,7 +58,7 @@ export type ActionDescs = {
   ok?: string;         // A / cross
   secondary?: string;  // X / square
   options?: string;    // Y / triangle
-  activatable?: boolean; // has onActivate/onClick → A defaults to "Select"
+  activatable?: boolean; // has onActivate/onClick → A defaults to t("footer.select")
   canCancel?: boolean;   // has onCancelButton → B shows "Back"
   cancel?: string;     // B / circle, when the page names it (e.g. "Cancel")
   select?: string;     // View / Select cluster
@@ -97,7 +97,7 @@ export function computeLegend(target: HTMLElement | null): Legend {
     }
     node = node.parentElement;
   }
-  if (out.ok == null && anyActivatable) out.ok = "Select";
+  if (out.ok == null && anyActivatable) out.ok = t("footer.select");
   return out;
 }
 
@@ -1119,6 +1119,16 @@ let mouseMode = true;
 // the same reason focusFirstIn does: with a mouse there's nothing to highlight.
 export function inMouseMode(): boolean { return mouseMode; }
 
+// Where the pad carries on when it takes over with nothing focused or hovered:
+// what opened a window that was closed while the mouse was in use. Without it
+// the next press started at the top of the page.
+let resumeAt: HTMLElement | null = null;
+export function resumePadAt(el: HTMLElement) { resumeAt = el; }
+
+// The pad is in use though its presses go elsewhere (choosing the in-game
+// menu's buttons).
+export function padInUse() { enterGamepadMode(); ensureFocusInOverlay(); }
+
 // ── Input mode (drives WHICH glyph set the footer draws) ─────────────────────
 //
 // Separate from controllerFamily(): the family says which pad is plugged in, the
@@ -1186,6 +1196,11 @@ function enterGamepadMode(src: "gamepad" | "keyboard" = "gamepad") {
     try { hovered.focus({ preventScroll: true } as any); }
     catch { hovered.focus(); }
   }
+  else if (resumeAt && document.activeElement === document.body
+      && !document.querySelector(".desk-modal-scrim") && document.contains(resumeAt) && isVisible(resumeAt)) {
+    resumeAt.focus({ preventScroll: true });
+  }
+  resumeAt = null;
   hovered = null;
   if (!mouseMode) {
     // Already in gamepad mode (e.g. a repeat press): the focusin fired while

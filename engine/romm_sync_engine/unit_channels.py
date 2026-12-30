@@ -15,10 +15,8 @@ account and common saves, a Switch title's account and device saves. They go up 
 RomM's channels give a unit any emulator of the platform can be given.
 """
 
-import datetime
 import io
 import re
-import shutil
 import zipfile
 from pathlib import Path
 
@@ -161,18 +159,17 @@ class Ps2Unit(ChannelUnit):
                 options=self.m._PS2_LAYOUT_OPTIONS, game_ids=ids, mode='unmanaged',
                 overwrite_local=True)
 
-        stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
-        suffix = f'.local-{stamp}' if backup else '.backup'
         try:
             if IS_WINDOWS:
                 from . import windows_pcsx2
+                suffix = '.local' if backup else '.backup'
                 windows_pcsx2.replace_card(self.m, self.path, apply, suffix)
             else:
                 # Sigil replaces the file, so follow the link explicitly.
                 target = self.path.resolve() if self.path.is_symlink() else self.path
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if target.is_file():
-                    shutil.copy2(target, str(target) + suffix)
+                    ps2_memcard.backup_card(target, local=backup)
                 apply(target)
         except (sigil_saves.SigilError, OSError, ValueError, ps2_memcard.CardError) as e:
             return str(e)
@@ -219,6 +216,10 @@ def _is_zip(data):
 
 class GciUnit(_PackedUnit):
     """A GameCube game's .gci files, from the Dolphin core's card folder."""
+
+    def busy(self):
+        # Standalone Dolphin plays from this folder too.
+        return self.m._dolphin_saves_in_use() or None
 
     def _shape(self, data):
         return 'MULTI' if _is_zip(data) else 'SINGLE'
@@ -426,6 +427,10 @@ class _FolderUnit(_PackedUnit):
 
 class WiiUnit(_FolderUnit):
     """A Wii title's data folder, from the Dolphin core."""
+
+    def busy(self):
+        # Standalone Dolphin plays from this folder too.
+        return self.m._dolphin_saves_in_use() or None
 
     kind = 'wii'
     _CODE = re.compile(r'[0-9a-f]{8}$')

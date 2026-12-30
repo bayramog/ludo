@@ -7,6 +7,8 @@
 
 import { Navigation, routerHook, host } from "@ludo/host";
 import { t } from "./i18n";
+import { startInGameMenu } from "./ingame";
+import { startSteamAutoAdd } from "./steamShortcut";
 import { watchTopic } from "./push";
 import { toaster, loadNotificationPrefs } from "./toast";
 import {
@@ -14,7 +16,6 @@ import {
   getCheckOnStartup,
   getConfig,
   gameRunning,
-  getGameDetail,
   getSaveConflicts,
   getSyncEpoch,
   getServiceStatus,
@@ -27,6 +28,7 @@ import { StatsPage } from "./pages/stats";
 import { DownloadsPage } from "./pages/downloads";
 import { CoresPage } from "./pages/cores";
 import { EmulatorsPage } from "./pages/emulators";
+import { EmulatorSettingsPage, GlobalEmulatorSettingsPage, OneEmulatorSettingsPage } from "./pages/emulatorSettings";
 import { SetupWizard } from "./pages/setup";
 import { primePlatformSummary, SettingsPage } from "./pages/settings";
 import { BiosPage } from "./pages/bios";
@@ -42,7 +44,7 @@ import { setPreDownloadHook, watchBackgroundInstalls } from "./downloads";
 import { maybePromptSwitchFirmware } from "./firmware";
 import { watchSaveConflicts } from "./saveConflict";
 import { initProfiles } from "./profiles";
-import { runLaunch } from "./launch";
+import { startFromSteam } from "./steamPlay";
 
 /**
  * Re-exported so the app's public surface stays two names.
@@ -109,6 +111,9 @@ export function startApp(): { stop: () => void } {
   routerHook.addRoute("/romm-sync-stats", () => <RouteGuard><StatsPage /></RouteGuard>, { exact: true });
   routerHook.addRoute("/romm-sync-cores", () => <RouteGuard><CoresPage /></RouteGuard>, { exact: true });
   routerHook.addRoute("/romm-sync-emulators", () => <RouteGuard><EmulatorsPage /></RouteGuard>, { exact: true });
+  routerHook.addRoute("/romm-sync-emulator-settings", () => <RouteGuard><EmulatorSettingsPage /></RouteGuard>, { exact: true });
+  routerHook.addRoute("/romm-sync-emulator-settings-global", () => <RouteGuard><GlobalEmulatorSettingsPage /></RouteGuard>, { exact: true });
+  routerHook.addRoute("/romm-sync-emulator-settings-one", () => <RouteGuard><OneEmulatorSettingsPage /></RouteGuard>, { exact: true });
   routerHook.addRoute("/romm-sync-bios", () => <RouteGuard><BiosPage /></RouteGuard>, { exact: true });
   routerHook.addRoute("/romm-sync-platforms", () => <RouteGuard><PlatformsPage /></RouteGuard>, { exact: true });
   routerHook.addRoute("/romm-sync-regions", () => <RouteGuard><RegionsPage /></RouteGuard>, { exact: true });
@@ -129,19 +134,11 @@ export function startApp(): { stop: () => void } {
     openLibrary: () => { Navigation.Navigate("/romm-sync-library"); Navigation.CloseSideMenus(); },
     isOwnRoute: (path) => path.startsWith("/romm-sync"),
     // A game's own Steam shortcut, started from Steam's library.
-    // The desktop's --launch=<rom_id> passes no name; the detail fills it in,
-    // and the game's page is what's left on screen when the game exits.
     launchGame: (romId, name, opts) => {
-      void (async () => {
-        if (!name) {
-          try { name = (await getGameDetail(romId))?.name || ''; } catch { /* toasts fall back */ }
-          Navigation.Navigate(`/romm-sync-game/${romId}`);
-        }
+      return startFromSteam(romId, name,
         // Baseline before launching, so the exit sync can't land unseen.
-        const base = opts?.closeAfter ? await exitSyncEpoch() : null;
-        await runLaunch(romId, name || 'game', null);
-        if (base !== null) closeAfterExitSync(base);
-      })();
+        async () => (opts?.closeAfter ? await exitSyncEpoch() : null),
+        (base) => { if (base !== null) closeAfterExitSync(base); });
     },
   });
 
@@ -272,11 +269,15 @@ export function startApp(): { stop: () => void } {
 
   // Save conflicts the engine parked for the user (see saveConflict.tsx).
   const stopConflicts = watchSaveConflicts();
+  const stopInGame = startInGameMenu();
+  const stopSteamAdds = startSteamAutoAdd();
 
   return {
     stop: () => {
       console.log('[PLUGIN] stop - Stopping background monitoring');
       stopConflicts();
+      stopInGame();
+      stopSteamAdds();
       stopBackgroundMonitoring();
       try {
         window.removeEventListener('offline', onNetOffline);
@@ -290,6 +291,9 @@ export function startApp(): { stop: () => void } {
       routerHook.removeRoute("/romm-sync-stats");
       routerHook.removeRoute("/romm-sync-cores");
       routerHook.removeRoute("/romm-sync-emulators");
+      routerHook.removeRoute("/romm-sync-emulator-settings");
+      routerHook.removeRoute("/romm-sync-emulator-settings-global");
+      routerHook.removeRoute("/romm-sync-emulator-settings-one");
       routerHook.removeRoute("/romm-sync-bios");
       routerHook.removeRoute("/romm-sync-platforms");
       routerHook.removeRoute("/romm-sync-regions");

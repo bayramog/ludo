@@ -338,6 +338,19 @@ class WindowsPCSX2(unittest.TestCase):
         m.romm_client.confirm_save_downloaded.assert_not_called()
         m._record_synced.assert_not_called()
 
+    def test_rapid_card_restore_preserves_both_backups(self):
+        self.card.parent.mkdir(parents=True)
+        ps2_memcard.restore_zip(str(self.card), save_zip(), 'SCUS-97490')
+        old = self.card.read_bytes()
+        backup = write(Path(str(self.card) + '.backup'), b'previous backup')
+        m = self.manager(save_zip(b'remote'))
+        op = {'rom_id': 7, 'save_id': 8, 'file_name': 'Game.zip'}
+        with patch('romm_sync_engine.windows_pcsx2.time.time', return_value=backup.stat().st_mtime):
+            self.assertTrue(m._restore_ps2_save(op, 'device', None))
+        self.assertEqual(backup.read_bytes(), old)
+        previous, = self.card.parent.glob(self.card.name + '.local-*')
+        self.assertEqual(previous.read_bytes(), b'previous backup')
+
     def test_locked_backup_keeps_both_previous_copies(self):
         self.card.parent.mkdir(parents=True)
         ps2_memcard.restore_zip(str(self.card), save_zip(), 'SCUS-97490')
@@ -772,4 +785,13 @@ class WindowsPCSX2(unittest.TestCase):
 if __name__ == '__main__':
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding='utf-8', errors='backslashreplace')
-    unittest.main()
+    # Local runs can opt into a second volume without changing the host environment.
+    import argparse
+    options = argparse.ArgumentParser(add_help=False)
+    options.add_argument('--second-temp', type=Path)
+    args, remaining = options.parse_known_args()
+    if args.second_temp is not None:
+        if not args.second_temp.is_absolute() or not args.second_temp.is_dir():
+            options.error('--second-temp must be an existing absolute directory')
+        os.environ['LUDO_PS2_TEST_SECOND_TEMP'] = str(args.second_temp)
+    unittest.main(argv=[sys.argv[0], *remaining])

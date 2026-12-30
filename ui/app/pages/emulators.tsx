@@ -1,16 +1,19 @@
 import { WindowsEmulatorPaths, WindowsPathProps } from "./windowsEmulatorPaths";
 import { cloneElement, useEffect, useRef, useState } from "react";
 import { t } from "../i18n";
-import { EmulatorBuild, listEmulatorBuilds, setEmulatorBuild, setSwitchEmulator } from "../rpc";
+import { offerFirmwareForSwitchEmulator } from "../firmware";
+import { EmulatorBuild, PreviousVersion, listEmulatorBuilds, setEmulatorBuild, setSwitchEmulator } from "../rpc";
 import { Focusable, GamepadButton, ModalRoot, showModal } from "@ludo/host";
-import { FaCheck, FaChevronLeft, FaChevronRight, FaGamepad, FaSync } from "react-icons/fa";
+import { FaCheck, FaChevronLeft, FaChevronRight, FaCog, FaDownload, FaGamepad, FaHistory, FaSync, FaTrash } from "react-icons/fa";
 import { toaster } from "../toast";
-import { V2 } from "../theme";
+import { V2, fmtBytes } from "../theme";
 import { V2_FOCUS_STYLE, v2Page } from "../focus";
 import { libBack, libNavigate } from "../nav";
-import { GameActionButton, MODAL_SCRIM_INSET, UserMenuRow, V2CardRow, V2SettingsSection } from "../kit";
+import { GameActionButton, spokenPct, MODAL_SCRIM_INSET, RowActionPill, UserMenuRow, V2CardRow, V2SettingsSection } from "../kit";
 import { _forceGamepadFocus } from "../shell";
-import { EmuStandalone, activeSwitchEmulator, emulatorAdvice, loadEmulatorStatus, switchEmulators, useEmulatorStatus } from "../emulator";
+import { EmuStandalone, activeSwitchEmulator, emulatorAdvice, loadEmulatorStatus, resumeInstall, startStandaloneInstall, switchEmulators, useAnyInstall, useEmulatorStatus } from "../emulator";
+import { WithGear, reloadEmulatorSettings, useEmulatorSettings } from "../emulatorSettings";
+import { EmulatorUpdates, EmulatorUpdatesSection, failures, runProgress, useEmulatorUpdates, useFocusKept, withDates } from "../emulatorUpdates";
 // Settings ▸ Emulators — every emulator Ludo drives, one row each in the same
 // shape: the name, where it lives, and a line about how it was found. A opens
 // that emulator's own page (RetroArch/RetroDECK: its cores) or its build choice
@@ -26,8 +29,14 @@ const showPath = (p: string) => (p.startsWith('flatpak:') ? `flatpak run ${p.sli
 
 export function EmulatorsPage() {
   const status = useEmulatorStatus();
+  const updates = useEmulatorUpdates();
+  const ready = updates.ready;
+  const run = updates.state?.run;
   const [builds, setBuilds] = useState<Record<string, BuildSet>>({});
-  const keys = (status?.standalone || []).map((e) => e.key).join(',');
+  const installing = useAnyInstall();
+  useEffect(() => { resumeInstall(); }, []);
+  // Only what is here: an emulator just installed gets its builds, too.
+  const keys = (status?.standalone || []).filter((e) => e.installed).map((e) => e.key).join(',');
   const loadBuilds = () => {
     keys.split(',').filter(Boolean).forEach((key) => {
       listEmulatorBuilds(key)
@@ -41,6 +50,7 @@ export function EmulatorsPage() {
     });
   };
   useEffect(loadBuilds, [keys]);
+  const { info: settings } = useEmulatorSettings(status ? `${keys} ${status.core_count}` : null);
 
   const pickBuild = (key: string) => {
     const set = builds[key];
@@ -52,6 +62,7 @@ export function EmulatorsPage() {
           setBuilds((all) => ({ ...all, [key]: { ...set, selected: path } }));
           try {
             await setEmulatorBuild(key, path);
+            reloadEmulatorSettings();
             // A build Ludo can't use (an old PCSX2) hands its games to the core.
             loadEmulatorStatus(true);
             toaster.toast({ title: set.name, body: path ? t('emulators.buildSelected') : t('folders.backToAuto') });
@@ -71,6 +82,7 @@ export function EmulatorsPage() {
         await loadEmulatorStatus(true);
         toaster.toast({ title: t('emulators.switchChanged', { name: e.name }),
                         body: r.copied ? t('emulators.savesCopied', { count: r.copied }) : '' });
+        await offerFirmwareForSwitchEmulator();
       } else if (r?.status === 'running') {
         toaster.toast({ title: t('emulators.switchRunning'), body: t('emulators.switchRunningBody') });
       } else {
@@ -108,24 +120,25 @@ export function EmulatorsPage() {
         onClick={() => libNavigate('/romm-sync-cores')}
         right={<FaChevronRight size={12} style={{ color: V2.fgFaint }} />} />
     );
-    for (const e of status.standalone || []) {
+    for (const e of (status.standalone || []).filter((s) => s.installed)) {
       const set = builds[e.key];
       // The Windows inventory below includes save readers and undetected builds.
       if (windows.some((w) => w.key === e.key)) continue;
       const chosen = set?.list.find((b) => b.path === set.selected);
       const inUse = chosen?.path || set?.list.find((b) => b.current)?.path || e.executable;
       rows.push(
-        <V2CardRow key={e.key} icon={<FaGamepad size={15} />} title={e.name}
-          subtitle={e.installed ? (
-            <span style={{ wordBreak: 'break-all' }}>
-              {showPath(inUse || t('emulators.detected'))}
-              <span style={{ color: V2.fgFaint }}>
-                {'  ·  '}{chosen ? t('emulators.chosenByYou') : t('folders.detected')}
-              </span>
-            </span>
-          ) : t('emulators.notInstalled')}
-          onClick={e.installed && set ? () => pickBuild(e.key) : undefined}
-          right={e.installed ? <FaChevronRight size={12} style={{ color: V2.fgFaint }} /> : undefined} />
+        <WithGear key={e.key} emulator={e.key} info={settings}>
+          <V2CardRow icon={<FaGamepad size={15} />} title={e.name}
+            subtitle={
+              <span style={{ wordBreak: 'break-all' }}>
+                {showPath(inUse || t('emulators.detected'))}
+                <span style={{ color: V2.fgFaint }}>
+                  {'  ·  '}{chosen ? t('emulators.chosenByYou') : t('folders.detected')}
+                </span>
+              </span>}
+            onClick={set ? () => pickBuild(e.key) : undefined}
+            right={<FaChevronRight size={12} style={{ color: V2.fgFaint }} />} />
+        </WithGear>
       );
     }
     for (const emu of windows) {
@@ -150,10 +163,34 @@ export function EmulatorsPage() {
     <Focusable noFocusRing
       onCancelButton={() => libBack("/romm-sync-settings")}
       style={{ maxWidth: '760px', margin: '0 auto', padding: '20px 20px 0' }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '24px' }}>
-        <GameActionButton name={t('common.back')} icon={<FaChevronLeft size={16} />} onClick={() => libBack("/romm-sync-settings")} />
+      <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '12px', marginBottom: '24px' }}>
+        <div style={{ flexShrink: 0 }}>
+          <GameActionButton name={t('common.back')} icon={<FaChevronLeft size={16} />} onClick={() => libBack("/romm-sync-settings")} />
+        </div>
         <div style={{ fontSize: '24px', fontWeight: 800, letterSpacing: '-0.01em' }}>{t('folders.emulators')}</div>
+        {(ready.length > 0 || run?.active) && (
+          <div style={{ marginLeft: 'auto' }}>
+            <GameActionButton icon={<FaDownload size={14} />} variant="emphasized" disabled={!!run?.active || installing.active}
+              label={run?.active && run.back ? t('emuUpdates.goingBack')
+                : run?.active ? t('emuUpdates.runningOf', { n: run.position, total: run.count })
+                : t('emuUpdates.updateAll', { count: ready.length })}
+              onClick={() => updates.install(ready.map((u) => u.id))} />
+          </div>
+        )}
       </div>
+      <div style={{
+        borderRadius: V2.radiusCard, background: V2.surface,
+        border: `1px solid ${V2.border}`, overflow: 'hidden', marginBottom: '24px',
+      }}>
+        <V2CardRow first last icon={<FaCog size={15} />} title={t('emuSettings.heading')}
+          subtitle={t('emuSettings.headingHint')}
+          onClick={() => libNavigate('/romm-sync-emulator-settings')}
+          right={<FaChevronRight size={12} style={{ color: V2.fgFaint }} />} />
+      </div>
+      {/* With no emulator at all, "up to date" would be a strange thing to read. */}
+      {(!status || status.installed || status.standalone?.some((e) => e.installed))
+        && <EmulatorUpdatesSection updates={updates} blocked={installing.active} />}
+      <PreviousVersionsSection updates={updates} />
       <V2SettingsSection title={t('addons.installedHeading')}>
         {/* Hairlines inside one card, first/last told they sit in its rounded
             ends — the shape Settings ▸ Emulator & folders uses. */}
@@ -186,13 +223,53 @@ export function EmulatorsPage() {
           </div>
         </V2SettingsSection>
       )}
+      <AvailableSection emulators={(status?.standalone || []).filter((e) => !e.installed && e.installable)}
+        updating={!!run?.active} />
     </Focusable>
+  );
+}
+
+// The emulators that aren't here and that Ludo can get from Flathub.
+function AvailableSection({ emulators, updating }: { emulators: EmuStandalone[]; updating: boolean }) {
+  const install = useAnyInstall();
+  const [refused, setRefused] = useState('');
+  const list = useFocusKept(emulators.map((e) => e.key).join(' '));
+  if (!emulators.length) return null;
+  const idle = !install.active && !updating;
+  return (
+    <V2SettingsSection title={t('emulators.availableHeading')}>
+      {refused && <div role="alert" style={{ fontSize: '12px', lineHeight: 1.35, margin: '0 2px 10px', color: V2.danger }}>{refused}</div>}
+      <div ref={list} style={{
+        display: 'flex', flexDirection: 'column',
+        borderRadius: V2.radiusCard, background: V2.surface,
+        border: `1px solid ${V2.border}`, overflow: 'hidden',
+      }}>
+        {emulators.map((e, i) => {
+          const mine = install.key === e.key;
+          const now = mine && install.active;
+          const error = mine && !now ? install.error : null;
+          return (
+            <V2CardRow key={e.key} focusable divider={i > 0} first={i === 0} last={i === emulators.length - 1}
+              danger={!!error}
+              icon={now ? <FaSync size={14} style={{ animation: 'spin 1s linear infinite' }} /> : <FaGamepad size={15} />}
+              title={e.name}
+              subtitle={now ? (install.pct == null ? t('emuUpdates.preparing')
+                : t('emulators.installingPercent', { percent: install.pct }))
+                : error || t('emulators.forGames', { platform: e.installable })}
+              spoken={now && install.pct != null
+                ? `${e.name} ${t('emulators.installingPercent', { percent: spokenPct(install.pct) })}` : undefined}
+              onClick={idle ? async () => setRefused(await startStandaloneInstall(e.key)) : undefined}
+              right={idle ? <RowActionPill label={t('port.install')} /> : undefined} />
+          );
+        })}
+      </div>
+    </V2SettingsSection>
   );
 }
 
 // The chrome both choices below share, the same as FolderActionsModal's: a
 // folder row and these ask the same shape of question.
-function ChoiceModal({ title, explains, footer, closeModal, children }: {
+export function ChoiceModal({ title, explains, footer, closeModal, children }: {
   title: string; explains: string; footer: any; children: any; closeModal?: () => void;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
@@ -245,6 +322,66 @@ function ChoiceModal({ title, explains, footer, closeModal, children }: {
         </Focusable>
       </Focusable>
     </ModalRoot>
+  );
+}
+
+// The version each last update replaced, to go back to when the new one is worse.
+function PreviousVersionsSection({ updates }: { updates: EmulatorUpdates }) {
+  const older = updates.state?.previous || [];
+  const run = updates.state?.run;
+  if (!older.length) return null;
+  const failed = failures(run?.back ? run : undefined);
+  return (
+    <V2SettingsSection title={t('emuUpdates.olderHeading')}>
+      <div style={{
+        display: 'flex', flexDirection: 'column',
+        borderRadius: V2.radiusCard, background: V2.surface,
+        border: `1px solid ${V2.border}`, overflow: 'hidden',
+      }}>
+        {older.map((p, i) => {
+          const now = !!run?.active && !!run.back && run.id === p.id;
+          const error = failed.get(p.id);
+          return (
+            <V2CardRow key={p.id} divider={i > 0} first={i === 0} last={i === older.length - 1} focusable
+              danger={!now && !!(error || p.crashed)}
+              icon={<FaHistory size={14} style={now ? { animation: 'spin 1s linear infinite reverse' } : undefined} />}
+              title={p.name}
+              subtitle={now ? runProgress(run!) : <>
+                <div style={{ overflowWrap: 'anywhere' }}>
+                  {[t('emuUpdates.olderIs', { version: withDates(p.latest) }), p.size ? fmtBytes(p.size) : '']
+                    .filter(Boolean).join(' · ')}
+                </div>
+                {error ? <div>{error}</div> : p.crashed && <div>{t('emuUpdates.crashed')}</div>}
+              </>}
+              onClick={run?.active ? undefined : () => showModal(
+                <PreviousVersionModal version={p} onBack={() => updates.goBack(p.id)}
+                  onForget={() => updates.forget(p.id)} />)}
+              right={run?.active ? undefined
+                : <FaChevronRight size={12} style={{ color: V2.fgFaint }} />} />
+          );
+        })}
+      </div>
+    </V2SettingsSection>
+  );
+}
+
+export function PreviousVersionModal({ version, onBack, onForget, closeModal }: {
+  version: PreviousVersion; onBack: () => void; onForget: () => void; closeModal?: () => void;
+}) {
+  const [armed, setArmed] = useState(false);
+  return (
+    <ChoiceModal title={version.name} explains={t(version.id === 'standalone:ryujinx' ? 'emuUpdates.goBackRyujinx' : 'emuUpdates.goBackExplains')}
+      footer={t('emuUpdates.goBackFooter')} closeModal={closeModal}>
+      <UserMenuRow icon={<FaHistory size={14} />}
+        label={t('emuUpdates.goBackTo', { version: withDates(version.latest) })}
+        onSelect={() => { closeModal?.(); onBack(); }} />
+      {/* A flatpak's takes no room: it is downloaded again. */}
+      {version.size > 0 && (
+        <UserMenuRow icon={<FaTrash size={14} />} danger armed={armed}
+          label={armed ? t('menu.confirmDelete') : t('emuUpdates.forget', { size: fmtBytes(version.size) })}
+          onSelect={() => { if (!armed) { setArmed(true); return; } closeModal?.(); onForget(); }} />
+      )}
+    </ChoiceModal>
   );
 }
 

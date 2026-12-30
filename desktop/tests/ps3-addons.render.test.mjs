@@ -47,8 +47,17 @@ describe("PS3 updates & DLC", { skip: SKIP }, () => {
       await r.activateText("Test Platform");
       await r.activateText("Harness Test Game", { key: "Shift+Enter" });
       await r.pressPad(PAD.BUMPER_RIGHT);
+      // A picker that opens takes the focus for its first row, late on a slow
+      // machine: Enter only once the focus has stayed on the row asked for.
       const press = async (text) => {
-        await r.page.locator(".desk-focusable[tabindex='0']", { hasText: text }).last().press("Enter");
+        const row = r.page.locator(".desk-focusable[tabindex='0']", { hasText: text }).last();
+        const stays = async () => {
+          await row.focus();
+          await r.page.waitForTimeout(300);
+          return row.evaluate((el) => el === document.activeElement);
+        };
+        for (let i = 0; !(await stays()); i += 1) assert.ok(i < 20, `the focus never stayed on "${text}"`);
+        await r.page.keyboard.press("Enter");
         await r.page.waitForTimeout(350);
       };
       await run({ r, asked, press, text: async () => (await r.probe()).text });
@@ -80,7 +89,7 @@ describe("PS3 updates & DLC", { skip: SKIP }, () => {
       await until(() => asked, (a) => a.length > 0);
       assert.deepEqual(asked, [[asked[0]?.[0], "02.16", ["CAR", "dlc/Track"], false]],
         "one without its licence is not in 'all'");
-      await until(text, has("Version 02.16 was installed without Ludo"));
+      await until(text, has("Version 02.16 was installed outside Ludo"));
       await press("Replace it");
       await until(() => asked, (a) => a.length > 1);
       assert.deepEqual(asked[1].slice(1), ["02.16", ["CAR", "dlc/Track"], true]);
@@ -140,6 +149,15 @@ describe("PS3 updates & DLC", { skip: SKIP }, () => {
     await until(() => r.page.evaluate(() => document.body.innerText), has("no longer on this device"));
     await press("1 of 1 installed");
     await until(text, has("EP-GONE · package deleted"));
+  }));
+
+  test("DLC made for the disc version says so, and is off", () => onFiles({ ...STATE,
+    dlc: [{ id: "KIT", file_name: "Kit.pkg", enabled: false, no_licence: false, made_for: "BCUS98245" }],
+    server_dlc: [{ key: "dlc/Move", file_name: "Move", size: 100000, made_for: "BCUS98245" }],
+  }, async ({ r, press, text }) => {
+    await press("0 of 1 installed");
+    await until(text, has("Kit · Made for BCUS98245", "Move · Made for BCUS98245 · On RomM"));
+    await shot(r, "made-for");
   }));
 
   test("without RPCS3 it says so and offers nothing", () => onFiles({ ...STATE, why_not: "none", installed: null },

@@ -4,8 +4,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, Fra
 import { dateLocale, t, tLanguage, useLocale } from "../i18n";
 import { deleteCollectionRoms, getConfig, getMostPlayed, getRecapDue, dismissRecap, playTimeSyncIfDue, getHomeData, getLibraryGames, getLibraryGroups, getResumeStateEnabled, getServiceStatus, repairEmulatorPaths, searchGames, toggleCollectionSync, checkLibraryStale, refreshFromRomm} from "../rpc";
 import { CardRow, CollectionTile, GameTile, PlatformTile, _resumeStatesPref, _setResumeStatesPref, _stateThumbListeners, _stateThumbs, loadStateThumbs, tileElFor} from "../tiles";
-import { _autoFocusFirstRef, _forceGamepadFocus, _gpFocusEl, playSteamSound, returnFocusRomId, setReturnFocusTarget, useAutoFocus } from "../shell";
-import { Bumper, GameActionButton, PickerModal, V2SearchField, useEtaFromPct, Shimmer} from "../kit";
+import { _autoFocusFirstRef, _forceGamepadFocus, _gpFocusEl, playSteamSound, returnFocusRomId, setReturnFocusTarget, useAutoFocus, focusIsInDialogOver } from "../shell";
+import { Bumper, GameActionButton, PickerModal, RowActionPill, V2SearchField, useEtaFromPct, Shimmer} from "../kit";
 import { QrCode, useQrPairing } from "../pairing";
 import { V2, fmtPlayTime, formatEta, formatSpeed } from "../theme";
 import { Focusable, GamepadButton, Navigation, host, showModal } from "@ludo/host";
@@ -25,6 +25,7 @@ import { SettingsPage } from "./settings";
 import { StatsPage } from "./stats";
 import { CoresPage } from "./cores";
 import { EmulatorsPage } from "./emulators";
+import { EmulatorSettingsPage, GlobalEmulatorSettingsPage, OneEmulatorSettingsPage } from "./emulatorSettings";
 import { BiosPage } from "./bios";
 import { DownloadsPage } from "./downloads";
 import { PlatformsPage } from "./platforms";
@@ -40,6 +41,7 @@ import { v2Page, V2Focus } from "../focus";
 import { _dlActive, onProgress, progressOf, runCollectionBatch, useBatchJob, watchProgress } from "../downloads";
 import { EmuStalePath, InstallProgressBar, emulatorAdvice, installSize, loadEmulatorStatus, publishEmulatorStatus, startEmulatorInstall, useEmulatorInstall, useEmulatorStatus } from "../emulator";
 import { useVirtualGrid } from "../virtual-grid";
+import { RecentSearches, downToRecent, recentSearches, rememberSearch } from "../recentSearches";
 // The library: home, platforms, collections, search, and the grid underneath.
 //
 // The root page keeps all four panels mounted and hides the inactive ones
@@ -261,6 +263,7 @@ export function SearchPanel({ onOpen, onBg, visible }: { onOpen: (g: LibGame) =>
   // collections — so search is gated until the user starts typing.
   const MIN_CHARS = 2;
   const [q, setQ] = useState('');
+  const [recent, setRecent] = useState(recentSearches);
   const [results, setResults] = useState<LibGame[]>([]);
   const [loading, setLoading] = useState(false);
   const query = q.trim();
@@ -290,7 +293,8 @@ export function SearchPanel({ onOpen, onBg, visible }: { onOpen: (g: LibGame) =>
   const grid = useVirtualGrid(results.length, visible, backId == null ? -1 : results.findIndex((g) => g.rom_id === backId));
 
   // Stable callback identity so memo(GameTile) isn't invalidated each render.
-  const onOpenRef = useRef(onOpen); onOpenRef.current = onOpen;
+  const onOpenRef = useRef(onOpen);
+  onOpenRef.current = (g) => { setRecent(rememberSearch(query)); onOpen(g); };
   const openGame = useRef((g: LibGame) => onOpenRef.current(g)).current;
   const onBgRef = useRef(onBg); onBgRef.current = onBg;
   const setBg = useRef((uri: string | null) => onBgRef.current(uri)).current;
@@ -313,6 +317,7 @@ export function SearchPanel({ onOpen, onBg, visible }: { onOpen: (g: LibGame) =>
   // a game launched off the Search tab focused the empty field instead of a
   // game (the "broke focus coming back from a game" regression).
   const searchFieldRef = useRef<any>(null);
+  const focusField = () => { if (searchFieldRef.current) _forceGamepadFocus(searchFieldRef.current); };
   useEffect(() => {
     // Panels stay mounted across tab switches (display:none) — refire the
     // focus grab each time the tab becomes the visible one, not just on mount.
@@ -339,10 +344,14 @@ export function SearchPanel({ onOpen, onBg, visible }: { onOpen: (g: LibGame) =>
             on-device; these two were the last phantoms after the tiles got
             focusable={visible}). Remount is cheap — it's one input, and `q`
             lives up here so the text survives. */}
-        {visible ? <V2SearchField ref={searchFieldRef} value={q} onChange={setQ} />
+        {visible ? <V2SearchField ref={searchFieldRef} value={q} onChange={setQ} onButtonDown={downToRecent} />
           : <div style={{ height: '40px' }} />}
       </div>
-      {tooShort ? (
+      {!query && recent.length > 0 ? (
+        // Gone with the tab too: see the field above.
+        visible && <RecentSearches items={recent} onChange={setRecent}
+          onPick={(s) => { setQ(s); focusField(); }} onEmpty={focusField} />
+      ) : tooShort ? (
         <div style={{ padding: '24px', color: V2.fgMuted, fontSize: '13px', textAlign: 'center' }}>
           {t('search.typeAtLeast', { count: MIN_CHARS })}
         </div>
@@ -1248,17 +1257,7 @@ export function StaleLibraryBanner({ status }: { status: any }) {
           {busy ? t('stale.fetching') : t('stale.lastSync')}
         </div>
       </div>
-      <div style={{
-        flexShrink: 0, padding: '5px 14px', borderRadius: V2.radiusPill,
-        fontSize: '12px', fontWeight: 700, whiteSpace: 'nowrap',
-        filter: busy ? 'opacity(0.6)' : undefined,
-        background: focused ? '#fff' : V2.brand, color: focused ? V2.brand : '#fff',
-        border: `1px solid ${focused ? '#fff' : V2.brand}`,
-        transform: focused ? 'scale(1.06)' : 'none',
-        transition: 'background 0.15s, color 0.15s, transform 0.15s',
-      }}>
-        {busy ? t('stale.updating') : t('common.update')}
-      </div>
+      <RowActionPill label={busy ? t('stale.updating') : t('common.update')} active={focused} busy={busy} />
     </Focusable>
   );
 }
@@ -1515,8 +1514,9 @@ export function PairAgainModal({ closeModal }: { closeModal?: () => void }) {
 // stacks the inner pages (game grid, game detail, settings family) on top as
 // internal views, so backing out of any of them re-shows the still-mounted
 // tabs tree instead of rebuilding it (see the LibView comment above).
-// What a focusable says, for recognising it again after its page is rebuilt.
-const rowText = (el: Element) => ((el as HTMLElement).innerText || '').replace(/\s+/g, ' ').trim();
+// What a focusable says (its name, for one that is an icon alone), for
+// recognising it again after its page is rebuilt.
+const rowText = (el: Element) => ((el as HTMLElement).innerText?.trim() || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
 
 export function LibraryRootPage() {
   const [stack, setStack] = useState<LibView[]>([]);
@@ -1567,11 +1567,14 @@ export function LibraryRootPage() {
         if (v === 'game') returnRomId.current = getLibGameHolder()?.rom_id ?? null;
         const host = viewRef.current;
         const cur = _gpFocusEl();
-        savedFocus.current.push({
+        // A game opened over another game's page (started from Steam) takes its
+        // place: the page reads one holder, so two can't be stacked.
+        const onGame = (s: LibView[]) => v === 'game' && s[s.length - 1] === 'game';
+        if (!onGame(stackRef.current)) savedFocus.current.push({
           sig: host && cur && host.contains(cur) && rowText(cur) ? sigOf(cur, host) : null,
           scroll: scroller()?.scrollTop ?? 0,
         });
-        setStack((s) => [...s, v]);
+        setStack((s) => (onGame(s) ? [...s] : [...s, v]));
       },
       () => {
         const { sig: saved, scroll } = savedFocus.current.pop() ?? { sig: null, scroll: 0 };
@@ -1626,6 +1629,11 @@ export function LibraryRootPage() {
     restoreScroll.current = null;
     const el = scroller();
     if (el) el.scrollTop = y;
+    // A row opened while the list was still scrolling may come back just
+    // outside the viewport. Focus it before paint so the browser's scroll
+    // adjustment happens in the same frame. Late rows use the retry below.
+    const row = restoreSig.current && findSig(restoreSig.current);
+    if (row && el?.contains(row) && _gpFocusEl() !== row) _forceGamepadFocus(row);
   }, [stack]);
   const top = stack.length ? stack[stack.length - 1] : null;
   // The interface's language. The route itself stays mounted on a change (its
@@ -1676,7 +1684,7 @@ export function LibraryRootPage() {
         const host = viewRef.current;
         if (!host) return;
         const cur = _gpFocusEl();
-        if (cur && host.contains(cur)) return;
+        if ((cur && host.contains(cur)) || focusIsInDialogOver(host)) return;
         const first = host.querySelector('[tabindex]') as HTMLElement | null;
         if (first) _forceGamepadFocus(first);
       } catch { /* ignore */ }
@@ -1701,6 +1709,9 @@ export function LibraryRootPage() {
           {top === 'stats' && <StatsPage />}
           {top === 'cores' && <CoresPage />}
           {top === 'emulators' && <EmulatorsPage />}
+          {top === 'emusettings' && <EmulatorSettingsPage />}
+          {top === 'emuglobal' && <GlobalEmulatorSettingsPage />}
+          {top === 'emuone' && <OneEmulatorSettingsPage />}
           {top === 'bios' && <BiosPage />}
           {top === 'downloads' && <DownloadsPage />}
           {top === 'platforms' && <PlatformsPage />}

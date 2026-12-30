@@ -7,8 +7,8 @@
 // focus.tsx are wired in here once, so a page composes controls rather than
 // re-deriving what a focusable thing has to do.
 
-import { useState, useEffect, useLayoutEffect, useRef, forwardRef, type Ref, ChangeEvent} from "react";
-import { t } from "./i18n";
+import { createContext, useContext, useState, useEffect, useLayoutEffect, useRef, forwardRef, type Ref, ChangeEvent} from "react";
+import { t, tMsg } from "./i18n";
 import { Focusable, TextField, GamepadButton, ModalRoot, useKeyboardBumpers} from "@ludo/host";
 import { V2, fmtBytes, formatEta, formatSpeed } from "./theme";
 import { V2Focus, V2_FOCUS_STYLE} from "./focus";
@@ -276,12 +276,15 @@ export function PlatformIcon({ slug, fsSlug, size, onTone }: { slug?: string | n
 // `armed` inverts the danger combination — the tinted-background/red-text row
 // becomes a solid red fill with light text, so a half-pressed destructive row
 // reads as live at a glance rather than as another idle menu entry.
-export function UserMenuRow({ icon, label, danger, armed, disabled, onSelect, trailing, okHint }:
+export function UserMenuRow({ icon, label, danger, armed, disabled, readable, onSelect, trailing, okHint }:
   { icon: any; label: any; danger?: boolean; armed?: boolean; disabled?: boolean; onSelect: () => void; trailing?: any;
+    // With `disabled`: nothing to press, but something to read.
+    readable?: boolean;
     // The bottom bar's label for A on this row; "Select" when absent.
     okHint?: string }) {
   const [hot, setHot] = useState(false);
-  const fg = disabled ? V2.fgFaint : (armed ? '#fff' : (danger ? V2.danger : V2.fg));
+  const dim = disabled && !readable;
+  const fg = dim ? V2.fgFaint : (armed ? '#fff' : (danger ? V2.danger : V2.fg));
   const bg = armed
     ? (hot ? '#ff6a6a' : V2.danger)
     : ((hot && !disabled) ? (danger ? 'rgba(255,80,80,0.12)' : V2.surfaceHover) : 'transparent');
@@ -294,9 +297,9 @@ export function UserMenuRow({ icon, label, danger, armed, disabled, onSelect, tr
         display: 'flex', alignItems: 'center', gap: '11px', padding: '9px 12px',
         borderRadius: V2.radiusMd, cursor: disabled ? 'default' : 'pointer',
         background: bg,
-        color: fg, transition: 'background 0.12s ease, color 0.12s ease', opacity: disabled ? 0.55 : 1,
+        color: fg, transition: 'background 0.12s ease, color 0.12s ease', opacity: dim ? 0.55 : 1,
       }}>
-      <div style={{ flexShrink: 0, width: '16px', display: 'flex', justifyContent: 'center', color: disabled ? V2.fgFaint : (armed ? '#fff' : (danger ? V2.danger : V2.fgMuted)) }}>{icon}</div>
+      <div style={{ flexShrink: 0, width: '16px', display: 'flex', justifyContent: 'center', color: dim ? V2.fgFaint : (armed ? '#fff' : (danger ? V2.danger : V2.fgMuted)) }}>{icon}</div>
       <span style={{ fontSize: '13.5px', fontWeight: 500 }}>{label}</span>
       {trailing}
     </Focusable>
@@ -360,7 +363,7 @@ export function DownloadStatusRow({ romId, name, onCancel }: { romId: number; na
   // squeeze the game's name into an ellipsis.
   const sub = extracting
     ? (prog?.message ? [prog.message, prog.detail].filter(Boolean).join(' ') : t('kit.unpackingArchive'))
-    : [prog?.message, bytes, eta ? t('game.timeLeft', { eta }) : ''].filter(Boolean).join('  ·  ');
+    : [prog?.message || t('game.downloading'), prog?.detail, bytes, eta ? t('game.timeLeft', { eta }) : ''].filter(Boolean).join('  ·  ');
   const barColor = V2.brand;
   return (
     <div style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '10px 14px 12px' }}>
@@ -395,6 +398,9 @@ export function CollectionSyncStatusRow({ col, onStop }: { col: any; onStop?: ()
   const pct = typeof col.downloaded_pct === 'number'
     ? Math.max(0, Math.min(100, col.downloaded_pct))
     : (col.total ? Math.max(0, Math.min(100, (col.downloaded || 0) / col.total * 100)) : 0);
+  // What the game in flight is doing, when it isn't just downloading.
+  const step = [col.step && tMsg(col.step_key, col.step_vars, col.step),
+    col.step_detail && tMsg(col.step_detail_key, col.step_detail_vars, col.step_detail)].filter(Boolean).join('  ·  ');
   return (
     <div style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '10px 14px 12px' }}>
       <div style={{ flex: '1 1 auto', minWidth: 0 }}>
@@ -410,6 +416,7 @@ export function CollectionSyncStatusRow({ col, onStop }: { col: any; onStop?: ()
       <div style={{ height: '4px', borderRadius: '2px', background: V2.surface, marginTop: '7px', overflow: 'hidden' }}>
         <div style={{ height: '100%', width: `${pct}%`, background: V2.brand, borderRadius: '2px', transition: 'width 0.3s ease' }} />
       </div>
+      {step && <div style={{ fontSize: '10.5px', color: V2.fgMuted, marginTop: '5px' }}>{step}</div>}
       </div>
       {onStop && <CancelDownloadButton onCancel={onStop} />}
     </div>
@@ -521,14 +528,20 @@ export function useHoldPress(onHold: (() => void) | undefined, onTap: () => void
   };
 }
 
+// A percentage in steps of 25. A screen reader reads a focused control again each
+// time its name changes, so a name can't carry the live number.
+export const spokenPct = (pct: number) => Math.floor(pct / 25) * 25;
+
 // `danger` is a filled-danger pill for the delete-confirm step. Pill radius
 // throughout; controller focus paints a brand ring + slight scale.
-export function GameActionButton({ icon, label, name, onClick, variant = 'surface', accent, disabled, progress, progressColor,
+export function GameActionButton({ icon, label, name, spoken, onClick, variant = 'surface', accent, disabled, progress, progressColor,
   onOptionsButton, optionsHint, focusRef, onFocused, onBlurred, onHold, okHint, collapse, expand, height = 44, startFocused }:
   {
     icon: any; label?: string; onClick: () => void;
     // What an icon-only button does, for screen readers (else okHint is used).
     name?: string;
+    // Said instead of a label that counts up.
+    spoken?: string;
     variant?: 'emphasized' | 'surface' | 'danger'; accent?: 'danger'; disabled?: boolean;
     progress?: number | null; progressColor?: string; onOptionsButton?: () => void; optionsHint?: boolean;
     focusRef?: React.MutableRefObject<any>;
@@ -629,7 +642,7 @@ export function GameActionButton({ icon, label, name, onClick, variant = 'surfac
   const ring = variant === 'danger' ? V2.dangerRing : dangerSurface ? V2.danger : V2.brand;
   const glow = active ? { boxShadow: `0 0 0 2px ${ring}` } : {};
   return (
-    <Focusable noFocusRing ref={focusRef} aria-label={label || name || okHint}
+    <Focusable noFocusRing ref={focusRef} aria-label={spoken || label || name || okHint}
       onActivate={(e: any) => { if (!hold.onActivate(e)) { if (!disabled) onClick(); } }}
       onClick={() => !disabled && onClick()}
       onButtonDown={hold.onButtonDown} onButtonUp={hold.onButtonUp}
@@ -691,7 +704,7 @@ export function GameActionButton({ icon, label, name, onClick, variant = 'surfac
 // Steam DialogInput styling and apply the V2 theme. Wrapped in Focusable for
 // gamepad navigation; onActivate focuses the inner input to trigger keyboard.
 export const V2SearchField = forwardRef(function V2SearchField(
-  { value, onChange }: { value: string; onChange: (v: string) => void },
+  { value, onChange, onButtonDown }: { value: string; onChange: (v: string) => void; onButtonDown?: (e: any) => void },
   fwdRef: Ref<any>,
 ) {
   const wrapperRef = useRef<HTMLDivElement | null>(null);
@@ -704,7 +717,7 @@ export const V2SearchField = forwardRef(function V2SearchField(
         if (typeof fwdRef === 'function') fwdRef(el);
         else if (fwdRef) (fwdRef as any).current = el;
       }}
-      noFocusRing aria-label={t('nav.search')}
+      noFocusRing aria-label={t('nav.search')} onButtonDown={onButtonDown}
       onActivate={() => {
         const input = wrapperRef.current?.querySelector('input');
         if (input) input.focus();
@@ -938,13 +951,35 @@ function rowA11y(right: any, interactive: boolean): any {
   return interactive ? {} : { role: 'group' };
 }
 
-export function V2SettingsRow({ icon, title, subtitle, onClick, right, danger, disabled, bareIcon }:
-  { icon?: any; title: any; subtitle?: any; onClick?: () => void; right?: any; danger?: boolean; disabled?: boolean; bareIcon?: boolean }) {
+// Whether the row around it is highlighted, for what sits at the row's end.
+const RowActive = createContext(false);
+
+// What pressing a row does ("Update", "Fix"), at its end. The row is the
+// button: this only says so, and turns white along with the row's highlight.
+// `active` is for a surface that isn't one of the rows here.
+export function RowActionPill({ label, active, busy }: { label: string; active?: boolean; busy?: boolean }) {
+  const inRow = useContext(RowActive);
+  const on = active ?? inRow;
+  return (
+    <span style={{
+      display: 'inline-block', flexShrink: 0, padding: '5px 14px', borderRadius: V2.radiusPill,
+      fontSize: '12px', fontWeight: 700, whiteSpace: 'nowrap',
+      filter: busy ? 'opacity(0.6)' : undefined,
+      background: on ? '#fff' : V2.brand, color: on ? V2.brand : '#fff',
+      border: `1px solid ${on ? '#fff' : V2.brand}`,
+      transform: on ? 'scale(1.06)' : 'none',
+      transition: 'background 0.15s, color 0.15s, transform 0.15s',
+    }}>{label}</span>
+  );
+}
+
+export function V2SettingsRow({ icon, title, subtitle, spoken, onClick, right, danger, disabled, bareIcon }:
+  { icon?: any; title: any; subtitle?: any; spoken?: string; onClick?: () => void; right?: any; danger?: boolean; disabled?: boolean; bareIcon?: boolean }) {
   const { active, highlightHandlers } = useRowHighlight();
   const interactive = !!onClick && !disabled;
   const accent = danger ? V2.danger : V2.brand;
   return (
-    <Focusable noFocusRing {...rowA11y(right, !!onClick)}
+    <Focusable noFocusRing {...rowA11y(right, !!onClick)} {...(spoken ? { 'aria-label': spoken } : {})}
       onActivate={interactive ? onClick : undefined}
       onClick={interactive ? onClick : undefined}
       {...highlightHandlers}
@@ -970,7 +1005,8 @@ export function V2SettingsRow({ icon, title, subtitle, onClick, right, danger, d
         <div style={{ fontSize: '14px', fontWeight: 600, color: danger ? V2.danger : V2.fg }}>{title}</div>
         {subtitle && <div style={{ fontSize: '12px', color: V2.fgMuted, lineHeight: 1.35 }}>{subtitle}</div>}
       </div>
-      {right != null && <div style={{ flexShrink: 0 }}>{right}</div>}
+      {right != null && <div style={{ flexShrink: 0 }}>
+        <RowActive.Provider value={active && interactive}>{right}</RowActive.Provider></div>}
     </Focusable>
   );
 }
@@ -1118,12 +1154,12 @@ export function V2Segment({ name, options, value, onChange, disabled }:
 // UpdateActionBtn — full-width fixed-height action button whose background
 // fills left→right with the brand color during install (progress lives IN the
 // button, so nothing below it shifts).
-export function UpdateActionBtn({ label, icon, onClick, disabled, primary, progress, busy }:
-  { label: string; icon: any; onClick: () => void; disabled?: boolean; primary?: boolean; progress?: number | null; busy?: boolean }) {
+export function UpdateActionBtn({ label, spoken, icon, onClick, disabled, primary, progress, busy }:
+  { label: string; spoken?: string; icon: any; onClick: () => void; disabled?: boolean; primary?: boolean; progress?: number | null; busy?: boolean }) {
   const [focused, setFocused] = useState(false);
   const filling = progress != null;
   return (
-    <Focusable noFocusRing
+    <Focusable noFocusRing aria-label={spoken || label}
       onActivate={() => !disabled && onClick()}
       onClick={() => !disabled && onClick()}
       onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}
@@ -1264,25 +1300,33 @@ export function Shimmer({ style }: { style?: any }) {
 // The same row, but flat: no card of its own, so several can live inside ONE
 // surface separated by hairlines (see FoldersSection). Highlight is drawn inset
 // instead of as a border, which keeps the card's outline unbroken.
-export function V2CardRow({ icon, title, subtitle, onClick, right, danger, divider, first, last, focusable, autoFocus }:
-  { icon?: any; title: any; subtitle?: any; onClick?: () => void; right?: any;
+export function V2CardRow({ icon, title, subtitle, spoken, onClick, right, danger, disabled, bareIcon, divider, first, last, focusable, autoFocus, focusRef }:
+  { icon?: any; title: any; subtitle?: any; spoken?: string; onClick?: () => void; right?: any;
     danger?: boolean; divider?: boolean; first?: boolean; last?: boolean;
+    // Greyed out, and still reachable: the pad can read what isn't available.
+    disabled?: boolean;
+    // No chip behind the icon, as in V2SettingsRow.
+    bareIcon?: boolean;
     // Takes the pad's focus when the page mounts.
     autoFocus?: boolean;
+    // The row's element, for useAutoFocus.
+    focusRef?: React.MutableRefObject<any>;
     // A read-only row the pad can still land on, so a long list can be
     // scrolled through. Steam drops a Focusable that has no action.
     focusable?: boolean }) {
   const { active, highlightHandlers } = useRowHighlight();
-  const interactive = !!onClick;
-  const reachable = interactive || !!focusable;
+  const interactive = !!onClick && !disabled;
+  const reachable = interactive || !!focusable || !!disabled;
   const accent = danger ? V2.danger : V2.brand;
   // The highlight ring has to follow the CARD's corners, not its own: a row in
   // the middle is square, but the top and bottom rows sit in the card's rounded
   // ends. One pixel less than the card radius, because the card's 1px border
   // sits outside this ring.
   const end = `calc(${V2.radiusCard} - 1px)`;
+  // On what the row holds: a shell takes a dimmed Focusable out of the way.
+  const opacity = disabled ? 0.5 : 1;
   return (
-    <Focusable noFocusRing autoFocus={autoFocus} {...rowA11y(right, interactive)}
+    <Focusable noFocusRing autoFocus={autoFocus} {...rowA11y(right, interactive)} {...(spoken ? { 'aria-label': spoken } : {})} aria-disabled={disabled || undefined} ref={focusRef}
       onActivate={interactive ? onClick : reachable ? () => {} : undefined}
       onClick={interactive ? onClick : undefined}
       {...highlightHandlers}
@@ -1300,17 +1344,18 @@ export function V2CardRow({ icon, title, subtitle, onClick, right, danger, divid
       }}>
       {icon && (
         <div style={{
-          flexShrink: 0, width: '32px', height: '32px', borderRadius: V2.radiusMd,
+          opacity, flexShrink: 0, width: '32px', height: '32px', borderRadius: V2.radiusMd,
           display: 'flex', alignItems: 'center', justifyContent: 'center',
-          background: danger ? 'rgba(255,80,80,0.12)' : V2.bgElevated,
-          color: danger ? V2.danger : V2.brandHover,
+          background: bareIcon ? 'transparent' : danger ? 'rgba(255,80,80,0.12)' : V2.bgElevated,
+          color: danger ? V2.danger : bareIcon ? V2.fg2 : V2.brandHover,
         }}>{icon}</div>
       )}
-      <div style={{ flex: '1 1 auto', minWidth: 0, display: 'flex', flexDirection: 'column', gap: '2px' }}>
+      <div style={{ opacity, flex: '1 1 auto', minWidth: 0, display: 'flex', flexDirection: 'column', gap: '2px' }}>
         <div style={{ fontSize: '14px', fontWeight: 600, color: danger ? V2.danger : V2.fg }}>{title}</div>
         {subtitle && <div style={{ fontSize: '12px', color: V2.fgMuted, lineHeight: 1.35 }}>{subtitle}</div>}
       </div>
-      {right != null && <div style={{ flexShrink: 0 }}>{right}</div>}
+      {right != null && <div style={{ opacity, flexShrink: 0 }}>
+        <RowActive.Provider value={active && interactive}>{right}</RowActive.Provider></div>}
     </Focusable>
   );
 }

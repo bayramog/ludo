@@ -160,7 +160,7 @@ function MissingCoreModal({ gap, onPlay, closeModal }:
     try {
       const r = await downloadCore(core);
       if (!r?.success) {
-        setFailed(r?.message || t('launch.couldNotInstallCore', { core }));
+        setFailed(r?.message ? tMsg(r.message_key, r.message_vars, r.message) : t('launch.couldNotInstallCore', { core }));
         return;
       }
       // Pin it for this platform when it isn't the one we'd have guessed:
@@ -170,6 +170,9 @@ function MissingCoreModal({ gap, onPlay, closeModal }:
         try { await setCoreOverride(gap.platform_slug, core); } catch { /* non-fatal */ }
       }
       setDone(core);
+      if (r.files_missing?.length) {
+        toaster.toast({ title: t('cores.emulatorCore'), body: t('cores.filesMissing', { core, files: r.files_missing.join(', ') }) });
+      }
       // The cores page and the emulator status both cache a core count.
       try { await loadEmulatorStatus(true); } catch { /* non-fatal */ }
     } catch (e) {

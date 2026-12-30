@@ -28,6 +28,7 @@ Asserted:
     the slot number): a changed state alone is pushed, only bytes the server
     lacks go up with their screenshots, and no slot is ever dropped.
 """
+import contextlib
 import sys
 import tempfile
 import threading
@@ -40,7 +41,7 @@ from romm_sync_engine import sync_core  # noqa: E402
 from romm_sync_engine.sync_core import AutoSyncManager  # noqa: E402
 from romm_sync_engine.save_channels import (  # noqa: E402
     Action, ChannelStore, ChannelSync, PushResult, SaveHashes, SaveUnit, SnapshotApi, SnapshotPoint,
-    LocalStates, StatePart, bank_of, build_manifest, decide, merged_bank, pick_channel,
+    LocalStates, StatePart, bank_of, build_manifest, decide, is_older_version, merged_bank, pick_channel,
     rom_file_for_save, snapshot_point, snapshots_supported, state_slot, state_suffix,
     states_dirty,
 )
@@ -395,6 +396,9 @@ class FakeApi:
     def save_content(self, save_id):
         return b'server bytes'
 
+    def channel_history(self, channel_id):
+        return None
+
 
 def _snap(sid, h, chan='c1', device='Odin'):
     return {'id': sid, 'save': {'id': sid * 10, 'content_hash': h, 'identity_hash': h},
@@ -432,6 +436,12 @@ def test_channel_sync():
         out = ChannelSync(api, store).sync(7, SaveHashes('m3', 'm3'), unit,
                                            choose=lambda cur: seen.append(cur['device']['name']) or 'server')
         check('chooser sees the other device', seen, ['Odin'])
+        known = []
+        for st, held in ((store, 'held'), (ChannelStore(Path(tempfile.mkdtemp()) / 's.json'), 'none')):
+            ChannelSync(FakeApi([{'id': 'c1', 'label': 'default', 'current': _snap(9, 'theirs')}]), st).sync(
+                7, SaveHashes('m4', 'm4'), unit,
+                choose=lambda cur: known.append((held, cur['untracked'])) or 'skip')
+        check('chooser is told when nothing says who changed', known, [('held', False), ('none', True)])
         check('keep server downloads with backup', (out.kind, out.backup, out.snapshot['id']),
               ('download', True, 4))
         check('nothing held before the write', store.get(7).held_snapshot_id, 3)
@@ -453,6 +463,87 @@ def test_channel_sync():
         check('lost race, no chooser', (out.kind, store.get(7).held_snapshot_id), ('conflict', 7))
 
         check('offline', ChannelSync(FakeApi(None), store).sync(7, mine, unit).kind, 'offline')
+
+
+def test_older_version():
+    current = {'id': 9, 'channel_id': 'c1', 'created_at': '2026-12-28T13:59:39+00:00',
+               'save': {'content_hash': 'new'}}
+    old = {'content_hash': 'old', 'channel_id': 'c1', 'created_at': '2026-08-30T15:55:13+00:00',
+           'updated_at': '2026-08-30T15:55:13'}
+    ask = lambda saves, snaps=(), h='old', cur=current: is_older_version(  # noqa: E731
+        saves, [current, *snaps], h, cur)
+    check('held before the current', ask([old]), True)
+    check('from before channels', ask([{**old, 'channel_id': None}]), True)
+    check('never seen', ask([old], h='other'), False)
+    check('of another channel', ask([{**old, 'channel_id': 'c2'}]), False)
+    check('uploaded since', ask([{**old, 'created_at': '2026-12-29T00:00:00+00:00'}]), False)
+    check('rewritten since', ask([{**old, 'updated_at': '2026-12-29T00:00:00+00:00'}]), False)
+    check('undated', ask([{'content_hash': 'old', 'channel_id': 'c1'}]), False)
+    check('unreadable date', ask([{**old, 'updated_at': 'soon'}]), False)
+    check('lost a race', ask([old], [{'kind': 'branch', 'save': {'content_hash': 'old'}}]), False)
+    check('no save in the current', ask([old], cur={**current, 'save': None}), False)
+
+    class Session:
+        def __init__(self, *pages):
+            self.pages, self.asked = list(pages), []
+
+        def get(self, url, params, timeout):
+            self.asked.append(dict(params).get('cursor'))
+            got = self.pages.pop(0)
+            return type('R', (), {'status_code': got if isinstance(got, int) else 200,
+                                  'text': '', 'json': lambda self: got})()
+
+    def history(*pages):
+        session = Session(*pages)
+        client = type('C', (), {'session': session, 'base_url': 'http://x'})()
+        return SnapshotApi(client).channel_history('c1'), session.asked
+    full = [{'id': i} for i in range(200, 100, -1)]
+    check('history in pages', history(full, [{'id': 5}]), (full + [{'id': 5}], [None, 101]))
+    check('half a history is none', history(full, 500)[0], None)
+
+
+def _untracked(tmp, old=True, states=None, answer=None, history=True):
+    """A plain save nothing is held for, older than RomM's current or not.
+    What the sync did, and whether it asked."""
+    srm = tmp / 'Test Game (USA).srm'
+    srm.write_bytes(b'local')
+    api = FakeApi([{'id': 'c1', 'label': 'default', 'current': _snap(4, 'theirs')}])
+    api.channel_history = lambda channel: [_snap(4, 'theirs')] if history else None
+    m = AutoSyncManager.__new__(AutoSyncManager)
+    m.parent_window = None
+    m.romm_client = type('C', (), {'get_save_history': lambda self, rom_id: ([
+        {'content_hash': 'local' if old else 'x', 'channel_id': 'c1',
+         'created_at': '2026-10-01T10:00:00+00:00'}], [])})()
+    m.get_games = lambda: [{'rom_id': 1, 'romm_data': {
+        'files': [{'id': 50, 'file_name': 'Test Game (USA).sfc'}]}}]
+    m._channel_sync = lambda device_id: ChannelSync(api, ChannelStore(tmp / 's.json'))
+    m._channel_states = lambda game, emulator: states
+    m._upload_rejected_unchanged = lambda p: False
+    m._record_synced = lambda p: False
+    m._activity_upload = lambda *a: contextlib.nullcontext()
+    m.log = lambda *a, **k: None
+    if answer:
+        m._conflicts()['answers'][m._conflict_id(1, srm)] = (answer, time.time())
+        api.pushes = [PushResult('written', snapshot=_snap(5, 'local'))]
+    summary = {'uploaded': 0, 'downloaded': 0, 'conflicts': [], 'no_op': 0, 'errors': 0,
+               '_per_game': {1: {'up': 0, 'down': 0}}}
+    m._run_channel_save_sync([{
+        'rom_id': 1, 'slot': 'autosave', 'emulator': 'snes9x', 'content_hash': 'local',
+        '_path': str(srm), '_channel_ok': True}], 'dev-1', summary)
+    done = [k for k in ('uploaded', 'downloaded', 'errors') if summary[k]]
+    return done, len(m.pending_conflicts()), srm.read_bytes(), len(list(tmp.glob('*.local-*')))
+
+
+def test_out_of_date_save():
+    def run(**kw):
+        with tempfile.TemporaryDirectory() as d:
+            return _untracked(Path(d), **kw)
+    asked = ([], 1, b'local', 0)
+    check('older version: updated, kept, not asked', run(), (['downloaded'], 0, b'server bytes', 1))
+    check('unknown save: asked', run(old=False), asked)
+    check('history unreadable: asked', run(history=False), asked)
+    check('a state RomM lacks: asked', run(states=LocalStates('snes9x', [_state('auto', 'mine')])), asked)
+    check("the user's answer still wins", run(answer='local'), (['uploaded'], 0, b'local', 0))
 
 
 def test_session_routing():
@@ -716,6 +807,10 @@ def test_launch_and_background():
         op = {'rom_id': 1, 'server_updated_at': '2020-01-01T00:00:00+00:00'}
 
         m._sync_trigger = 'save changed'
+        m.game_running = True
+        m._resolve_save_conflict(op, str(a))
+        check('during a game: parked without a word', (len(m.pending_conflicts()), toasts), (1, []))
+        m.game_running = False
         m._resolve_save_conflict(op, str(a))
         m._resolve_save_conflict(op, str(a))
         check('background: toasted once', toasts, ['Game A'])
@@ -731,6 +826,11 @@ def test_launch_and_background():
         m._sync_trigger = 'RetroArch closed'
         m._resolve_save_conflict(op, str(a))
         check('game close: popped up', m.pending_conflicts()[0]['prompt'], True)
+        for emulator in ('Cemu', 'PCSX2', 'RPCS3', 'shadPS4'):
+            m._conflicts()['prompt'].clear()
+            m._sync_trigger = f'{emulator} closed'
+            m._resolve_save_conflict(op, str(a))
+            check(f'{emulator} close too', m.pending_conflicts()[0]['prompt'], True)
         m._sync_trigger = 'reconnect'
         m._resolve_save_conflict(op, str(a))
         check('still popped up after a background re-find',
@@ -831,6 +931,8 @@ def main():
     test_channel_sync()
     test_states()
     test_state_parts()
+    test_older_version()
+    test_out_of_date_save()
     test_session_routing()
     test_first_download_is_held()
     test_indicator_and_rejects()

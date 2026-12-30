@@ -17,8 +17,9 @@ const { spawn } = require("child_process");
 const net = require("net");
 const path = require("path");
 const fs = require("fs");
-const { listNativePads } = require("./native-pads.cjs");
+const { listNativePads, findNativePads } = require("./native-pads.cjs");
 const { startNativeInput } = require("./native-input.cjs");
+const { InGameWindow } = require("./ingame.cjs");
 const { backendEnv } = require("./backend-env.cjs");
 
 // Never use an inherited Linux launcher path for a Windows shortcut or restart.
@@ -395,6 +396,9 @@ function warnIfSoftwareRendering() {
   }, 3000);
 }
 
+// The in-game menu's side of the window (ingame.cjs); Linux only.
+let ingame = null;
+
 function createWindow(url, fullscreen) {
   win = new BrowserWindow({
     width: 1280,
@@ -460,13 +464,35 @@ function createWindow(url, fullscreen) {
   // guess, so a failure here must not take the whole window down with it.
   let padPython = null;
   try { padPython = pythonExe(); } catch { /* fall back to the guesses */ }
+  if (process.platform === "linux") {
+    ingame = new InGameWindow({
+      getWin: () => win,
+      python: padPython,
+      listPads: findNativePads,
+      emit: {
+        button(id, down, node) { sendPadEvent(win, "button", { id, down, node }); },
+        direction(dir, node) { sendPadEvent(win, "direction", { dir, node }); },
+        gone(node) { sendPadEvent(win, "gone", { node }); },
+      },
+      send: (channel, what) => {
+        if (win && !win.isDestroyed()) win.webContents.send(channel, what);
+      },
+    });
+  }
   stopNativeInput = startNativeInput({
-    button(id, down, node, pad) { sendPadEvent(win, "button", { id, down, node, pad }); },
+    button(id, down, node, pad) {
+      ingame?.combo.button(id, down, node);
+      sendPadEvent(win, "button", { id, down, node, pad });
+    },
     direction(dir, node, pad) { sendPadEvent(win, "direction", { dir, node, pad }); },
-    gone(node, pad) { sendPadEvent(win, "gone", { node, pad }); },
+    gone(node, pad) {
+      ingame?.combo.gone(node);
+      sendPadEvent(win, "gone", { node, pad });
+    },
   }, padPython);
   win.on("closed", () => {
     win = null;
+    if (ingame) { ingame.stop(); ingame = null; }
     if (stopNativeInput) { stopNativeInput(); stopNativeInput = null; }
   });
   win.loadURL(url);
@@ -677,6 +703,14 @@ if (!app.requestSingleInstanceLock()) {
     }
   });
 
+  // The in-game menu: in front of the game, back behind it, game over.
+  // A moment later, so the menu is mounted by then; the page can't wait itself,
+  // its timers crawl while it's hidden.
+  ipcMain.on("romm:ingame-show", (_e, port) => { setTimeout(() => ingame?.show(port), 50); });
+  ipcMain.on("romm:ingame-hide", () => ingame?.hide());
+  ipcMain.on("romm:ingame-buttons", (_e, names) => ingame?.combo.choose(names));
+  ipcMain.on("romm:ingame-back", () => ingame?.back());
+
   // Physically-attached gamepads, which the renderer can't discover itself
   // (Chromium hides pads until one is pressed). Synchronous: it's a handful of
   // small sysfs reads and the renderer needs it during startup. Returns null on
@@ -717,7 +751,11 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.on("second-instance", (_e, argv) => {
-    if (win) { if (win.isMinimized()) win.restore(); win.focus(); }
+    if (win) {
+      if (win.isMinimized()) win.restore();
+      if (!win.isVisible()) win.show();
+      win.focus();
+    }
     const id = launchArg(argv);
     if (id) {
       if (win) win.webContents.send("romm:launch", id);

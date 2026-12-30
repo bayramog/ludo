@@ -26,12 +26,19 @@ class HostProfile:
                    they want ('-decky.zip' vs '-x86_64.AppImage').
     download_dir:  writable directory for downloaded update artifacts.
     name:          human-readable host, for logs.
+    in_steam:      the shell runs inside Steam, so the language set there is
+                   the one its user reads.
+    ingame_menu:   the shell can show the in-game menu over a running game:
+                   by coming in front of it on a desktop, or in Gaming Mode
+                   for one inside Steam (in_steam).
     """
 
     version: str
     asset_suffix: str
     download_dir: Path
     name: str = "unknown"
+    in_steam: bool = False
+    ingame_menu: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, "version", str(self.version).lstrip("vV"))

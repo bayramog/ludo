@@ -5,6 +5,7 @@
  * Deliberately free of React and of the widget kit, so it can be exercised on
  * its own with nothing but a stub `window` — see tests/host-shell.test.mjs.
  */
+import { padInUse } from "./gamepad";
 import { launcher } from "./launcher";
 import { focus } from "./focus";
 import { subscribeEvents } from "./rpc";
@@ -12,6 +13,7 @@ import type {
   HostApp,
   HostCapabilities,
   HostEvents,
+  HostInGame,
   HostKeyboard,
   HostShell,
   LaunchSpec,
@@ -32,6 +34,7 @@ type DesktopBridge = {
   restart?: () => void;
   reloadBackend?: () => void;
   launchSpec?: () => LaunchSpec | null;
+  ingame?: HostInGame;
 };
 
 function bridge(): DesktopBridge | undefined {
@@ -122,6 +125,13 @@ export const host: HostShell = {
   launcher,
   focus,
   events,
+  get ingame() {
+    const menu = bridge()?.ingame;
+    return menu && { ...menu, capture: (cb: (held: string[]) => void) => menu.capture?.((held) => {
+      if (held.length) padInUse();
+      cb(held);
+    }) ?? (() => {}) };
+  },
   // One window, one document — the UI renders straight into it.
   uiDocument: () => document,
 };

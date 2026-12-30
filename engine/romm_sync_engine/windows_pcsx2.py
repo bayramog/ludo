@@ -6,8 +6,9 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
+import time
 
-from . import (emulator_build, pcsx2_standalone as pcsx2, ps2_memcard, switch_emulators,
+from . import (emulator_build, folder_saves, pcsx2_standalone as pcsx2, ps2_memcard, switch_emulators,
                windows_emulators, windows_retrobat)
 
 
@@ -369,7 +370,7 @@ def replace_card(manager, target, populate, suffix='.backup', *, expected=None):
                 with tempfile.NamedTemporaryFile(dir=target.parent, prefix='.ludo-',
                                                  suffix=suffix, delete=False) as f:
                     backup = Path(f.name)
-                shutil.copy2(target, backup)
+                shutil.copyfile(target, backup)
                 shutil.copyfile(backup, staged)
             populate(staged)
             incoming = private_image(staged)
@@ -385,7 +386,13 @@ def replace_card(manager, target, populate, suffix='.backup', *, expected=None):
             raise
         if backup is not None:
             try:
-                os.replace(backup, str(target) + suffix)
+                dest = target.with_name(target.name + suffix)
+                if suffix == '.local':
+                    dest = folder_saves.backup_path(target.parent, target.name + '.local')
+                elif suffix == '.backup' and dest.is_file() and time.time() - dest.stat().st_mtime < 1:
+                    # Windows can refuse the swap. Keep the rolling backup intact until it succeeds.
+                    shutil.copyfile(dest, folder_saves.backup_path(target.parent, target.name + '.local'))
+                os.replace(backup, dest)
             except OSError as exc:
                 manager.log(f'PS2 card restored. Local backup kept at {backup}: {exc}')
 

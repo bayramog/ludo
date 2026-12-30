@@ -25,12 +25,13 @@ layout leaves the file exactly as it was.
 """
 
 import logging
+import os
 import re
 import shutil
 from pathlib import Path
 
 from . import switch_emulators
-from .emulator_saves import eden_data_dirs, eden_is_running
+from .emulator_saves import EDEN_DATA_DIRS, eden_data_dirs, eden_is_running
 
 log = logging.getLogger(__name__)
 
@@ -43,6 +44,14 @@ EDEN_CONFIG_DIRS = (
 
 _SECTION = '[UI]'
 _ARRAY = 'Paths\\external_content_dirs'
+
+
+def config_dir_for(executable):
+    """The settings folder the Eden at ``executable`` uses, existing or not."""
+    if str(executable or '').startswith('flatpak:'):
+        return Path(EDEN_CONFIG_DIRS[0]).expanduser()
+    xdg = os.environ.get('XDG_CONFIG_HOME')
+    return Path(xdg) / 'eden' if xdg else Path(EDEN_CONFIG_DIRS[1]).expanduser()
 
 
 def config_path(extra_config_dir=None):
@@ -596,6 +605,25 @@ def current_user(data_dir):
         return listed[index] if 0 <= index < len(listed) else None
     except (OSError, ValueError):
         return None
+
+
+def nand_root(data_dir):
+    """The NAND of the Eden whose data folder is ``data_dir``: the one its
+    settings name, else its own. Setups that came from another emulator share
+    that one's, and Eden reads its firmware there."""
+    data_dir = Path(data_dir)
+    if switch_emulators.IS_WINDOWS:
+        return nand_dir(data_dir)
+    default = data_dir / 'nand'
+    flatpak = data_dir == Path(EDEN_DATA_DIRS[0]).expanduser()
+    config = config_dir_for('flatpak:' if flatpak else '')
+    if _setting('[Data%20Storage]', 'nand_directory\\default', config) == 'true':
+        return default
+    configured = _setting('[Data%20Storage]', 'nand_directory', config)
+    # A folder that is gone, Eden doesn't use either.
+    if configured and Path(configured).expanduser().is_dir():
+        return Path(configured).expanduser()
+    return default
 
 
 def mod_load_root(extra_config_dir=None):

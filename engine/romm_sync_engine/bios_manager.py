@@ -12,7 +12,7 @@ import logging
 import threading
 import time
 
-from . import emulator_saves
+from . import bios_sync, emulator_saves
 
 # ─── Platforms whose firmware belongs in a subfolder of the system dir ───────
 # Most cores read the system directory flat, but a few insist on their own
@@ -51,6 +51,30 @@ FLYCAST_ARCADE_NAMES = {
     'Sega - Naomi GD-ROM': ('sega naomi gd-rom', 'naomi gd-rom', 'naomigd'),
     'Atomiswave': ('atomiswave', 'sammy atomiswave'),
 }
+
+# What some cores keep in the system folder besides firmware: installed games,
+# the console's drives, saves and caches. Tens of thousands of files, no BIOS.
+_CORE_DATA = {
+    'rpcs3': {'dev_hdd0', 'dev_hdd1', 'dev_flash', 'cache', 'captures'},
+    'shadPS4': {'cache', 'captures', 'download', 'game_data', 'home', 'log',
+                'screenshots', 'shader', 'temp'},
+    'vita3k': {'ux0', 'cache'},
+}
+
+
+def system_entries(system_dir):
+    """(path, is a folder) of everything in the system folder, a folder's own
+    entries before those of its subfolders. The core data above is named, but
+    not looked into."""
+    root = str(system_dir)
+    for folder, dirs, names in os.walk(root):
+        for name in names:
+            yield os.path.join(folder, name), False
+        for name in dirs:
+            yield os.path.join(folder, name), True
+        if os.path.dirname(folder) == root:
+            skip = _CORE_DATA.get(os.path.basename(folder), ())
+            dirs[:] = [d for d in dirs if d not in skip]
 
 
 class BiosManager:
@@ -311,8 +335,9 @@ class BiosManager:
             # cost a third of a second on a full RetroDECK bios folder, paid on
             # every backend start.
             root = str(self.system_dir)
-            for file_path in self.system_dir.rglob('*'):
-                path = str(file_path)
+            for path, is_dir in system_entries(root):
+                if is_dir:
+                    continue
                 try:
                     st = os.stat(path)
                 except OSError:
@@ -343,6 +368,18 @@ class BiosManager:
         except Exception as e:
             self.log(f"Error scanning BIOS directory: {e}")
     
+    def bios_folder(self, platform_name):
+        """Where this platform's firmware files go; it may not exist yet."""
+        subdir = BIOS_SUBDIR_BY_PLATFORM.get(
+            self.normalize_platform_name(platform_name) or '')
+        return Path(self.system_dir) / subdir if subdir else Path(self.system_dir)
+
+    def sync(self):
+        """The BiosSync of the connected server, or None without a BIOS folder."""
+        if not self.romm_client or not self.ensure_system_directory():
+            return None
+        return bios_sync.BiosSync(self, self.romm_client.base_url)
+
     def bios_target_path(self, platform_name, bios_filename):
         """Where a firmware file for this platform must be written.
 
@@ -350,9 +387,7 @@ class BiosManager:
         system directory itself. Creates the folder — a subfolder that does not
         exist yet is the normal case on a fresh RetroArch install.
         """
-        subdir = BIOS_SUBDIR_BY_PLATFORM.get(
-            self.normalize_platform_name(platform_name) or '')
-        target_dir = self.system_dir / subdir if subdir else self.system_dir
+        target_dir = self.bios_folder(platform_name)
         try:
             target_dir.mkdir(parents=True, exist_ok=True)
         except Exception as e:
@@ -424,6 +459,12 @@ class BiosManager:
         with self._platforms_lock:
             self._platforms_cache = None
             self._platforms_cache_at = 0.0
+
+    def remember_platforms(self, platforms):
+        """Use a platform list someone else has just got from the server."""
+        with self._platforms_lock:
+            self._platforms_cache = platforms
+            self._platforms_cache_at = time.time()
 
     def get_server_firmware_for_platform(self, platform_name):
         """Query RomM server for available firmware files for a platform
@@ -601,14 +642,38 @@ class BiosManager:
 
         return status
     
-    def download_bios_from_romm(self, platform_name, bios_filename):
-        """Download a specific BIOS file from RomM's firmware API"""
+    def _slug_of(self, firmware):
+        """The server's platform a firmware record is from. '' for the Switch,
+        whose files go elsewhere (sync_switch_firmware)."""
+        slug = next((str(p.get('slug') or '').lower() for p in self._fetch_platforms() or []
+                     if any(f.get('id') == firmware.get('id') for f in p.get('firmware') or [])), '')
+        return '' if slug == 'switch' else slug
+
+    def _take_renamed(self, sync, slug, firmware):
+        """Was the file here, under the name RomM had for it before? It gets the
+        new one: left beside a second copy, the old name is still found by a
+        core that takes every file of its folder."""
+        try:
+            return bool(slug) and sync.rename(
+                bios_sync.server_files(self._fetch_platforms() or []), slug,
+                firmware.get('file_name'))
+        except (OSError, ValueError) as e:
+            logging.warning(f"[BIOS-SYNC] {firmware.get('file_name')}: {e}")
+            return False
+
+    def download_bios_from_romm(self, platform_name, bios_filename, to=None):
+        """Download a specific BIOS file from RomM's firmware API, to where the
+        platform's go unless told where"""
         if not self.romm_client or not self.romm_client.authenticated:
             self.log("❌ Not connected to RomM")
             return False
 
         if not self.ensure_system_directory():
             self.log("❌ No system directory found")
+            return False
+
+        if not bios_sync.is_name(bios_filename):
+            self.log(f"❌ Not a file name: {bios_filename!r}")
             return False
 
         try:
@@ -635,6 +700,10 @@ class BiosManager:
                 firmware_id = firmware.get('id')
                 logging.debug(f"[BIOS] Found BIOS: {bios_filename} (ID: {firmware_id})")
 
+                sync, slug = self.sync(), self._slug_of(firmware)
+                if to is None and self._take_renamed(sync, slug, firmware):
+                    return True
+
                 # Construct the download URL using the firmware ID and filename
                 download_url = f'/api/firmware/{firmware_id}/content/{bios_filename}'
 
@@ -645,7 +714,7 @@ class BiosManager:
                 )
 
                 if file_response.status_code == 200:
-                    download_path = self.bios_target_path(
+                    download_path = Path(to) if to else self.bios_target_path(
                         platform_name, bios_filename)
 
                     # Under its own name only once it is whole: the PS3
@@ -653,14 +722,32 @@ class BiosManager:
                     partial = download_path.with_name(
                         f'.{download_path.name}.{threading.get_ident()}.part')
                     try:
+                        digest = hashlib.md5()
                         with open(partial, 'wb') as f:
                             for chunk in file_response.iter_content(chunk_size=1 << 16):
                                 f.write(chunk)
+                                digest.update(chunk)
+                            f.flush()
+                            os.fsync(f.fileno())
+                        # Cut short, or a proxy's page in its place, it would be
+                        # taken for good and the one before it removed.
+                        size = firmware.get('file_size_bytes')
+                        md5 = (firmware.get('md5_hash') or '').lower()
+                        if (size and partial.stat().st_size != size
+                                or md5 and digest.hexdigest() != md5):
+                            self.log(f"❌ {bios_filename} is not the file RomM describes")
+                            return False
                         os.replace(partial, download_path)
                     finally:
                         partial.unlink(missing_ok=True)
 
                     logging.debug(f"[BIOS] Downloaded {bios_filename}")
+                    if slug:
+                        try:
+                            sync.downloaded(slug, bios_filename, firmware.get('md5_hash'),
+                                            download_path)
+                        except (OSError, ValueError) as e:
+                            logging.warning(f"[BIOS-SYNC] {bios_filename} not written down: {e}")
                     return True
 
                 logging.warning(f"[BIOS] Download failed with status code: {file_response.status_code}")

@@ -9,10 +9,12 @@ directory, the previous save is backed up before it is replaced, and a failed
 restore leaves the original save exactly where it was.
 """
 
+import os
 import sys
 import tempfile
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -32,11 +34,34 @@ def check(name, got, want):
 
 
 def make_eden(root, files):
-    save = root / '.local/share/eden/nand/user/save/0000000000000000' / REAL_USER / MK8D
+    data = root / '.local/share/eden'
+    user = REAL_USER
+    if E.switch_emulators.IS_WINDOWS:
+        from romm_sync_engine import eden_users
+        data.mkdir(parents=True)
+        eden_users.create_default(data)
+        user = eden_users.users(data)[0]['save_dir']
+    save = data / 'nand/user/save/0000000000000000' / user / MK8D
     save.mkdir(parents=True)
     for name, body in files.items():
         (save / name).write_bytes(body)
     return save
+
+
+def restore(archive, title, *, extra_data_dir, **kwargs):
+    if not E.switch_emulators.IS_WINDOWS:
+        return E.unpack_save(archive, title, extra_data_dir=extra_data_dir, **kwargs)
+
+    # The selected installation and the account must match, even in a test.
+    from romm_sync_engine import profiles
+    roaming = extra_data_dir.parent
+    exe = roaming / 'eden.exe'
+    exe.touch()
+    with (patch.dict(os.environ, APPDATA=str(roaming)),
+          patch.object(E.switch_emulators, 'executable', return_value=str(exe)),
+          patch.object(E.switch_emulators, 'setting', return_value=''),
+          patch.object(profiles, 'profiles_in_use', return_value=False)):
+        return E.unpack_save(archive, title, extra_data_dir=extra_data_dir, **kwargs)
 
 
 def make_zip(path, members):
@@ -62,8 +87,16 @@ def main():
         # running Eden, which would make the result depend on the machine.
         E.eden_is_running = lambda: False
 
-        result = E.unpack_save(archive, MK8D, extra_data_dir=data,
-                               backup_dir=backups)
+        # Two restores in the same second must each keep what they replaced.
+        with patch.object(E.time, 'time', return_value=1700000000):
+            result = restore(archive, MK8D, extra_data_dir=data,
+                                   backup_dir=backups)
+            second = restore(archive, MK8D, extra_data_dir=data,
+                                   backup_dir=backups)
+        check('distinct backups in one second', result['backup'] != second['backup'], True)
+        with zipfile.ZipFile(second['backup']) as z:
+            check('second backup keeps the first restore',
+                  z.read(f'{MK8D}/sg00.dat'), b'NEW')
         check('restored into the discovered save dir', result['path'], save)
         check('file count', result['files'], 2)
         check('contents replaced', (save / 'sg00.dat').read_bytes(), b'NEW')
@@ -87,7 +120,7 @@ def main():
         nested = make_zip(d / 'nested.zip',
                           {f'{MK8D}/sg00.dat': b'PHONE',
                            f'{MK8D}/userdata.dat': b'PHONE'})
-        result = E.unpack_save(nested, MK8D, extra_data_dir=ndata1)
+        result = restore(nested, MK8D, extra_data_dir=ndata1)
         check('a save nested under its title ID is flattened',
               (nsave1 / 'sg00.dat').read_bytes(), b'PHONE')
         check('and the title directory is not recreated inside itself',
@@ -101,7 +134,7 @@ def main():
         ndata2 = nroot2 / '.local/share/eden'
         nsave2 = make_eden(nroot2, {'sg00.dat': b'OLD'})
         other = make_zip(d / 'other.zip', {'0100000000001000/sg00.dat': b'X'})
-        E.unpack_save(other, MK8D, extra_data_dir=ndata2)
+        restore(other, MK8D, extra_data_dir=ndata2)
         check('a different title’s directory is preserved, not flattened',
               (nsave2 / '0100000000001000' / 'sg00.dat').read_bytes(), b'X')
 
@@ -110,7 +143,7 @@ def main():
         nsave3 = make_eden(nroot3, {'sg00.dat': b'OLD'})
         mixed = make_zip(d / 'mixed.zip',
                          {f'{MK8D}/sg00.dat': b'A', 'loose.dat': b'B'})
-        E.unpack_save(mixed, MK8D, extra_data_dir=ndata3)
+        restore(mixed, MK8D, extra_data_dir=ndata3)
         check('a mixed archive keeps its own shape',
               (nsave3 / MK8D / 'sg00.dat').read_bytes(), b'A')
 
@@ -124,7 +157,7 @@ def main():
         evil = make_zip(d / 'evil.zip',
                         {'sg00.dat': b'NEW',
                          '../../../../../keys/prod.keys': b'OVERWRITTEN'})
-        E.unpack_save(evil, MK8D, extra_data_dir=data2)
+        restore(evil, MK8D, extra_data_dir=data2)
         check('prod.keys untouched', (keys / 'prod.keys').read_bytes(), b'SECRET')
         check('the legitimate member still landed',
               (save2 / 'sg00.dat').read_bytes(), b'NEW')
@@ -135,7 +168,7 @@ def main():
         save3 = make_eden(root3, {'sg00.dat': b'KEEP'})
         empty = make_zip(d / 'empty.zip', {})
         try:
-            E.unpack_save(empty, MK8D, extra_data_dir=data3)
+            restore(empty, MK8D, extra_data_dir=data3)
             check('empty archive rejected', 'no exception', 'ValueError')
         except ValueError:
             check('empty archive rejected', 'ValueError', 'ValueError')
@@ -147,7 +180,7 @@ def main():
             # A tree with no profile yet: which user it belongs to is unknown.
             bare = d / 'no-profile/.local/share/eden'
             (bare / 'nand/user/save').mkdir(parents=True)
-            E.unpack_save(archive, '0100AAAABBBB1000', extra_data_dir=bare)
+            restore(archive, '0100AAAABBBB1000', extra_data_dir=bare)
             check('unknown title refused', 'no exception', 'FileNotFoundError')
         except FileNotFoundError:
             check('unknown title refused', 'FileNotFoundError', 'FileNotFoundError')
@@ -155,7 +188,7 @@ def main():
         # --- Eden running blocks the restore ---------------------------
         E.eden_is_running = lambda: True
         try:
-            E.unpack_save(archive, MK8D, extra_data_dir=data3)
+            restore(archive, MK8D, extra_data_dir=data3)
             check('running Eden blocks restore', 'no exception', 'RuntimeError')
         except RuntimeError:
             check('running Eden blocks restore', 'RuntimeError', 'RuntimeError')
@@ -163,7 +196,7 @@ def main():
         # --- round trip ------------------------------------------------
         E.eden_is_running = lambda: False
         packed = E.pack_save(save, d / 'rt.zip')
-        again = E.unpack_save(packed, MK8D, extra_data_dir=data)
+        again = restore(packed, MK8D, extra_data_dir=data)
         check('round trip preserves content',
               (again['path'] / 'sg00.dat').read_bytes(), b'NEW')
         check('repack after restore is byte-identical',

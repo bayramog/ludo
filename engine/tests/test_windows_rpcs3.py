@@ -371,6 +371,35 @@ class WindowsRPCS3(unittest.TestCase):
         self.assertFalse((self.home / '00000001/exdata').exists())
         self.assertEqual(self.local.read_bytes(), b'here')
 
+    def test_extra_licence_follows_the_selected_user_on_install_and_remove(self):
+        pkg = ps3_packages.Package(write(self.root / 'Unlock.pkg', b'package'), '',
+                                   'UP0001-' + GAME + '_00-KEY', GAME, 'licence', '', '', 7,
+                                   False, folder=ps3_packages.EXDATA)
+        name = 'UP0001-' + GAME + '_00-DLC.rap'
+        other = write(self.home / '00000001/exdata' / name, b'other')
+        mine = self.home / USER / 'exdata' / name
+
+        def run(cmd, **options):
+            work = Path(cmd[0]).parent
+            write(work / 'log/RPCS3.log', 'Successfully installed C:/in/000.pkg')
+            write(work / 'dev_hdd0/home/00000001/exdata' / name, b'mine')
+
+        def install(packages):
+            ps3_install.install(self.exe, self.drive, GAME, packages, self.root / 'records',
+                                only_extras=True, run=run, selected=lambda: rpc.target(self.ra),
+                                running=self.ra.ps3_running)
+
+        install([pkg])
+        self.assertEqual(mine.read_bytes(), b'mine')
+        self.assertEqual(other.read_bytes(), b'other')
+        write(self.ini, '[Users]\nactive_user=00000001')
+        with self.assertRaises(ps3_packages.PackageError):
+            install([])
+        write(self.ini, '[Users]\nactive_user=' + USER)
+        install([])
+        self.assertFalse(mine.exists())
+        self.assertEqual(other.read_bytes(), b'other')
+
     def test_package_title_and_late_user_change(self):
         with self.assertRaises(ps3_packages.PackageError):
             self.package(OTHER)

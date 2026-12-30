@@ -49,6 +49,7 @@ class Server:
 
     def __init__(self):
         self.current, self.saves, self.n = None, {}, 0
+        self.history, self.history_asked = [], 0
         self.op, self.legacy, self.manifests = None, None, []
         self.client = self
         self.authenticated = True
@@ -66,10 +67,20 @@ class Server:
         self.n += 1
         self.saves[self.n] = data
         self.current = {'id': self.n, 'channel': {'id': 'c1', 'label': 'default'},
-                        'created_at': '2026-12-01T10:00:00+00:00', 'device': {'name': 'Odin'},
+                        'kind': 'channel', 'device': {'name': 'Odin'},
+                        'created_at': f'2026-12-01T10:{self.n:02}:00+00:00',
                         'save': {'id': self.n, 'identity_hash': ihash,
                                  'content_hash': chash or hashlib.md5(data).hexdigest()}}
+        self.history.insert(0, self.current)
         return self.current
+
+    def channel_history(self, channel_id):
+        self.history_asked += 1
+        return self.history
+
+    def get_save_history(self, rom_id):
+        return [{**s['save'], 'channel_id': s['channel']['id'], 'created_at': s['created_at'],
+                 'updated_at': s['created_at']} for s in self.history], []
 
     def push(self, manifest, save=None, **kw):
         self.manifests.append(manifest)
@@ -99,6 +110,9 @@ class Server:
     def download_save_by_id(self, save_id, kind, target, **k):
         self.legacy_downloads += 1
         Path(target).write_bytes(self.legacy)
+        return True
+
+    def confirm_save_downloaded(self, *a, **k):
         return True
 
 
@@ -307,6 +321,19 @@ def test_conflicts():
         check('and settles too', counts(a.sync()), (0, 0, 0, 0))
 
 
+def test_out_of_date():
+    with world() as (tmp, server):
+        a = pushed(tmp, server)
+        a.play(NEWER)
+        a.sync()
+        b = Device(tmp, 'b', server)
+        b.play(SAVE)
+        check('a card RomM had before is updated without asking',
+              (counts(b.sync()), b.asked, b.save()), ((0, 1, 0, 0), 0, a.save()))
+        check('and kept beside it', len(list(b.card.parent.glob('*.local-*'))), 1)
+        check('and settles', counts(b.sync()), (0, 0, 0, 0))
+
+
 def test_while_running():
     with world() as (tmp, server):
         a = pushed(tmp, server)
@@ -346,6 +373,24 @@ def test_at_play():
         b = Device(tmp, 'b', server)
         check('no channel yet: the legacy row still restores',
               b.m._save_in_channel(7, 'b'), False)
+
+
+def test_named_slots():
+    with world() as (tmp, server):
+        server.server_features = {}
+        a = Device(tmp, 'a', server)
+        a.play(SAVE)
+        server.legacy = zip_of(NEWER)
+        for name in ('checkpoint.zip', 'checkpoint.ps2'):
+            op = {'action': 'download', 'rom_id': 7, 'save_id': 1,
+                  'file_name': name, 'slot': 'checkpoint'}
+            server.negotiate_sync = lambda d, inv: ('s', [op])
+            a.sync()
+            check(f'{name} leaves the active card alone',
+                  (server.legacy_downloads, a.save() == SAVE[f'{FOLDER}/{FOLDER}']), (0, True))
+        check('an explicitly selected PS2 save still restores',
+              a.m._restore_standalone_save(dict(op, file_name='checkpoint.zip'), 'a', None)
+              and a.save() == NEWER[f'{FOLDER}/{FOLDER}'], True)
 
 
 def test_other_games_on_card():

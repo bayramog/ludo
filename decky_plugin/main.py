@@ -133,6 +133,8 @@ def _decky_host() -> HostProfile:
         asset_suffix="-decky.zip",
         download_dir=Path(runtime_dir) if runtime_dir else HERE / "updates",
         name="decky",
+        in_steam=True,
+        ingame_menu=True,
     )
 
 

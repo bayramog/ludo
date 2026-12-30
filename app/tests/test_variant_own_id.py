@@ -87,6 +87,27 @@ async def test_detail_shows_variant_downloaded(b):
     assert d['success'] and d['is_downloaded'] is True
 
 
+async def test_page_of_a_variant_offers_play(b):
+    # Opened from Continue playing the page said Download, though it is here.
+    r = await b.get_local_siblings(VARIANT)
+    assert (r['downloaded_ids'], r['last']) == ([VARIANT], 0)
+    assert (await b.get_local_siblings(PARENT))['downloaded_ids'] == [VARIANT]
+    assert (await b.get_local_siblings(999))['downloaded_ids'] == []
+
+
+async def test_delete_from_a_variants_own_tile(b):
+    # It said it worked and left the file where it was.
+    b._settings = mock.MagicMock()
+    b._settings.get.side_effect = lambda s, k, d=None: d
+    saves, tiles = [], []
+    b._delete_saves_for_rom = lambda i: saves.append(i) or 1
+    b._forget_steam_shortcuts = tiles.extend
+    r = await b.delete_game(VARIANT)
+    assert (r['message'], r['deleted_saves']) == ('Deleted', 2)
+    assert not b._rom.exists() and '_variant_downloads' not in b._available_games[0]
+    assert saves == tiles == [VARIANT, PARENT]
+
+
 async def test_variant_not_on_disk_stays_not_downloaded(b):
     b._rom.unlink()
     r = await b.prepare_steam_launch(VARIANT)

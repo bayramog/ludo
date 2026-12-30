@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from "react";
-import { t } from "../i18n";
+import { t, tMsg } from "../i18n";
 import { _forceGamepadFocus } from "../shell";
 import { downloadCore, getCoreMappings, getDownloadableCores, setCoreOverride } from "../rpc";
-import { GameActionButton, PlatformIcon, UserMenuRow, V2SearchField, V2SettingsRow, V2SettingsSection, MODAL_SCRIM_INSET} from "../kit";
+import { GameActionButton, spokenPct, PlatformIcon, RowActionPill, UserMenuRow, V2CardRow, V2SearchField, V2SettingsRow, V2SettingsSection, MODAL_SCRIM_INSET} from "../kit";
 import { FaCheck, FaChevronLeft, FaChevronRight, FaDownload, FaLayerGroup, FaPuzzlePiece, FaUndo, FaGamepad, FaSync} from "react-icons/fa";
 import { Focusable, ModalRoot, showModal } from "@ludo/host";
 import { toaster } from "../toast";
 import { askPs3Link } from "../ps3Link";
+import { WithGear, useEmulatorSettings } from "../emulatorSettings";
 import { V2_FOCUS_STYLE, v2Page } from "../focus";
 import { V2 } from "../theme";
 import { libBack } from "../nav";
@@ -230,11 +231,13 @@ function NoEmulatorSection({ status }: { status: EmuStatus }) {
           : install.error
             ? install.error
             : advice.text}
+        spoken={install.active && install.pct != null
+          ? `${t('cores.installingRetroArch', { name: advice.name })} ${spokenPct(install.pct)}%` : undefined}
         onClick={install.active || !canInstall ? undefined : startEmulatorInstall}
         right={install.active
           ? <FaSync size={15} style={{ animation: 'spin 1s linear infinite', color: V2.fgMuted }} />
           : canInstall
-            ? <span style={{ fontSize: '13px', fontWeight: 600, color: V2.brandHover }}>{t('port.install')}</span>
+            ? <RowActionPill label={t('port.install')} />
             : null} />
       {/* Where Ludo can't install, whatever fixes that happens outside Ludo,
           which is exactly what needs a re-check. */}
@@ -261,6 +264,7 @@ export function CoresPage() {
   const [listUnavailable, setListUnavailable] = useState(false);
 
   const emu = useEmulatorStatus();
+  const { info: settings } = useEmulatorSettings(loading ? null : cores.join(' '));
 
   const load = async () => {
     try {
@@ -311,11 +315,12 @@ export function CoresPage() {
     try {
       const r = await downloadCore(core);
       if (r?.success) {
-        toaster.toast({ title: t('cores.emulatorCore'), body: t('cores.coreInstalled', { core }) });
+        toaster.toast({ title: t('cores.emulatorCore'), body: r.files_missing?.length
+          ? t('cores.filesMissing', { core, files: r.files_missing.join(', ') }) : t('cores.coreInstalled', { core }) });
         await apply(row.slug, core);
         await load();   // the installed-core list grew
       } else {
-        toaster.toast({ title: t('cores.emulatorCore'), body: r?.message || t('cores.couldNotDownload', { core }) });
+        toaster.toast({ title: t('cores.emulatorCore'), body: r?.message ? tMsg(r.message_key, r.message_vars, r.message) : t('cores.couldNotDownload', { core }) });
       }
     } catch {
       toaster.toast({ title: t('cores.emulatorCore'), body: t('cores.couldNotDownload', { core }) });
@@ -374,31 +379,37 @@ export function CoresPage() {
             title={t('cores.noPlatforms')}
             subtitle={t('cores.noPlatformsHint')} />
         ) : rows.map((row) => (
-          <V2SettingsRow key={row.slug}
-            bareIcon
-            icon={<PlatformIcon slug={row.slug} size={28} />}
-            title={row.platform_name}
-            subtitle={busy === row.slug
-              ? t('cores.downloadingCoreShort')
-              : row.standalone
-                ? (row.standalone_default
-                  ? t('cores.standaloneOrCore', { name: row.standalone.name })
-                  : row.standalone.installed
-                  ? t('cores.standaloneOnItsOwn', { name: row.standalone.name })
-                  : t('cores.standaloneNotInstalled', { name: row.standalone.name }))
-              : row.source === 'none'
-                ? ((row.download_candidates || []).length
-                  ? t('cores.noneDownload', { core: row.download_candidates[0] })
-                  : noDownloadReason
-                    ? t('cores.noneReason', { reason: noDownloadReason })
-                    : t('cores.nonePick'))
-                : row.source === 'override'
-                  ? t('cores.pinnedByYou')
-                  : row.source === 'standalone' && String(row.override || '').startsWith('standalone:')
-                    ? t('cores.standalonePinned', { name: row.resolved_core })
-                    : t('cores.autoResolved')}
-            onClick={() => { if (!row.standalone || row.standalone_default) openPicker(row); }}
-            right={badge(row)} />
+          <div key={row.slug} style={{
+            borderRadius: V2.radiusCard, background: V2.surface, border: `1px solid ${V2.border}`, overflow: 'hidden',
+          }}>
+            <WithGear first last emulator={row.emulator} info={settings}>
+              <V2CardRow
+                bareIcon
+                icon={<PlatformIcon slug={row.slug} size={28} />}
+                title={row.platform_name}
+                subtitle={busy === row.slug
+                  ? t('cores.downloadingCoreShort')
+                  : row.standalone
+                    ? (row.standalone_default
+                      ? t('cores.standaloneOrCore', { name: row.standalone.name })
+                      : row.standalone.installed
+                      ? t('cores.standaloneOnItsOwn', { name: row.standalone.name })
+                      : t('cores.standaloneNotInstalled', { name: row.standalone.name }))
+                  : row.source === 'none'
+                    ? ((row.download_candidates || []).length
+                      ? t('cores.noneDownload', { core: row.download_candidates[0] })
+                      : noDownloadReason
+                        ? t('cores.noneReason', { reason: noDownloadReason })
+                        : t('cores.nonePick'))
+                    : row.source === 'override'
+                      ? t('cores.pinnedByYou')
+                      : row.source === 'standalone' && String(row.override || '').startsWith('standalone:')
+                        ? t('cores.standalonePinned', { name: row.resolved_core })
+                        : t('cores.autoResolved')}
+                onClick={() => { if (!row.standalone || row.standalone_default) openPicker(row); }}
+                right={badge(row)} />
+            </WithGear>
+          </div>
         ))}
       </V2SettingsSection>
       )}

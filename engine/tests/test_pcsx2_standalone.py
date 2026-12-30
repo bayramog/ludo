@@ -371,7 +371,7 @@ def test_pinning_and_launch(tmp):
     # No save folder to be had: no card to point PCSX2 at, so no PCSX2 --
     # it would save on its own cards, which nothing syncs.
     ra.save_dirs = {}
-    ra._standalone_ps2_saves_dir = lambda: None
+    ra._standalone_saves_dir = lambda: None
     check('no save folder -> no PCSX2 launch',
           ra.build_pcsx2_launch_command(iso, str(app)), None)
     sync_core.cache_dir = real_cache
@@ -422,7 +422,7 @@ def test_gamecfg_support(tmp):
         del os.environ['LD_LIBRARY_PATH']
 
     # A flatpak as flatpak deploys it; ostree gives every file the same mtime.
-    real_roots, p2.emulator_build._FLATPAK_ROOTS = p2.emulator_build._FLATPAK_ROOTS, (str(tmp / 'user'), str(tmp / 'sys'))
+    real_roots, p2.emulator_build.FLATPAK_ROOTS = p2.emulator_build.FLATPAK_ROOTS, (str(tmp / 'user'), str(tmp / 'sys'))
     try:
         app = tmp / 'sys' / 'app' / 'net.pcsx2.PCSX2'
         branch = app / 'x86_64' / 'stable'
@@ -437,7 +437,7 @@ def test_gamecfg_support(tmp):
               p2.supports_gamecfg('flatpak:net.pcsx2.PCSX2'), True)
         check('flatpak not installed', p2.supports_gamecfg('flatpak:org.example.No'), False)
     finally:
-        p2.emulator_build._FLATPAK_ROOTS = real_roots
+        p2.emulator_build.FLATPAK_ROOTS = real_roots
 
 
 def test_usable_build_preferred(tmp):
@@ -727,17 +727,17 @@ def test_repeated_keys_kept(tmp):
     # [MemoryCards] key and the line endings stay as the user had them.
     crlf = ("[memorycards]\r\nslot1_filename = Mine.ps2\r\nSlot1_Enable=false\r\n"
             "Multitap1_Enable = true\r\n[Patches]\r\nEnable = A\r\nEnable = B\r\n")
-    got = p2.with_memory_cards(crlf, {'Slot1_Enable': 'true', 'Slot1_Filename': 'x.ps2',
+    got = p2.with_settings(crlf, 'MemoryCards', {'Slot1_Enable': 'true', 'Slot1_Filename': 'x.ps2',
                                       'Slot2_Enable': 'false'})
     check('card keys replaced in place, others kept, CRLF kept', got,
           "[memorycards]\r\nSlot1_Enable = true\r\nSlot1_Filename = x.ps2\r\n"
           "Slot2_Enable = false\r\nMultitap1_Enable = true\r\n[Patches]\r\n"
           "Enable = A\r\nEnable = B\r\n")
     check('no settings file: just the card section',
-          p2.with_memory_cards('', {'Slot2_Enable': 'false'}),
+          p2.with_settings('', 'MemoryCards', {'Slot2_Enable': 'false'}),
           "[MemoryCards]\nSlot2_Enable = false\n")
     check('Enable lines outside [MemoryCards] are never taken for card keys',
-          p2.with_memory_cards("[Patches]\nSlot1_Filename = z\n", {'Slot1_Filename': 'x'}),
+          p2.with_settings("[Patches]\nSlot1_Filename = z\n", 'MemoryCards', {'Slot1_Filename': 'x'}),
           "[Patches]\nSlot1_Filename = z\n[MemoryCards]\nSlot1_Filename = x\n")
 
 

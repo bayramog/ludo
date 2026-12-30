@@ -18,8 +18,11 @@ xemu-core	W3.6	libretro	core index	core	xemu	system directory	title and console	
 hakux-lr	W3.6	Linux KVM	GitHub archive	Linux-only download	KVM check on x64	system directory	title	guarded core	disc image	folder drive	core	P	Q	E	_hakux_blocker	hakux,github_cores	open	open
 vita3k-rd	W3.7	RetroDECK	bundled	bundle + game	component	firmware	ux0 user	install then title ID	game source	VitaUnit	?	P	Q	E	_vita_standalone	retrodeck_vita3k,vita_launch_path,vita_saves	open	open
 vita3k-core	W3.7	libretro	core index	core	core	core	core paths	core	game source	VitaUnit	core	P	Q	E	_vita_base	vita_launch_path,vita_saves	open	open
+shadps4	W3.8	desktop	Flatpak + launcher	external	installed build	user data	per player	game root	eboot / image	Ps4Unit	?	P	Q	E	_ps4_units	ps4_saves,windows_shadps4	open	open
+shadps4-core	W3.8	libretro	core index	core	core or fallback	system directory	per player	core	game root	Ps4Unit	core	P	Q	E	_ps4_on_core	ps4_core,windows_shadps4	open	open
 ppsspp-external	W5.1	desktop + RetroDECK	SAVEDATA directories	external	save roots	?	serial / slot	external	?	deduplicate linked roots	?	restore guard	Q	busy check	_psp_standalone_savedata_dirs	folder_saves,restore_folder	open	open
 ppsspp-core	W5.1	libretro	core index	core	core	core	serial / slot	core	game source	PspUnit	core	P	Q	E	_psp_savedata_dirs	folder_saves,unit_channels	open	open
+dolphin	W5.1	desktop	Flatpak + RetroDECK	external	pin per console	user directory	GCI or title ID	standalone	multi-disc	GciUnit / WiiUnit	?	P	Q	E	build_dolphin_launch_command	dolphin_standalone,gamecube_sync,wii_saves	open	open
 dolphin-gc	W5.1	libretro	core index	core	core	core	GCI folder	core	multi-disc	GciUnit	core	P	Q	E	_pack_gci_unit	gamecube_sync,dolphin_state_dir	open	open
 dolphin-wii	W5.1	libretro	core index	core	core	core	title ID	core	disc	WiiUnit	core	P	Q	E	_wii_units	wii_saves,dolphin_state_dir	open	open
 citra-azahar	W5.1	libretro	core and save roots	core	core	core	title ID	core	game file	title + extdata	core	P	Q	E	_n3ds_unit_for	folder_saves,unit_channels	open	open

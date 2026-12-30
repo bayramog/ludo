@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
-const { keyMapFor, PadReader } = require("../electron/native-input.cjs");
+const { keyMapFor, triggerAxes, PadReader } = require("../electron/native-input.cjs");
 
 const TRIGGER_LEFT = 7, TRIGGER_RIGHT = 8, BUMPER_LEFT = 9, BUMPER_RIGHT = 10;
 const EV_KEY = 0x01;
@@ -57,4 +57,30 @@ test("the M30 override leaves its other buttons alone", () => {
     if ([BTN_TL, BTN_TR, BTN_TL2, BTN_TR2].includes(Number(code))) continue;
     assert.equal(m30[code], generic[code], `code 0x${Number(code).toString(16)}`);
   }
+});
+
+// Axes as the kernel lists them for each pad.
+const XBOX_BLUETOOTH = 0x30627, XBOX_USB = 0x3003f;
+
+function turn(caps, abs, ...events) {
+  const r = reader("045e:0b13"), heard = [];
+  r.emit = { button: (id, down) => heard.push(`${id}${down ? "+" : "-"}`) };
+  Object.assign(r, { triggers: triggerAxes(caps), abs, axisSeen: new Map() });
+  for (const [code, value] of events) r.handle(0x03, code, value);
+  return heard;
+}
+
+test("an Xbox pad on Bluetooth: its right stick is not its triggers", () => {
+  const wide = { min: 0, max: 65535 }, abs = { 2: wide, 5: wide, 9: { min: 0, max: 1023 }, 10: { min: 0, max: 1023 } };
+  for (const ranges of [abs, null]) {
+    assert.deepEqual(turn(XBOX_BLUETOOTH, ranges, [2, 33458], [5, 31716], [2, 65535], [5, 0]), []);
+    assert.deepEqual(turn(XBOX_BLUETOOTH, ranges, [10, 1023], [10, 0], [9, 1023]), ["7+", "7-", "8+"]);
+  }
+});
+
+test("other pads: Z and RZ, and a finger resting on one is no press", () => {
+  const abs = { 2: { min: 0, max: 1023 }, 5: { min: 0, max: 1023 } };
+  assert.deepEqual(turn(XBOX_USB, abs, [2, 40], [2, 900], [5, 900], [2, 0]), ["7+", "8+", "7-"]);
+  assert.deepEqual(turn(0, null, [2, 255]), ["7+"], "nothing known of it");
+  assert.deepEqual(turn(0x30027, null, [2, 128], [5, 128]), [], "a right stick and no triggers");
 });

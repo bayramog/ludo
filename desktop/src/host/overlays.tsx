@@ -4,7 +4,7 @@
 // toaster comes from @decky/api, and openFilePicker (api) needs to open a modal
 // (ui) — routing both through here avoids a circular import.
 import { useEffect, useState, type ReactNode } from "react";
-import { inMouseMode } from "./gamepad";
+import { inMouseMode, resumePadAt } from "./gamepad";
 import { playSound } from "./sound";
 
 // ── Modals ──────────────────────────────────────────────────────────────────
@@ -28,20 +28,28 @@ const notifyModals = () => modalSubs.forEach((f) => f());
 // Restore focus to a modal's opener after React has committed the unmount.
 // Guard on still-connected + not display:none; a plain .focus() re-triggers the
 // gamepad marker mirror so the highlight follows.
-function restoreOpener(el: HTMLElement | null) {
-  if (!el || inMouseMode()) return;
+function restoreOpener(el: HTMLElement | null, frames = 10) {
+  if (!el) return;
+  if (inMouseMode()) { resumePadAt(el); return; }
   requestAnimationFrame(() => {
+    const scrims = document.querySelectorAll(".desk-modal-scrim");
+    // Closed from outside a React event, the modal can still be on the page in
+    // this frame, and what is behind one can't be focused.
+    if (scrims.length > modals.length && frames > 0) { restoreOpener(el, frames - 1); return; }
     if (!el.isConnected || (el.offsetWidth === 0 && el.offsetHeight === 0)) return;
     // Another modal opened in the meantime (one menu entry opening the next
     // dialog): focus belongs to it, not to whatever sits behind it. The frame
     // can arrive late while the page is still loading, which is how a closing
     // menu used to pull focus out of the dialog it had just opened.
-    const scrims = document.querySelectorAll(".desk-modal-scrim");
     const top = scrims[scrims.length - 1];
     if (top && !top.contains(el)) return;
     try { el.focus({ preventScroll: false } as any); } catch { /* gone */ }
   });
 }
+
+// The opener of a modal that has only just closed. One it opens in the same go
+// takes its place, and returns there: its own entry is gone by then.
+let handedOn: HTMLElement | null = null;
 
 function popModal(id: number) {
   const i = modals.findIndex((m) => m.id === id);
@@ -49,6 +57,8 @@ function popModal(id: number) {
   const [entry] = modals.splice(i, 1);
   playSound("modalClose");
   notifyModals();
+  handedOn = entry.opener;
+  queueMicrotask(() => { handedOn = null; });
   restoreOpener(entry.opener);
 }
 
@@ -60,7 +70,7 @@ export function pushModal(render: (h: ModalHandle) => ReactNode): ModalHandle {
   const id = ++modalSeq;
   const handle: ModalHandle = { Close: () => popModal(id) };
   const ae = document.activeElement as HTMLElement | null;
-  modals.push({ id, render, opener: ae && ae !== document.body ? ae : null });
+  modals.push({ id, render, opener: handedOn ?? (ae && ae !== document.body ? ae : null) });
   playSound("modalOpen");
   notifyModals();
   return handle;
@@ -109,6 +119,8 @@ export type ToastOpts = {
   logo?: ReactNode;
   duration?: number;
   critical?: boolean;
+  // Shown even over a screen that keeps notices off itself.
+  urgent?: boolean;
   onClick?: () => void;
   // Accepted for parity with Decky's ToastData so shared callers typecheck.
   // This shell's own chime is unconditional; opting out isn't wired up here.
@@ -177,6 +189,7 @@ export function ToastHost() {
         <div
           key={t.id}
           className={"desk-toast" + (t.critical ? " desk-toast-critical" : "")
+            + (t.urgent ? " desk-toast-urgent" : "")
             // Only a toast that actually does something gets the pointer — most
             // are pure notifications and shouldn't look pressable.
             + (t.onClick ? " desk-toast-clickable" : "")}

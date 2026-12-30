@@ -3,6 +3,7 @@
 Where it keeps its drives (vfs.yml) and how its firmware goes in.
 """
 import json
+import logging
 import os
 import re
 import subprocess
@@ -85,6 +86,42 @@ def install_firmware(dev_flash, bios_dir, argv, run=subprocess.run, env=None):
     if not firmware_installed(dev_flash):
         return f'The PS3 firmware could not be installed. Check {FIRMWARE} and try again.'
     return None
+
+
+def hide_welcome(config):
+    """Turn off RPCS3's "Welcome" window, which opens over the game and can't be
+    closed with a controller. Its other settings stay as they are. Never fatal.
+    """
+    path = Path(os.path.realpath(Path(config) / 'GuiConfigs/CurrentSettings.ini'))
+    key, off = b'infoBoxEnabledWelcome', b'infoBoxEnabledWelcome=false'
+    try:
+        try:
+            lines = path.read_bytes().splitlines()
+        except FileNotFoundError:
+            lines = []
+        section, header, found = b'', None, None
+        for i, line in enumerate(lines):
+            text = line.strip()
+            if text.startswith(b'[') and text.endswith(b']'):
+                section = text
+                if text == b'[main_window]' and header is None:
+                    header = i
+            elif section == b'[main_window]' and text.split(b'=')[0].strip() == key:
+                found = i
+        if found is not None:
+            if lines[found].strip() == off:
+                return
+            lines[found] = off
+        elif header is not None:
+            lines.insert(header + 1, off)
+        else:
+            lines += [b'[main_window]', off]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        new = path.with_name(path.name + '.ludo')
+        new.write_bytes(b'\n'.join(lines) + b'\n')
+        os.replace(new, path)
+    except OSError as e:
+        logging.warning(f"RPCS3's welcome window could not be turned off: {e}")
 
 
 def _find_firmware(bios_dir):

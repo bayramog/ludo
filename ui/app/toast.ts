@@ -86,7 +86,8 @@ export const toaster = {
       if (_held.length < MAX_HELD) _held.push(rest);
       return null;
     }
-    return hostToaster.toast(rest);
+    // The desktop hides the others while the in-game menu is up.
+    return hostToaster.toast(urgent ? { ...rest, urgent } : rest);
   },
 };
 

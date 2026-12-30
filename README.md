@@ -26,7 +26,13 @@ and launches the game — without leaving the couch or touching a keyboard.
 - **Launch** — start a game in RetroArch, or in Eden for
   Switch titles, with core selection handled for you.
 - **BIOS, cores and firmware** — fetch what a platform needs and report what is
-  missing before it becomes a failed launch.
+  missing before it becomes a failed launch. When RomM's BIOS files change, a
+  platform's BIOS panel lists what moved and offers to follow.
+- **Emulator updates** — a daily check for newer cores, RetroDECK and standalone
+  emulators, installed one by one or all at once, and a
+  way back to the version before.
+- **Game language** — set the console language of the emulators and cores you use at once,
+  or one by one with its region; checked each time a game starts.
 - **Gamepad-first** — the entire interface is built to be driven by a controller.
 
 ## Install

@@ -227,3 +227,32 @@ def test_tiles_that_move_are_rekeyed_and_old_keys_dropped(box, settings, tmp_pat
     keys = set(box._load_group_rows('https://romm.test'))
     assert keys <= {str(g['rom_id']) for g in box._available_games}
     assert '12' in keys and '10' not in keys
+
+
+# --- a library saved under older grouping rules ---
+
+def test_new_rules_reach_a_saved_library_without_a_fetch(box, settings, tmp_path):
+    rows = group([row(10, 'Game', fs_extension='', files=[{'id': 1, 'file_name': 'eboot.bin'}]),
+                  row(11, 'Game.zip')])
+    [new] = [LudoBackend._game_entry(r, tmp_path)
+             for r in client()._group_sibling_roms(copy.deepcopy(rows))]
+    assert [s['id'] for s in new['sibling_roms']] == [11]
+    old = dict(new, sibling_roms=[], _sibling_files=[], _variant_downloads={'11': {'local_path': 'x'}})
+    box._available_games = [old]
+    saved = []
+    box._sweep_game_steam_shortcuts = lambda games: None
+    box._persist_snapshot = lambda: saved.append(box._grouping_is_old)
+    box._grouping_is_old = False
+    LudoBackend._apply_grouping_rules(box, client())
+    assert box._available_games == [old] and not saved, 'up to date: left alone'
+    box._grouping_is_old = True
+    LudoBackend._apply_grouping_rules(box, client())
+    [game] = box._available_games
+    assert [s['id'] for s in game['sibling_roms']] == [11]
+    assert game['_variant_downloads'] == {'11': {'local_path': 'x'}}
+    assert saved == [False]
+    # Without the versions' rows it stays marked, for a refresh to settle.
+    box._grouping_is_old = True
+    box._available_games = [{k: v for k, v in game.items() if not k.startswith('_group')}]
+    LudoBackend._apply_grouping_rules(box, client())
+    assert box._grouping_is_old and saved == [False]

@@ -83,6 +83,7 @@ DESKTOP_HOST = HostProfile(
     asset_suffix=".exe" if sys.platform == "win32" else f"-{DESKTOP_ARCH}.AppImage",
     download_dir=_paths.machine_dir() / "updates",
     name="desktop",
+    ingame_menu=sys.platform == "linux",
 )
 
 STATIC_ROOT = Path(__file__).resolve().parent.parent / "dist"

@@ -29,6 +29,7 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -45,6 +46,8 @@ import test_xbox_saves as xbox  # noqa: E402
 from test_ps2_channels import Server, counts  # noqa: E402
 
 FAILURES = []
+# It writes a moment later, by when the test's folder is being deleted.
+sync_core.queue_game_sync_toast = lambda *a, **k: None
 
 
 def check(label, got, want):
@@ -205,7 +208,7 @@ class GameCube(Device):
                 'flat': self.saves}[self.mode]
         if self.mode == 'content':
             base = self.saves / (self.m._content_dir_for_game(self.game)
-                                 or sync_core.platform_folder_name(self.slug))
+                                 or self.rom.parent.name)
         return base / 'User' / 'GC' / 'USA' / 'Card A'
 
     @staticmethod
@@ -227,7 +230,7 @@ class Psp(Device):
         base = {'core': self.saves / 'PPSSPP', 'flat': self.saves}.get(self.mode)
         if self.mode == 'content':
             base = self.saves / (self.m._content_dir_for_game(self.game)
-                                 or sync_core.platform_folder_name(self.slug))
+                                 or self.rom.parent.name)
         return base / 'PSP' / 'SAVEDATA'
 
     @staticmethod
@@ -255,7 +258,7 @@ class N3ds(Device):
         base = {'core': self.saves / 'Citra', 'flat': self.saves}.get(self.mode)
         if self.mode == 'content':
             base = self.saves / (self.m._content_dir_for_game(self.game)
-                                 or sync_core.platform_folder_name(self.slug))
+                                 or self.rom.parent.name)
         return base / 'Citra' / 'sdmc' / 'Nintendo 3DS' / ('0' * 32) / ('0' * 32)
 
     @classmethod
@@ -573,6 +576,53 @@ def test_older_server():
                   (server.legacy_uploads, server.manifests), (1, []))
 
 
+def test_rapid_restores():
+    """Two different restores in one second must keep both displaced saves."""
+    for cls in KINDS:
+        with world() as (tmp, server):
+            server.server_features = {}
+            a = cls(tmp, 'a', server)
+            a.play(cls.ONE)
+            server.op = {'action': 'download', 'save_id': 1,
+                         'file_name': 'autosave' + ('.gci' if cls is GameCube else '.zip')}
+            with mock.patch('time.time', return_value=1700000000), \
+                    mock.patch('time.strftime', return_value='20231114-221320'):
+                for files in (cls.OTHER, cls.NEWER):
+                    server.legacy = cls.pack(files)
+                    a.sync()
+                    check(f'{cls.slug}: primary restored', a.files() == files, True)
+            kept = set()
+            for path in (a.root / 'cache' / 'save_backups').rglob('*'):
+                if path.is_file() and path.suffix == '.zip':
+                    with zipfile.ZipFile(path) as z:
+                        kept.update(z.read(n) for n in z.namelist())
+                elif path.is_file():
+                    kept.add(path.read_bytes())
+            for old in (cls.ONE, cls.OTHER):
+                check(f'{cls.slug}: prior contents recoverable',
+                      set(old.values()) <= kept, True)
+
+
+def test_named_slots():
+    """A named checkpoint must never replace a game's one active save."""
+    for cls in KINDS:
+        with world() as (tmp, server):
+            server.server_features = {}
+            a = cls(tmp, 'a', server)
+            a.play(cls.NEWER)
+            server.legacy = cls.pack(cls.ONE)
+            op = {'action': 'download', 'rom_id': 7, 'save_id': 1, 'slot': 'checkpoint',
+                  'file_name': 'older' + ('.gci' if cls is GameCube else '.zip')}
+            server.negotiate_sync = lambda d, inv: ('s', [op])
+            a.sync()
+            check(f'{cls.slug}: leave the named checkpoint on the server',
+                  (server.legacy_downloads, a.files() == cls.NEWER), (0, True))
+            check(f'{cls.slug}: a named conflict cannot replace the active save',
+                  a.m._pick_tile_saves([dict(op, action='conflict')], []), [])
+            check(f'{cls.slug}: an explicit restore still works',
+                  a.m._restore_standalone_save(op, 'a', None) and a.files() == cls.ONE, True)
+
+
 def test_legacy_first():
     for cls in KINDS:
         with world() as (tmp, server):
@@ -655,6 +705,33 @@ def test_conflicts():
             check(f'{cls.slug}: taking the other restores it',
                   (counts(a.sync()), a.files()), ((0, 1, 0, 0), {**kept, **cls.OTHER}))
             check(f'{cls.slug}: and settles too', counts(a.sync()), (0, 0, 0, 0))
+
+
+def test_out_of_date():
+    """Nothing says what this device held, but RomM had its save before."""
+    for cls in KINDS:
+        with world() as (tmp, server):
+            a = pushed(cls, tmp, server, cls.TWO)
+            a.play(cls.NEWER)
+            a.sync()
+            b = cls(tmp, 'b', server)
+            b.play(cls.TWO)
+            check(f'{cls.slug}: an older version is updated without asking',
+                  (counts(b.sync()), b.asked, b.files()), ((0, 1, 0, 0), 0, a.files()))
+            check(f'{cls.slug}: keeping what it had',
+                  any(p.is_file() for p in (b.root / 'cache' / 'save_backups').rglob('*')), True)
+            check(f'{cls.slug}: and settles', counts(b.sync()), (0, 0, 0, 0))
+        with world() as (tmp, server):
+            a = pushed(cls, tmp, server, cls.TWO)
+            a.play(cls.NEWER)
+            a.sync()
+            server.history[1]['kind'] = 'branch'
+            b = cls(tmp, 'b', server)
+            b.play(cls.TWO)
+            check(f'{cls.slug}: one that lost a race is still asked about',
+                  (counts(b.sync()), b.asked), ((0, 0, 1, 0), 1))
+            b.sync()
+            check(f'{cls.slug}: RomM is not asked again', server.history_asked, 1)
 
 
 def test_wrong_saves():
@@ -793,6 +870,58 @@ def test_tile_guard():
             server.negotiate_sync = real
 
 
+class VersionServer(Server):
+    """The channel is keyed to ``file``, a file of one version of the game."""
+    file = 81
+
+    def list_channels(self, ids):
+        return [dict(c, rom_file_id=self.file) for c in super().list_channels([51])
+                if self.file in ids]
+
+    def push(self, manifest, save=None, **kw):
+        self.file = manifest['rom_file_id']
+        return super().push({**manifest, 'rom_file_id': 51}, save, **kw)
+
+    def rom_files(self, rom_id):
+        return {8: [{'id': 81, 'file_name': 'eboot.bin'}]}.get(rom_id)
+
+    def negotiate_sync(self, device_id, inv):
+        sid, ops = super().negotiate_sync(device_id, inv)
+        return sid, [dict(op, rom_id=8) for op in ops]
+
+
+class Version(Ps4):
+    """Only version 8 of the game (tile 7) is on the device."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.game['_sibling_files'] = [{'id': 8}]
+        self.game['_variant_downloads'] = {'8': {
+            'local_path': self.game['local_path'], 'file_name': 'Folder'}}
+
+
+def test_version_channel():
+    with tempfile.TemporaryDirectory() as td:
+        tmp, server = Path(td), VersionServer()
+        pushed(Version, tmp, server, Ps4.ONE)
+        check('a version saves to its own channel', (server.file, server.negotiated[0]), (81, [8]))
+        b = Version(tmp, 'b', server)
+        check('which another device reads', (counts(b.sync()), b.files()), ((0, 1, 0, 0), Ps4.ONE))
+        check('and is in sync with', counts(b.sync()), (0, 0, 0, 0))
+        b.wipe()
+        b.m.save_download_blocked = {7}
+        check('unless the game\'s saves were deleted here',
+              (counts(b.sync()), b.files()), ((0, 0, 0, 0), {}))
+        # Older Ludo filed it under the main version.
+        server.file = 51
+        c = Version(tmp, 'c', server)
+        check('a save older Ludo left on the main version still comes down',
+              (counts(c.sync()), c.files()), ((0, 1, 0, 0), Ps4.ONE))
+        server.put(Ps4.FOREIGN)
+        d = Version(tmp, 'd', server)
+        check('but not another edition\'s', (d.sync()['downloaded'], d.files()), (0, {}))
+
+
 def test_wii_whole_title():
     if Wii not in KINDS:
         return
@@ -903,8 +1032,9 @@ def test_at_play():
             server.legacy = cls.pack(cls.ONE)
             row = {'id': 9, 'file_name': 'autosave' + ('.gci' if cls is GameCube else '.zip'),
                    'updated_at': '2026-01-01T00:00:00+00:00', 'content_hash': 'x'}
+            rows = [dict(row, id=10, slot='checkpoint', updated_at='2026-02-01T00:00:00+00:00')]
             details = type('R', (), {'status_code': 200, 'json': staticmethod(
-                lambda: {'user_saves': [row], 'user_states': []})})()
+                lambda: {'user_saves': rows, 'user_states': []})})()
             server.base_url = 'http://romm'
             server.session = type('Http', (), {'get': staticmethod(lambda *a, **k: details)})()
             b.m.parent_window = None
@@ -919,6 +1049,14 @@ def test_at_play():
             c.m._content_dir_for_game = lambda g: None
             c.here()
             c.m.download_saves_for_specific_game(c.game)
+            check(f'{cls.slug}: Play leaves a named save alone',
+                  (c.files(), server.legacy_downloads), ({}, 0))
+            rows.append(row)  # Legacy primary without a slot still restores.
+            with mock.patch.object(server, 'download_save_by_id',
+                                   wraps=server.download_save_by_id) as fetch:
+                c.m.download_saves_for_specific_game(c.game)
+                if fetch.called:
+                    check(f'{cls.slug}: Play picked the older primary', fetch.call_args[0][0], 9)
             # An older Cemu or Eden row is the background sync's to restore.
             own = cls in (WiiU, WiiUCore, Switch)
             check(f'{cls.slug}: with no channel, Play restores that row',

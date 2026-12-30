@@ -130,6 +130,19 @@ class Ps3AddOns:
         upto = pick['version'] if pick else version
         return [o for o in offers if o is pick or (o['version'] and o['version'] <= upto)]
 
+    @staticmethod
+    def _dlc_on(now, have):
+        """The content ids of the DLC installed. A game that is a package is
+        in the engine's list too."""
+        itself = {have['game'].content_id} if have['game'] else set()
+        return set((now or {}).get('dlc', [])) - itself
+
+    @staticmethod
+    def _made_for(offer, title):
+        """The other title a DLC on RomM is for, as far as its names say."""
+        named = {ps3_packages.title_in_name(f['path']) for f in offer['files']} - {''}
+        return min(named) if named and title not in named else ''
+
     def state(self, rom_id):
         """What the game page shows. {'kind': None} for no add-ons at all."""
         found = self._game(rom_id)
@@ -146,7 +159,7 @@ class Ps3AddOns:
                              or have['problems'] or problems):
             return {'kind': None}
         now = ps3_install.installed(self._records, drive, title) if drive else None
-        on = set((now or {}).get('dlc', []))
+        on = self._dlc_on(now, have)
         gone = sorted(on - {d.content_id for d in have['dlc']})
         return {
             'kind': 'base', 'title_id': title, 'why_not': why, 'min_version': MIN_VERSION,
@@ -156,7 +169,8 @@ class Ps3AddOns:
                  'count': len(needed), 'size': sum(n['size'] for n in needed)}
                 for u in have['updates'] for needed in [self._needed(have, updates, u.version)]],
             'dlc': [{'id': d.content_id, 'file_name': d.file_name, 'enabled': d.content_id in on,
-                     'no_licence': d.licensed and not d.licence} for d in have['dlc']]
+                     'no_licence': d.licensed and not d.licence,
+                     'made_for': d.title_id if d.title_id != title else ''} for d in have['dlc']]
                    # Installed, and its package deleted since: it can only be taken out.
                    + [{'id': i, 'file_name': i, 'enabled': True, 'no_licence': False,
                        'gone': True} for i in gone],
@@ -164,7 +178,8 @@ class Ps3AddOns:
                 {'version': u['version'], 'key': u['key'], 'file_name': u['file_name'],
                  'count': len(needed), 'size': sum(n['size'] for n in needed)}
                 for u in updates for needed in [self._needed(have, updates, u['key'])]],
-            'server_dlc': [{k: d[k] for k in ('key', 'file_name', 'size')} for d in dlc],
+            'server_dlc': [{**{k: d[k] for k in ('key', 'file_name', 'size')},
+                            'made_for': self._made_for(d, title)} for d in dlc],
             'problems': have['problems'] + problems,
         }
 
@@ -218,19 +233,25 @@ class Ps3AddOns:
             if version == (now or {}).get('update', ''):
                 self.progress[rom_id]['what'] = 'dlc'
             # Asked before anything is fetched: the user may well say no.
-            if now and not now['managed'] and not replace:
+            title, on = have['title_id'], self._dlc_on(now, have)
+            own = {d.content_id for d in have['dlc'] if d.home(title) == title}
+            # Only DLC that goes in other folders changes: a game installed
+            # without Ludo is then left alone, its updates here or not.
+            aside = bool(now and not now['managed'] and version == now['update']
+                         and not wanted & own and wanted != on)
+            if now and not now['managed'] and not replace and not aside:
                 return {'status': 'foreign', 'version': now['version']}
-            gone = wanted & set((now or {}).get('dlc', [])) - {d.content_id for d in have['dlc']}
+            gone = wanted & on - {d.content_id for d in have['dlc']}
             if gone:
                 # The folder is made anew, so it would go without a word.
                 name = min(gone)
                 raise PackageError('gone', f'The package of {name} is not here any more.',
                                    file_name=name)
             fetch = []
-            if version and not ps3_packages.has_chain(have['updates'], version) \
+            if version and not aside and not ps3_packages.has_chain(have['updates'], version) \
                     or wanted - {d.content_id for d in have['dlc']}:
                 updates, offered, _problems = self._offers(rom_id, local)
-                fetch = [*self._needed(have, updates, version),
+                fetch = [*([] if aside else self._needed(have, updates, version)),
                          *(d for d in offered if d['key'] in wanted)]
             if fetch:
                 self._fetch(rom_id, local, fetch)
@@ -242,7 +263,11 @@ class Ps3AddOns:
             folders = {p.with_suffix('') for p in got if p.suffix.lower() in ps3_packages.ARCHIVES}
             chosen = [d for d in have['dlc'] if d.content_id in wanted or d.path in got
                       or folders & set(d.path.parents)]
-            self._install(rom_id, exe, drive, have, version, chosen, replace)
+            if aside and any(d.home(title) == title for d in chosen):
+                if not replace:     # one from RomM turned out to be the game's own
+                    return {'status': 'foreign', 'version': now['version']}
+                aside = False
+            self._install(rom_id, exe, drive, have, version, chosen, replace, aside=aside)
             return {'status': 'ok'}
         except PackageError as e:
             logging.warning(f"[PS3] rom {rom_id}: {e}")
@@ -250,7 +275,8 @@ class Ps3AddOns:
         finally:
             self.progress.pop(rom_id, None)
 
-    def _install(self, rom_id, exe, drive, have, version, dlc, replace=False, progress=None):
+    def _install(self, rom_id, exe, drive, have, version, dlc, replace=False, progress=None,
+                 aside=False):
         state = self.progress[rom_id]
         state.update(state='installing', percent=0, file_name='')
         ra = self._backend._retroarch
@@ -261,11 +287,11 @@ class Ps3AddOns:
                 progress(percent)
         ps3_install.install(
             exe, drive, have['title_id'],
-            [*([have['game']] if have['game'] else []),
-             *ps3_packages.chain(have['updates'], version), *dlc],
+            dlc if aside else [*([have['game']] if have['game'] else []),
+                               *ps3_packages.chain(have['updates'], version), *dlc],
             self._records, replace_foreign=replace, running=ra.ps3_running,
             env=ra._host_subprocess_env(),
-            progress=moved, **self._windows_target(ra))
+            progress=moved, only_extras=aside, **self._windows_target(ra))
 
     @staticmethod
     def _windows_target(ra):
@@ -276,7 +302,7 @@ class Ps3AddOns:
 
     def install_downloaded(self, rom_id, local, progress=None):
         """Install everything that came with a game: its newest update and all
-        its DLC, as for a Switch game. Why it could not be, or ''. A title the
+        its own DLC, as for a Switch game. Why it could not be, or ''. A title the
         user made a choice for, or installed without Ludo, is left as it is.
         ``progress(percent)`` follows it."""
         try:
@@ -295,8 +321,10 @@ class Ps3AddOns:
             return str(e)
         try:
             newest = ps3_packages.newest(have['updates'])
-            # One without its licence would refuse the lot.
-            dlc = [d for d in have['dlc'] if d.licence or not d.licensed]
+            # One without its licence would refuse the lot. One made for another
+            # title is for the user to choose.
+            dlc = [d for d in have['dlc'] if (d.licence or not d.licensed)
+                   and d.title_id == have['title_id']]
             self._install(rom_id, exe, drive, have, newest, dlc, progress=progress)
             return ''
         except (PackageError, OSError) as e:

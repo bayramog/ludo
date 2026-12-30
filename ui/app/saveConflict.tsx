@@ -16,18 +16,22 @@ import { watchTopic } from "./push";
 // left alone until it's answered.
 import { Focusable, GamepadButton, ModalRoot, showModal } from "@ludo/host";
 import { useEffect, useRef } from "react";
-import { t } from "./i18n";
+import { dateLocale, t } from "./i18n";
 import { FaCloud, FaDesktop } from "react-icons/fa";
 import { V2 } from "./theme";
 import { V2_FOCUS_STYLE } from "./focus";
 import { _forceGamepadFocus, _gpFocusEl } from "./shell";
 import { GameActionButton, MODAL_SCRIM_INSET } from "./kit";
-import { getSaveConflicts, resolveSaveConflict } from "./rpc";
+import { gameRunning, getSaveConflicts, resolveSaveConflict } from "./rpc";
+import { beforeMenu, menuOpen } from "./ingame";
 
 export type SaveSide = { updated_at: string; size_bytes?: number; device?: string };
 export type SaveConflict = {
   id: string; rom_id: number; game: string; file_name: string;
-  prompt?: boolean; local: SaveSide; server: SaveSide;
+  prompt?: boolean;
+  /** Ludo has no note of which version this device had: they just differ. */
+  untracked?: boolean;
+  local: SaveSide; server: SaveSide;
 };
 export type ConflictAnswer = 'local' | 'server' | 'later';
 
@@ -48,6 +52,13 @@ function when(iso: string): string {
   return rel;
 }
 
+/** "Jul 21, 2026 · " once "160 d ago" stops saying much. */
+function date(iso: string): string {
+  const d = new Date(iso);
+  if (isNaN(d.getTime()) || Date.now() - d.getTime() < 86400000) return '';
+  return `${d.toLocaleDateString(dateLocale(), { day: 'numeric', month: 'short', year: 'numeric' })} · `;
+}
+
 function Side({ icon, label, side, newer, by }: { icon: any; label: string; side: SaveSide; newer: boolean; by?: string | null }) {
   return (
     <div style={{
@@ -63,13 +74,21 @@ function Side({ icon, label, side, newer, by }: { icon: any; label: string; side
           color: V2.brand, background: 'rgba(139,116,232,0.14)', borderRadius: V2.radiusChip, padding: '2px 6px',
         }}>{t('conflict.newer')}</span>}
       </div>
-      <div style={{ fontSize: '12.5px', color: V2.fg2 }}>{when(side.updated_at)}{newer && by ? ` · ${by}` : ''}</div>
+      <div style={{ fontSize: '12.5px', color: V2.fg2 }}>{date(side.updated_at)}{when(side.updated_at)}{newer && by ? ` · ${by}` : ''}</div>
     </div>
   );
 }
 
-export function SaveConflictPrompt({ conflict, onAnswer, closeModal }: {
-  conflict: SaveConflict; onAnswer: (a: ConflictAnswer) => void; closeModal?: () => void;
+/** What to call the two sides when they aren't this device and another one. */
+export type ConflictSides = {
+  explains: string;
+  local: { icon: any; label: string; pick: string };
+  server: { icon: any; label: string; pick: string };
+};
+
+export function SaveConflictPrompt({ conflict, sides, onAnswer, closeModal }: {
+  conflict: SaveConflict; sides?: ConflictSides;
+  onAnswer: (a: ConflictAnswer) => void; closeModal?: () => void;
 }) {
   const answered = useRef(false);
   const primaryRef = useRef<any>(null);
@@ -85,10 +104,12 @@ export function SaveConflictPrompt({ conflict, onAnswer, closeModal }: {
   // leaves the prompt reachable by mouse only. Re-claim it a few times until
   // it sticks.
   useEffect(() => {
-    const ts = [60, 250, 600, 1200].map((ms) => setTimeout(() => {
+    // The first try is unconditional: the panel's autoFocus lands on the first
+    // button, and the prompt starts on the newer save.
+    const ts = [60, 250, 600, 1200].map((ms, i) => setTimeout(() => {
       const panel = panelRef.current;
       const cur = _gpFocusEl();
-      if (panel && cur && panel.contains?.(cur)) return;
+      if (i && panel && cur && panel.contains?.(cur)) return;
       const el = primaryRef.current || panel;
       if (el) _forceGamepadFocus(el);
     }, ms));
@@ -96,7 +117,13 @@ export function SaveConflictPrompt({ conflict, onAnswer, closeModal }: {
   }, []);
 
   const other = conflict.server.device || 'RomM';
+  const { explains, local, server } = sides || {
+    explains: conflict.untracked ? t('conflict.differ') : t('conflict.changedBoth', { other }),
+    local: { icon: <FaDesktop size={13} />, label: t('settings.thisDevice'), pick: t('conflict.keepMine') },
+    server: { icon: <FaCloud size={13} />, label: other, pick: t('conflict.useOthers', { other }) },
+  };
   const serverNewer = new Date(conflict.server.updated_at) > new Date(conflict.local.updated_at);
+  const localNewer = new Date(conflict.local.updated_at) > new Date(conflict.server.updated_at);
   const by = gap(conflict.local.updated_at, conflict.server.updated_at);
 
   return (
@@ -132,21 +159,21 @@ export function SaveConflictPrompt({ conflict, onAnswer, closeModal }: {
             </div>
             <div style={{ fontSize: '20px', fontWeight: 800, marginTop: '4px' }}>{conflict.game}</div>
             <div style={{ fontSize: '13px', color: V2.fg2, marginTop: '4px' }}>
-              {t('conflict.changedBoth', { other })}
+              {explains}
             </div>
           </div>
 
           <div style={{ display: 'flex', gap: '10px' }}>
-            <Side icon={<FaDesktop size={13} />} label={t('settings.thisDevice')} side={conflict.local} newer={!serverNewer} by={by} />
-            <Side icon={<FaCloud size={13} />} label={other} side={conflict.server} newer={serverNewer} by={by} />
+            <Side icon={local.icon} label={local.label} side={conflict.local} newer={localNewer} by={by} />
+            <Side icon={server.icon} label={server.label} side={conflict.server} newer={serverNewer} by={by} />
           </div>
 
 
           <Focusable flow-children="horizontal" style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', flexWrap: 'nowrap' }}>
-            <GameActionButton icon={<FaDesktop size={13} />} label={t('conflict.keepMine')}
+            <GameActionButton icon={local.icon} label={local.pick}
               variant="surface" focusRef={serverNewer ? undefined : primaryRef}
               onClick={() => answer('local')} />
-            <GameActionButton icon={<FaCloud size={13} />} label={t('conflict.useOthers', { other })}
+            <GameActionButton icon={server.icon} label={server.pick}
               variant="surface" focusRef={serverNewer ? primaryRef : undefined}
               onClick={() => answer('server')} />
           </Focusable>
@@ -161,19 +188,38 @@ export function SaveConflictPrompt({ conflict, onAnswer, closeModal }: {
 // Held on globalThis so a second copy of this module (a hot reload in dev)
 // shares it: otherwise the old copy's watcher stacks its own prompt over a
 // launch's, the answer goes to that one, and the launch never resumes.
-const _shared: { deferred: Set<string>; open: boolean } =
+const _shared: { deferred: Set<string>; open: boolean; withdraw?: () => void } =
   ((globalThis as any).__ludoSaveConflict ??= { deferred: new Set<string>(), open: false });
 const _deferred = _shared.deferred;
 
-export function askSaveConflict(conflict: SaveConflict): Promise<ConflictAnswer> {
+/** Ask about a save. With ``sides``: about two saves on this device. */
+export function askSaveConflict(conflict: SaveConflict, sides?: ConflictSides): Promise<ConflictAnswer> {
   _shared.open = true;
   return new Promise((resolve) => {
-    showModal(<SaveConflictPrompt conflict={conflict} onAnswer={(a) => {
+    const shown = showModal(<SaveConflictPrompt conflict={conflict} sides={sides} onAnswer={(a) => {
       _shared.open = false;
+      _shared.withdraw = undefined;
       if (a === 'later') _deferred.add(conflict.id);
       resolve(a);
     }} />);
+    _shared.withdraw = () => {
+      _shared.open = false;
+      _shared.withdraw = undefined;
+      shown?.Close?.();
+      resolve('later');
+    };
   });
+}
+
+// Never while something is played, paused or not: over a game, or its menu,
+// the next press would answer it. A question left open when a game starts is
+// taken back unanswered; the end of the game asks again (watchSaveConflicts).
+let _asking = false;   // the open question is the watcher's, not a launch's
+beforeMenu.add(() => _shared.withdraw?.());
+
+async function playing(): Promise<boolean> {
+  if (menuOpen()) return true;
+  return !!(await gameRunning())?.running;
 }
 
 async function pollOnce() {
@@ -182,7 +228,13 @@ async function pollOnce() {
   try { list = (await getSaveConflicts()) || []; } catch { return; }
   const next = list.find((c) => c.prompt && !_deferred.has(c.id));
   if (!next || _shared.open) return;
-  const a = await askSaveConflict(next);
+  try { if (await playing()) return; } catch { return; }
+  if (_shared.open || menuOpen()) return;
+  _asking = true;
+  const watch = setInterval(async () => {
+    try { if ((await playing()) && _asking) _shared.withdraw?.(); } catch { /* looked at again */ }
+  }, 2000);
+  const a = await askSaveConflict(next).finally(() => { _asking = false; clearInterval(watch); });
   if (a !== 'later') resolveSaveConflict(next.id, a).catch(() => { });
 }
 
@@ -191,7 +243,10 @@ async function pollOnce() {
 // After that, the backend's 'conflicts' nudge drives it (see push.ts): the
 // interval is only the pace against a backend that can't nudge.
 export function watchSaveConflicts(intervalMs = 4000, firstMs = 8000): () => void {
-  let stop: (() => void) | undefined;
-  const first = setTimeout(() => { pollOnce(); stop = watchTopic('conflicts', pollOnce, intervalMs, 30000); }, firstMs);
-  return () => { clearTimeout(first); stop?.(); };
+  let stops: (() => void)[] = [];
+  const first = setTimeout(() => {
+    pollOnce();
+    stops = [watchTopic('conflicts', pollOnce, intervalMs, 30000), watchTopic('game', pollOnce, 30000, 30000)];
+  }, firstMs);
+  return () => { clearTimeout(first); stops.forEach((stop) => stop()); };
 }

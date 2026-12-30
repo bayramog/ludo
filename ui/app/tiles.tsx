@@ -740,7 +740,7 @@ export const GameTile = memo(function GameTile({ game, onOpen, onActiveCover, fo
   // so a stray Y can no longer arm it straight from the grid.
   const openMenu = () => openGameMenu({
     romId: game.rom_id, name: game.name, platform: game.platform, hasCover: game.has_cover,
-    downloaded: dl,
+    downloaded: dl, noFile: !!game.no_server_file,
     primary: {
       label: dl ? (resume ? t('tile.resume') : t('tile.play')) : game.no_server_file ? t('tile.noFile') : t('tile.download'),
       disabled: !dl && (!!game.no_server_file || downloadBlocked),
@@ -1758,7 +1758,9 @@ export function CardRow({ icon, title, count, onNearEnd, children }:
   });
 
   return (
-    <section style={{ marginBottom: '22px' }}>
+    // A named group: a screen reader says the title on entering the row, and
+    // not again for each tile in it.
+    <section role="group" aria-label={title} style={{ marginBottom: '22px' }}>
       <header style={{
         display: 'flex', alignItems: 'center', gap: '10px',
         padding: '0 16px', marginBottom: '12px', color: V2.fg2,

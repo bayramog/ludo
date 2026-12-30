@@ -163,6 +163,14 @@ def test_matching():
     found = proc_watch.ProcWatch(self_pid=1).scan()
     check('a name holding parens and spaces parses', found['eden'], {51})
 
+    fp = FakeProc()
+    # The emulator's AppImage and itself; its launcher, as EmuDeck names it, and that itself.
+    for pid, name in enumerate(('Shadps4-sdl.App', 'shadPS4:Main', 'Shadps4-qt.AppI',
+                                'shadPS4QtLaunch'), 60):
+        fp.add(pid, name, [name])
+    found = proc_watch.ProcWatch(self_pid=1).scan()
+    check("shadPS4 is not its launcher's window", found['shadps4'], {60, 61})
+
 
 def test_same_rules_as_old_check():
     """Every process the old psutil check judged, the scanner judges alike."""
@@ -223,7 +231,7 @@ def test_poll_cheap_while_running():
     up = w.poll()
     check('idle: nothing up', up, {'retroarch': False, 'eden': False, 'cemu': False, 'xemu': False,
                                 'rpcs3': False, 'ryujinx': False, 'xenia': False,
-                                'pcsx2': False, 'vita3k': False, 'shadps4': False})
+                                'pcsx2': False, 'vita3k': False, 'shadps4': False, 'dolphin': False})
     check('idle: every poll is a full scan', (w.poll(), w.full_scans)[1], 2)
     check('idle interval is slower', w.next_interval(False), proc_watch.IDLE_INTERVAL)
 
@@ -272,6 +280,23 @@ def test_poll_cheap_while_running():
     check('cemu turned zombie = closed', w.poll()['cemu'], False)
 
 
+def test_steam_game():
+    fp = FakeProc()
+    game = ['/home/u/.local/share/Steam/ubuntu12_32/reaper', 'SteamLaunch', 'AppId=620', '--', 'x']
+    fp.add(400, 'reaper', ['reaper', 'something', 'else'])
+    fp.add(401, 'python3', game)
+    check('no Steam game', proc_watch.steam_game_running(), False)
+    fp.add(402, 'reaper', game, state='Z')
+    check('one that has ended', proc_watch.steam_game_running(), False)
+    fp.add(403, 'reaper', game)
+    check('a Steam game', proc_watch.steam_game_running(), True)
+    fp.kill(403)
+    # Ludo as a Steam shortcut: the reaper is above this very process.
+    fp.add(1, 'reaper', game)
+    fp.add(os.getpid(), 'python3')
+    check('Ludo itself started from Steam', proc_watch.steam_game_running(), False)
+
+
 def test_expect_launch():
     fp = FakeProc()
     clock = Clock()
@@ -296,7 +321,7 @@ def test_expect_launch():
 
 class ScriptedWatch:
     """Stands in for ProcWatch: replays a list of (retroarch, eden, cemu, xemu,
-    rpcs3, ryujinx, xenia, pcsx2, vita3k, shadps4)."""
+    rpcs3, ryujinx, xenia, pcsx2, vita3k, shadps4, dolphin)."""
 
     def __init__(self, steps, done):
         self.steps, self.done, self.i = steps, done, 0
@@ -369,9 +394,9 @@ def test_monitor_loop():
     check('close syncs fire for each emulator', syncs,
           ['RetroArch closed', 'Eden closed', 'Cemu closed', 'xemu closed',
            'RPCS3 closed', 'Ryujinx closed', 'Xenia closed', 'PCSX2 closed',
-           'Vita3K closed', 'shadPS4 closed'])
+           'Vita3K closed', 'shadPS4 closed', 'Dolphin closed'])
     check('network asked only while RetroArch runs', len(net), 2)
-    check('game event on each change only', len(published), 20)
+    check('game event on each change only', len(published), 22)
     check('play sessions see every tick', observed[:len(steps)],
           [any(s) for s in steps])
 
@@ -383,6 +408,7 @@ def main():
         test_same_rules_as_old_check()
         test_cmdline_read_once()
         test_poll_cheap_while_running()
+        test_steam_game()
         test_expect_launch()
         test_monitor_loop()
     finally:

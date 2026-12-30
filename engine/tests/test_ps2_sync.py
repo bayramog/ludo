@@ -97,7 +97,9 @@ def manager(tmp, games, cards=(), mode='flat', running=False, server=None,
     def download(save_id, kind, target, **kw):
         Path(target).write_bytes(server)
         return True
-    m.romm_client = type('C', (), {'download_save_by_id': staticmethod(download)})()
+    m.romm_client = type('C', (), {
+        'download_save_by_id': staticmethod(download),
+        'confirm_save_downloaded': staticmethod(lambda *a, **k: True)})()
     return m
 
 

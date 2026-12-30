@@ -70,6 +70,41 @@ export const listEmulatorBuilds = callable<[string], {
 // Eden or Ryujinx for Switch games. Copies the saves over to the one picked.
 export const setSwitchEmulator = callable<[string], {
   success: boolean; status: string; copied?: number }>("set_switch_emulator");
+/** An emulator or core Ludo can set the console language of. Its choice:
+ *  '' follows the one for all, else like that one. */
+export type EmulatorSettings = {
+  key: string; name: string; choice: string;
+  /** Does it run any of the user's games? */
+  used: boolean;
+  /** The one it is in now, '' when that can't be told. */
+  language: string;
+  languages: string[];
+  /** Its own console region, '' for the one that goes with its language. */
+  region_choice: string;
+  /** The region it is set to now, and the one its language gives. */
+  region: string; region_auto: string;
+  /** Empty when the emulator has no region to set. */
+  regions: string[];
+};
+export type EmulatorSettingResult = { key: string; name: string;
+  status: "changed" | "already" | "restored" | "untouched" | "running" | "no-config" | "unsupported" | "failed" };
+export type AllEmulatorSettings = {
+  success: boolean; message?: string;
+  /** For all of them: 'off', 'system' or a language code. */
+  choice: string;
+  /** This machine's own language, '' when unknown. */
+  system: string;
+  languages: string[]; emulators: EmulatorSettings[];
+  /** The emulators and cores in use with nothing to set. */
+  others: { key: string; name: string }[];
+};
+export const getEmulatorLanguages = callable<[], AllEmulatorSettings>("get_emulator_languages");
+/** For one emulator, or 'default' for all without a choice of their own. */
+export const setEmulatorLanguage = callable<[string, string],
+  AllEmulatorSettings & { results?: EmulatorSettingResult[] }>("set_emulator_language");
+/** For one emulator, '' for the region of its language. */
+export const setEmulatorRegion = callable<[string, string],
+  AllEmulatorSettings & { results?: EmulatorSettingResult[] }>("set_emulator_region");
 export const setEmulatorBuild = callable<[string, string], any>("set_emulator_build");
 export const scanWindowsEmulators = callable<[string, string], {
   success: boolean; builds: EmulatorBuild[]; truncated?: boolean; skipped?: number;
@@ -98,10 +133,15 @@ export const setSteamTile = callable<[boolean, string, string, string], any>("se
 // Per-game Steam shortcuts (#105). Desktop writes shortcuts.vdf through
 // setGameSteamShortcut; the Deck plugin creates live shortcuts itself and
 // reports them with recordGameSteamShortcut.
+export const getGameLaunchInfo = callable<[number], any>("get_game_launch_info");
 export const getGameSteamShortcut = callable<[number], any>("get_game_steam_shortcut");
 export const setGameSteamShortcut = callable<[number, boolean, string, string, string], any>("set_game_steam_shortcut");
 export const getGameSteamArt = callable<[number], any>("get_game_steam_art");
 export const recordGameSteamShortcut = callable<[number, (number | null)], any>("record_game_steam_shortcut");
+export const getSteamAutoAdd = callable<[], boolean>("get_steam_auto_add");
+export const setSteamAutoAdd = callable<[boolean], boolean>("set_steam_auto_add");
+export const getPendingSteamAdds = callable<[], number[]>("get_pending_steam_adds");
+export const finishSteamAdd = callable<[number], boolean>("finish_steam_add");
 export const getPendingSteamShortcutRemovals = callable<[], any>("get_pending_steam_shortcut_removals");
 export const getCoreMappings = callable<[], any>("get_core_mappings");
 export const setCoreOverride = callable<[string, string], any>("set_core_override");
@@ -109,7 +149,39 @@ export const downloadCore = callable<[string], any>("download_core");
 export const getEmulatorStatus = callable<[boolean?], any>("get_emulator_status");
 export const repairEmulatorPaths = callable<[string[]?], any>("repair_emulator_paths");
 export const installEmulator = callable<[], any>("install_emulator");
+/** One of the emulators marked `installable`, from Flathub. */
+export const installStandaloneEmulator = callable<[string], { success: boolean; reason?: string }>("install_standalone_emulator");
 export const emulatorInstallState = callable<[], any>("emulator_install_state");
+// Newer builds of the emulators and cores installed here, and the run that
+// installs them. `group` says which kind an update is.
+export type EmulatorUpdate = {
+  id: string; group: string; name: string; current: string; latest: string; size: number;
+  open_after?: boolean;
+  // Installed for the whole system, which this Ludo may not touch.
+  desktop_only?: boolean;
+  // The version the user went back from: theirs to pick, no longer suggested.
+  held?: boolean;
+};
+/** What can go back: `latest` is the older version, `size` the room it takes. */
+export type PreviousVersion = EmulatorUpdate & { crashed?: boolean };
+export type EmulatorUpdatesState = {
+  success: boolean; items: EmulatorUpdate[]; previous?: PreviousVersion[]; checked_at: number; stale: boolean;
+  failed_groups: string[]; auto_check: boolean;
+  run: {
+    active: boolean; id: string; name: string; percent: number | null;
+    bytes_done: number; bytes_total: number; position: number; count: number;
+    failed: { id: string; group: string; name: string; why: string; message: string; message_key?: string }[];
+    // On hold until the game that is open closes.
+    waiting: boolean;
+    // Going back to an older version rather than updating.
+    back?: boolean;
+  };
+};
+export const emulatorUpdates = callable<[boolean], EmulatorUpdatesState>("emulator_updates");
+export const updateEmulators = callable<[string[]], { success: boolean; reason?: string }>("update_emulators");
+export const rollbackEmulator = callable<[string], { success: boolean; reason?: string }>("rollback_emulator");
+export const forgetPreviousVersion = callable<[string], { success: boolean }>("forget_previous_version");
+export const setEmulatorUpdateCheck = callable<[boolean], any>("set_emulator_update_check");
 // Folder-only setter — save_config is the wizard's, and rewrites credentials.
 export const setLibraryPaths = callable<[
   roms?: string, saves?: string, bios?: string, exe?: string,
@@ -199,10 +271,28 @@ export const getResumeStateEnabled = callable<[], boolean>("get_resume_state_ena
 export const setResumeStateEnabled = callable<[boolean], boolean>("set_resume_state_enabled");
 export const getSaveStateOnQuit = callable<[], boolean>("get_save_state_on_quit");
 export const setSaveStateOnQuit = callable<[boolean], boolean>("set_save_state_on_quit");
+export const getInGameCombo = callable<[], string[]>("get_ingame_combo");
+export const setInGameCombo = callable<[string[]], string[]>("set_ingame_combo");
 export const getStateThumbnails = callable<[number[], (boolean)?], any>("get_state_thumbnails");
 // BIOS inventory: what RomM holds per platform vs. what's in RetroArch's system
 // dir. Distinct from get_bios_status, which reports background download progress.
 export const getBiosInventory = callable<[(boolean)?], any>("get_bios_inventory");
+// What RomM changed in a platform's BIOS files since they were downloaded.
+export type BiosChange = { kind: "added" | "changed" | "renamed" | "removed"; name: string; old: string; size: number;
+  /** The Switch only: known to be a later version. */ newer?: boolean };
+const biosCheck = callable<[string, boolean], { success: boolean; running?: boolean; checked: boolean; changes: BiosChange[] }>("check_bios_sync");
+const biosSync = callable<[string, BiosChange[], boolean], { success: boolean; running?: boolean; done: number; failed: string[] }>("sync_bios");
+// Each goes on in the background: asked for again until it is done.
+async function untilDone<R extends { running?: boolean }>(ask: (start: boolean) => Promise<R>): Promise<R> {
+  let r = await ask(true);
+  while (r?.running) {
+    await new Promise((done) => setTimeout(done, 700));
+    r = await ask(false);
+  }
+  return r;
+}
+export const checkBiosSync = (slug: string) => untilDone((start) => biosCheck(slug, start));
+export const syncBios = (slug: string, changes: BiosChange[]) => untilDone((start) => biosSync(slug, changes, start));
 export const downloadBios = callable<[string, (string)?], any>("download_bios");
 // Switch firmware is an Eden-tree install, not a BIOS-directory drop, so it has
 // its own call rather than riding download_bios. See install_switch_firmware.
@@ -245,3 +335,29 @@ export const getRecapDue = callable<[], any>("get_recap_due");
 export const dismissRecap = callable<[month: string], any>("dismiss_recap");
 export const setMostPlayedHome = callable<[boolean], any>("set_most_played_home");
 export const setRecapAuto = callable<[boolean], any>("set_recap_auto");
+
+// The in-game menu (ludo_app/ingame_menu.py).
+export type InGameInfo = {
+  success: boolean; rom_id: number; name: string; platform: string;
+  picture: string | null;
+  /** The picture is of the game alone, which had this many pixels of the screen. */
+  game_size?: [number, number] | null;
+  last_saved: number | null; can_save: boolean; can_restart: boolean; synced: boolean; port: number | null; discs: string[]; disc: number;
+  /** RetroArch plays it, which has a menu of its own. */
+  own_menu?: boolean;
+};
+export type InGameState = {
+  slot: number; time: number; before_loading: boolean; other_core: boolean; picture: string | null;
+};
+type Done = { success: boolean };
+export const ingameOpen = callable<[combo: boolean], InGameInfo>("ingame_open");
+export const ingameRunning = callable<[], { running: boolean; combo?: string[] }>("ingame_running");
+export const ingameStates = callable<[], { success: boolean; states?: InGameState[] }>("ingame_states");
+export const ingameSave = callable<[], Done & { time?: number }>("ingame_save");
+export const ingameLoad = callable<[number], Done>("ingame_load");
+export const ingameRestart = callable<[], Done>("ingame_restart");
+export const ingameOwnMenu = callable<[], Done>("ingame_own_menu");
+export const ingameDisc = callable<[number], Done>("ingame_disc");
+export const ingamePause = callable<[], Done>("ingame_pause");
+export const ingameResume = callable<[settled?: boolean], Done>("ingame_resume");
+export const ingameExit = callable<[boolean], Done & { saved?: boolean }>("ingame_exit");

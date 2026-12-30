@@ -83,8 +83,15 @@ def test_core_candidates_keep_their_platform_and_route(core, routes):
 def test_standalone_and_bundle_routes_have_a_windows_review(core, routes):
     specs = next(n.value for n in core.body if isinstance(n, ast.Assign)
                  and any(getattr(t, "id", None) == "STANDALONE_EMULATORS" for t in n.targets))
-    assert {ast.literal_eval(k) for k in specs.keys} <= routes.keys()
-    for module in ("pcsx2_standalone", "rpcs3_standalone"):
+    def spec_key(key):
+        if isinstance(key, ast.Attribute) and key.attr == "KEY" and isinstance(key.value, ast.Name):
+            tree = ast.parse((ENGINE / f"{key.value.id}.py").read_text(encoding="utf-8"))
+            return next(ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
+                        and any(getattr(t, "id", None) == key.attr for t in n.targets))
+        return ast.literal_eval(key)
+
+    assert {spec_key(k) for k in specs.keys} <= routes.keys()
+    for module in ("pcsx2_standalone", "rpcs3_standalone", "dolphin_standalone"):
         tree = ast.parse((ENGINE / f"{module}.py").read_text(encoding="utf-8"))
         keys = {ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
                 and isinstance(n.value, ast.Constant)

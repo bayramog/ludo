@@ -32,6 +32,7 @@
 // already documented in gamepad_bridge.py and preload.cjs.
 
 const fs = require("fs");
+const path = require("path");
 const { spawnSync } = require("child_process");
 
 // Developer logging, same switch the backend uses (LUDO_DEBUG=1 — see
@@ -44,6 +45,8 @@ const { findNativePads } = require("./native-pads.cjs");
 const OK = 1, CANCEL = 2, SECONDARY = 3, OPTIONS = 4;
 const START = 5, SELECT = 6, TRIGGER_LEFT = 7, TRIGGER_RIGHT = 8;
 const BUMPER_LEFT = 9, BUMPER_RIGHT = 10;
+// Only for the in-game menu's combination: the plugin UI has no use for them.
+const STICK_LEFT = 15, STICK_RIGHT = 16;
 
 // struct input_event = struct timeval (2×64-bit on a 64-bit kernel) + __u16 type
 // + __u16 code + __s32 value. Electron ships 64-bit builds only, so 24 bytes.
@@ -62,6 +65,8 @@ const KEY_MAP = {
   0x139: TRIGGER_RIGHT, // BTN_TR2
   0x13a: SELECT,        // BTN_SELECT (Back/View)
   0x13b: START,         // BTN_START  (Start/Menu)
+  0x13d: STICK_LEFT,    // BTN_THUMBL (L3)
+  0x13e: STICK_RIGHT,   // BTN_THUMBR (R3)
 };
 
 // Per-pad KEY_MAP overrides, keyed by "vendor:product" (lowercase hex). The
@@ -82,6 +87,7 @@ function keyMapFor(pad) {
 const DPAD_KEYS = { 0x220: "up", 0x221: "down", 0x222: "left", 0x223: "right" };
 
 const ABS_X = 0x00, ABS_Y = 0x01, ABS_Z = 0x02, ABS_RZ = 0x05;
+const ABS_RX = 0x03, ABS_GAS = 0x09, ABS_BRAKE = 0x0a;
 const ABS_HAT0X = 0x10, ABS_HAT0Y = 0x11;
 
 // Stick deflection past which a direction counts as pressed, as a FRACTION of the
@@ -89,6 +95,24 @@ const ABS_HAT0X = 0x10, ABS_HAT0Y = 0x11;
 const STICK_DEADZONE = 0.6;
 // Analog triggers, same 0.3 threshold the other two paths use.
 const TRIGGER_ON = 0.3;
+
+// Which axes are a pad's triggers. Z and RZ on most; but where the kernel has GAS
+// and BRAKE those are, and Z/RZ are the right stick (an Xbox pad on Bluetooth:
+// read as triggers, both sat half pulled for ever). No RX at all says the same.
+// `caps`: the low word of what axes it has, 0 when that couldn't be read.
+function triggerAxes(caps) {
+  const has = (code) => (caps >>> code & 1) === 1;
+  if (has(ABS_GAS) || has(ABS_BRAKE)) return { [ABS_BRAKE]: TRIGGER_LEFT, [ABS_GAS]: TRIGGER_RIGHT };
+  if (caps && !has(ABS_RX)) return {};
+  return { [ABS_Z]: TRIGGER_LEFT, [ABS_RZ]: TRIGGER_RIGHT };
+}
+
+function axesOf(node) {
+  try {
+    const words = fs.readFileSync(`/sys/class/input/${path.basename(node)}/device/capabilities/abs`, "ascii");
+    return Number(BigInt(`0x${words.trim().split(/\s+/).pop()}`) & 0xffffffffn);
+  } catch { return 0; }
+}
 
 // Axis ranges differ per pad and guessing them is not survivable, so ASK the
 // kernel: EVIOCGABS reports each axis's real minimum, maximum and current value.
@@ -146,7 +170,7 @@ function normalizeStick(seen, code, value, abs) {
 // of milliseconds when a controller is plugged in, and nothing at all after.
 function absInfoFor(node, python) {
   if (!python) return null;
-  const codes = [ABS_X, ABS_Y];
+  const codes = [ABS_X, ABS_Y, ABS_Z, ABS_RZ, ABS_GAS, ABS_BRAKE];
   const script = `
 import fcntl, json, struct, sys
 out = {}
@@ -192,7 +216,9 @@ print(json.dumps(out))
 // here the running maximum IS safe — rest stays 0 no matter what scale we assume,
 // which is what made it unsafe for a centred stick. Require a little travel
 // before trusting it so sensor noise can't cross the threshold.
-function normalizeTrigger(seen, code, value) {
+function normalizeTrigger(seen, code, value, abs) {
+  const info = abs && abs[code];
+  if (info) return (value - info.min) / (info.max - info.min);
   let s = seen.get(code);
   if (!s) { s = { max: 0 }; seen.set(code, s); }
   if (value > s.max) s.max = value;
@@ -203,9 +229,8 @@ function normalizeTrigger(seen, code, value) {
 // One open pad: its evdev fd plus the state needed to emit only CHANGES.
 class PadReader {
   constructor(node, emit, python, pad) {
-    this.node = node;
-    this.emit = emit;
-    this.keyMap = keyMapFor(pad);
+    this.setup(node, emit, pad);
+    this.triggers = triggerAxes(axesOf(node));
     // The kernel's own axis ranges, so a stick at rest normalises to ~0 whatever
     // scale the pad uses. null when the query could not run — normalizeStick
     // falls back to its guesses then.
@@ -216,12 +241,29 @@ class PadReader {
     // Non-blocking turns "nothing queued" into an EAGAIN we skip over.
     this.fd = fs.openSync(node, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
     this.buf = Buffer.alloc(EVENT_SIZE * 64);
+  }
+
+  setup(node, emit, pad) {
+    this.node = node;
+    this.emit = emit;
+    this.keyMap = keyMapFor(pad);
     this.axisSeen = new Map();  // per-axis observed range, for the scalers above
     this.held = new Set();     // GamepadButtonIds currently down
     this.dir = null;           // last emitted direction
     this.axis = { x: 0, y: 0 };   // left stick, normalized
     this.hat = { x: 0, y: 0 };    // d-pad
     this.dpad = { up: false, down: false, left: false, right: false };
+  }
+
+  // One whose events are handed to it (ingame.cjs) instead of read here.
+  // `device` is the evdev node to ask about the axes.
+  static fed(name, emit, python, pad, device) {
+    const r = Object.create(PadReader.prototype);
+    r.setup(name, emit, pad);
+    r.triggers = triggerAxes(axesOf(device));
+    r.abs = absInfoFor(device, python);
+    r.fd = null;
+    return r;
   }
 
   close() {
@@ -233,7 +275,7 @@ class PadReader {
     // buttons above is not enough on its own: a node that disappears while the
     // UI still carries its direction would leave that direction pinned forever.
     this.emit.gone(this.node);
-    try { fs.closeSync(this.fd); } catch { /* already gone */ }
+    if (this.fd !== null) try { fs.closeSync(this.fd); } catch { /* already gone */ }
     this.fd = null;
   }
 
@@ -275,9 +317,10 @@ class PadReader {
       case ABS_HAT0X: this.hat.x = Math.sign(value); break;
       case ABS_HAT0Y: this.hat.y = Math.sign(value); break;
       // Analog triggers: 0..max, so scale then threshold into a button.
-      case ABS_Z: this.setButton(TRIGGER_LEFT, normalizeTrigger(this.axisSeen, code, value) > TRIGGER_ON); break;
-      case ABS_RZ: this.setButton(TRIGGER_RIGHT, normalizeTrigger(this.axisSeen, code, value) > TRIGGER_ON); break;
-      default: break;
+      default: {
+        const id = this.triggers[code];
+        if (id !== undefined) this.setButton(id, normalizeTrigger(this.axisSeen, code, value, this.abs) > TRIGGER_ON);
+      }
     }
   }
 
@@ -373,4 +416,4 @@ function startNativeInput(emit, python) {
   };
 }
 
-module.exports = { startNativeInput, keyMapFor, PadReader };
+module.exports = { startNativeInput, keyMapFor, triggerAxes, PadReader };

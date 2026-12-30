@@ -24,11 +24,14 @@ import {
   callable,
   toaster,
 } from "@ludo/host";
-import { FaSync, FaCog } from "react-icons/fa";
+import { FaSync, FaCog, FaPause } from "react-icons/fa";
 import { BsGearFill } from "react-icons/bs";
 import { notifyLibraryRefreshed } from "./app";
 import { getServiceStatusLite } from "./app/rpc";
 import { watchTopic } from "./app/push";
+import { ingameRunning } from "./app/rpc";
+import { openMenu } from "./app/ingame";
+import { buttonsText } from "./app/ingameButtons";
 import { openInLibrary } from "./app/nav";
 import { ROMM_ICON } from "./romm-icon";
 import { useActiveDownloads, useDownloadProgress, useQueuedDownloads, watchProgress } from "./app/downloads";
@@ -151,6 +154,8 @@ export function QuickAccessPanel() {
         </div>
       </PanelSectionRow>
 
+      <GameMenuRow />
+
       <ActivityRows status={status} />
 
       <PanelSectionRow>
@@ -174,9 +179,41 @@ export function QuickAccessPanel() {
 // download rows follow the shared progress store (pushed, not polled).
 const _rowStyle = { display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.85em', padding: '2px 0', color: '#d1d5db' } as const;
 
+// Another way to the in-game menu than holding its buttons.
+function GameMenuRow() {
+  const [running, setRunning] = useState(false);
+  const [combo, setCombo] = useState<string[]>([]);
+  useEffect(() => {
+    const look = async () => {
+      const r = await ingameRunning();
+      setRunning(r?.running === true);
+      setCombo(r?.combo ?? []);
+    };
+    void look().catch(() => { });
+    return watchTopic('game', look, 2000, 5000);
+  }, []);
+  if (!running) return null;
+  return (
+    <PanelSectionRow>
+      <ButtonItem
+        layout="below"
+        description={combo.length ? `Or hold ${buttonsText(combo)} in the game.` : undefined}
+        onClick={() => { Navigation.CloseSideMenus(); setTimeout(() => { void openMenu(); }, 300); }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+          <FaPause size={14} />
+          <span>Game menu</span>
+        </div>
+      </ButtonItem>
+    </PanelSectionRow>
+  );
+}
+
 function DownloadRow({ romId, name }: { romId: number; name: string }) {
   const p = useDownloadProgress(romId, true);
   const pct = p?.state === 'installing' ? 'Installing' : `${p?.percent ?? 0}%`;
+  // On its own line: beside the name it would leave the name no room.
+  const step = p?.state === 'downloading' || p?.state === 'extracting' ? p.message : '';
   return (
     <PanelSectionRow>
       <div style={{ ..._rowStyle, flexDirection: 'column', alignItems: 'stretch', gap: '4px' }}>
@@ -187,6 +224,7 @@ function DownloadRow({ romId, name }: { romId: number; name: string }) {
         <div style={{ height: '3px', borderRadius: '2px', background: 'rgba(255,255,255,0.12)', overflow: 'hidden' }}>
           <div style={{ height: '100%', width: `${p?.exact ?? p?.percent ?? 0}%`, background: '#8b74e8', transition: 'width 0.25s linear' }} />
         </div>
+        {step && <div style={{ fontSize: '0.9em', color: '#9ca3af' }}>{step}</div>}
       </div>
     </PanelSectionRow>
   );

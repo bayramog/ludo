@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from romm_sync_engine import libretro_systems, shadps4, sync_core  # noqa: E402
+from romm_sync_engine.emulator_config.retroarch import CORES  # noqa: E402
 from romm_sync_engine.sync_core import AutoSyncManager, RetroArchInterface  # noqa: E402
 from romm_sync_engine.unit_channels import Ps4Unit  # noqa: E402
 from test_ps4_saves import TITLE, WORLD, game, save, write  # noqa: E402
@@ -129,10 +130,7 @@ class Launch(Base):
                 self.ra.launch_game(self.game, 'PlayStation 4', core, platform_slug='ps4')
             self.assertEqual(popen.call_args[1]['stdout'], kept)
 
-    @unittest.skipUnless((Path(sync_core.__file__).parent / 'emulator_config/retroarch.py').is_file(),
-                         'This branch predates emulator language configuration')
     def test_the_game_language_reaches_it(self):
-        from romm_sync_engine.emulator_config.retroarch import CORES
         core = CORES['shadps4']
         self.assertEqual((core.folder, core.option), ('shadPS4', 'shadps4_console_language'))
         self.assertEqual(core.languages['en'][0], '1')

@@ -26,6 +26,8 @@ const REPO = resolve(HERE, "../..");
  * bundle, so the Decky shell gets a stub in its place.
  */
 async function loadShell(entry, { deckyUi } = {}) {
+  // The desktop router reads the initial path when its module loads.
+  if (entry === DESKTOP) globalThis.window.location ??= { pathname: "/" };
   const stub = deckyUi
     ? {
         name: "stub-decky",
@@ -49,7 +51,8 @@ async function loadShell(entry, { deckyUi } = {}) {
             contents: `
               export const callable = (m) => async (...a) => {
                 (globalThis.__rpcCalls ??= []).push([m, a]);
-                return globalThis.__rpcReply?.[m] ?? null;
+                const reply = globalThis.__rpcReply?.[m];
+                return (typeof reply === "function" ? reply(...a) : reply) ?? null;
               };
               export const toaster = {
                 toast: (o) => (globalThis.__toasts ??= []).push(o),
@@ -60,6 +63,10 @@ async function loadShell(entry, { deckyUi } = {}) {
               };
               export const removeEventListener = (e, fn) => {
                 globalThis.__deckyListeners?.[e]?.delete(fn);
+              };
+              export const routerHook = {
+                addRoute: (p, page) => { (globalThis.__routes ??= {})[p] = page; },
+                removeRoute: (p) => { delete globalThis.__routes?.[p]; },
               };`,
             loader: "js",
           }));
@@ -72,6 +79,8 @@ async function loadShell(entry, { deckyUi } = {}) {
     format: "esm",
     write: false,
     platform: "neutral",
+    // Shared UI sources live outside desktop, where the test installs React.
+    nodePaths: [resolve(HERE, "../node_modules")],
     plugins: stub ? [stub] : [],
   });
   // Node caches modules by URL, so give each load a distinct one — otherwise
@@ -178,6 +187,44 @@ test("decky: as a plugin, it owns no process and updates in place", async () => 
   assert.equal(host.capabilities.toastPlacement, false);
   assert.equal(host.app.launchSpec(), null);
   assert.doesNotThrow(() => host.app.quit());
+});
+
+test("decky: the in-game menu is a page over the game, and takes all of itself away", async () => {
+  stubSteam();
+  const asked = [];
+  const win = globalThis.__stubRouter.WindowStore.GamepadUIMainWindowInstance;
+  win.m_history = { location: { pathname: "/apprunning" } };
+  win.Navigate = (p) => { win.m_history.location.pathname = p; };
+  win.CompositionStateStore = {
+    AddMinimumCompositionStateRequest: (s) => asked.push(s),
+    RemoveMinimumCompositionStateRequest: (s) => asked.splice(asked.indexOf(s), 1),
+  };
+  const { host } = await loadShell(DECKY, { deckyUi: true });
+  let combos = 0;
+  const off = host.ingame.onCombo(() => combos++);
+  for (const f of globalThis.__deckyListeners.ludo_changed) { f("game"); f("ingame"); }
+  assert.equal(combos, 1);
+  off();
+  const page = () => null;
+  host.ingame.present(page);
+  await host.ingame.show(1);
+  // Below Steam's own path for a running game, or it is drawn opaque.
+  const at = win.m_history.location.pathname;
+  assert.match(at, /^\/apprunning\/./);
+  assert.equal(globalThis.__routes[at], page);
+  assert.deepEqual(asked, [2]);
+  host.ingame.hide();
+  host.ingame.hide();
+  assert.equal(win.m_history.location.pathname, "/apprunning");
+  assert.deepEqual(asked, []);
+  assert.deepEqual(globalThis.__routes, {});
+  // The player went elsewhere from Steam's menu: they stay there.
+  host.ingame.present(page);
+  await host.ingame.show(1);
+  win.m_history.location.pathname = "/library/home";
+  host.ingame.back();
+  assert.equal(win.m_history.location.pathname, "/library/home");
+  assert.deepEqual(asked, []);
 });
 
 test("decky: the on-screen keyboard is Steam's, and it is reachable", async () => {
@@ -459,6 +506,150 @@ test("decky: our own launch is left alone, and the session end returns focus", a
   assert.equal(host.launcher.consumeReturnFocus(), false, "exactly once");
 
   host.launcher.stop();
+});
+
+// ── A game's own shortcut: platform collection, and a slow launch (#170) ────
+
+/** A Steam with collections, on top of stubSteamClient. The backend's registry
+ *  is kept here too, as get_deck_steam_shortcuts would answer it. */
+function stubGameShortcuts({ collections = [] } = {}) {
+  const apps = {};
+  const calls = stubSteamClient({ shortcuts: apps });
+  const reg = { shortcuts: {}, removals: {} };
+  const store = globalThis.window.collectionStore;
+  const make = (id, displayName, list, extra = {}) => {
+    const c = {
+      id, displayName, bIsDynamic: false, allApps: [...list], ...extra,
+      AsDragDropCollection: () => ({
+        AddApps: (a) => c.allApps.push(...a),
+        RemoveApps: (a) => { c.allApps = c.allApps.filter((x) => !a.some((y) => y.appid === x.appid)); },
+      }),
+      Save: async () => { if (!store.userCollections.includes(c)) store.userCollections.push(c); },
+      Delete: async () => { store.userCollections = store.userCollections.filter((x) => x !== c); },
+    };
+    return c;
+  };
+  store.userCollections = collections.map(([id, name, list = [], extra]) => make(id, name, list, extra));
+  store.NewUnsavedCollection = (name, _filter, list) => make("uc-new", name, list);
+  let next = 5000;
+  Object.assign(globalThis.window.SteamClient.Apps, {
+    AddShortcut: async () => { const id = next++; apps[id] = { appid: id, display_name: "Game" }; return id; },
+    RemoveShortcut: async (id) => { calls.push(["RemoveShortcut", id]); delete apps[id]; },
+  });
+  const saved = {};
+  globalThis.localStorage = { getItem: (k) => saved[k] ?? null, setItem: (k, v) => { saved[k] = String(v); } };
+  globalThis.__rpcReply = {
+    get_deck_steam_shortcuts: () => ({ success: true, shortcuts: { ...reg.shortcuts }, removals: { ...reg.removals } }),
+    record_game_steam_shortcut: (rom, appid) => {
+      delete reg.removals[rom];
+      if (appid == null) delete reg.shortcuts[rom]; else reg.shortcuts[rom] = appid;
+      return { success: true };
+    },
+    get_game_steam_art: () => ({ name: "Game", platform_name: "Nintendo DS", art: {} }),
+    get_session_host_path: () => ({ path: "/x/romm-session-host" }),
+  };
+  return { calls, reg, apps, names: () => store.userCollections.map((c) => [c.displayName, c.allApps.length]) };
+}
+const clearGameStubs = () => { delete globalThis.__rpcReply; delete globalThis.localStorage; };
+
+test("decky: a game's shortcut makes its platform's collection, and takes it away again", async () => {
+  const s = stubGameShortcuts();
+  const { host } = await loadShell(DECKY, { deckyUi: true });
+  assert.equal((await host.launcher.setGameShortcut(7, true)).ok, true);
+  assert.deepEqual(s.names(), [["Nintendo DS", 1]]);
+  assert.equal((await host.launcher.setGameShortcut(8, true)).ok, true);
+  assert.deepEqual(s.names(), [["Nintendo DS", 2]], "the next game joins it");
+  await host.launcher.setGameShortcut(7, false);
+  assert.deepEqual(s.names(), [["Nintendo DS", 1]]);
+  await host.launcher.setGameShortcut(8, false);
+  assert.deepEqual(s.names(), [], "ours goes with its last game");
+  clearGameStubs();
+});
+
+test("decky: the user's own collection is used, and kept when it empties", async () => {
+  const s = stubGameShortcuts({ collections: [
+    ["uc-a", "nintendo ds", [], { bIsDynamic: true }], ["uc-b", "NINTENDO DS"]] });
+  const { host } = await loadShell(DECKY, { deckyUi: true });
+  await host.launcher.setGameShortcut(7, true);
+  assert.deepEqual(s.names(), [["nintendo ds", 0], ["NINTENDO DS", 1]], "not the one Steam fills itself");
+  await host.launcher.setGameShortcut(7, false);
+  assert.deepEqual(s.names(), [["nintendo ds", 0], ["NINTENDO DS", 0]]);
+  clearGameStubs();
+});
+
+test("decky: a Steam whose collections changed still gets the shortcut", async () => {
+  const s = stubGameShortcuts();
+  globalThis.window.collectionStore.NewUnsavedCollection = () => { throw new Error("gone"); };
+  const { host } = await loadShell(DECKY, { deckyUi: true });
+  assert.deepEqual(await host.launcher.setGameShortcut(7, true), { ok: true, installed: true });
+  assert.equal(await host.launcher.hasGameShortcut(7), true);
+  assert.equal(s.reg.shortcuts[7], 5000);
+  clearGameStubs();
+});
+
+test("decky: adding while a sync reads the registry keeps the shortcut", async () => {
+  const s = stubGameShortcuts();
+  const { host } = await loadShell(DECKY, { deckyUi: true });
+  await host.launcher.hasGameShortcut(7);
+  globalThis.__rpcReply.get_deck_steam_shortcuts = async () => {
+    const r = { success: true, shortcuts: { ...s.reg.shortcuts }, removals: {} };
+    await new Promise((done) => setTimeout(done, 30));
+    return r;
+  };
+  const [, added] = await Promise.all([host.launcher.hasGameShortcut(7), host.launcher.setGameShortcut(7, true)]);
+  assert.equal(added.ok, true);
+  await host.launcher.setGameShortcut(7, false);
+  assert.ok(s.calls.some((c) => c[0] === "RemoveShortcut" && c[1] === 5000), "still known, so Steam's copy goes too");
+  clearGameStubs();
+});
+
+test("decky: two games added at once share one new collection", async () => {
+  const s = stubGameShortcuts();
+  const store = globalThis.window.collectionStore;
+  const make = store.NewUnsavedCollection;
+  store.NewUnsavedCollection = (...a) => {
+    const c = make(...a), save = c.Save;
+    c.Save = async () => { await new Promise((r) => setTimeout(r, 30)); await save(); };
+    return c;
+  };
+  const { host } = await loadShell(DECKY, { deckyUi: true });
+  await Promise.all([host.launcher.setGameShortcut(7, true), host.launcher.setGameShortcut(8, true)]);
+  assert.deepEqual(s.names(), [["Nintendo DS", 2]]);
+  clearGameStubs();
+});
+
+test("decky: a deleted game leaves Steam and its collection", async () => {
+  const s = stubGameShortcuts();
+  const { host } = await loadShell(DECKY, { deckyUi: true });
+  await host.launcher.setGameShortcut(7, true);
+  s.reg.removals = { ...s.reg.shortcuts };   // as deleting the game queues it
+  s.reg.shortcuts = {};
+  assert.equal(await host.launcher.hasGameShortcut(7), false);
+  assert.ok(s.calls.some((c) => c[0] === "RemoveShortcut" && c[1] === 5000));
+  assert.deepEqual(s.names(), []);
+  clearGameStubs();
+});
+
+test("decky: a start that first downloads for an hour still runs its own shortcut", async () => {
+  const s = stubGameShortcuts();
+  const { host } = await loadShell(DECKY, { deckyUi: true });
+  await host.launcher.setGameShortcut(7, true);
+  let ready;
+  host.launcher.start({ openLibrary() {}, isOwnRoute: () => true,
+    launchGame: () => new Promise((r) => { ready = r; }) });
+  globalThis.__onGameAction(6, "5000");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(s.calls.some((c) => c[0] === "TerminateApp"));
+  const now = Date.now;
+  try {
+    Date.now = () => now() + 3600 * 1000;
+    assert.equal(await host.launcher.launchTile(7), true);
+    const run = s.calls.find((c) => c[0] === "RunGame");
+    assert.equal(run?.[1], ((5000n << 32n) | 0x2000000n).toString(), "not the Ludo tile");
+  } finally { Date.now = now; }
+  ready();
+  host.launcher.stop();
+  clearGameStubs();
 });
 
 // ── Gamepad focus ───────────────────────────────────────────────────────────

@@ -25,7 +25,7 @@ import requests  # noqa: E402
 
 from romm_sync_engine import sync_core  # noqa: E402
 from romm_sync_engine.sync_core import (  # noqa: E402
-    DownloadCancelledException, RomMClient)
+    DownloadCancelledException, DownloadProgress, RomMClient)
 
 # The backoff is real seconds, and the budget tests spend four of them per
 # case. Nothing here is testing that sleeping works.
@@ -176,6 +176,25 @@ def main():
     check('a restart tells the progress bar to rewind', len(rewinds), 1)
     check('and the bar is told about every byte that landed',
           sum(seen), 4096 + len(BODY))
+
+    # ── the UI hears about another attempt ───────────────────────────────
+    retries = []
+    run([FakeResponse(BODY, die_after=4096), FakeResponse(BODY[4096:], status_code=206)],
+        on_retry=lambda *a: retries.append(a))
+    run([FakeResponse(BODY, die_after=4096, ranges=False), FakeResponse(BODY, ranges=False)],
+        on_retry=lambda *a: retries.append(a))
+    check('a retry says which attempt it is and whether it resumes',
+          retries, [(2, 5, True), (2, 5, False)])
+
+    bar = DownloadProgress(1000, 'game')
+    check('a first attempt is not numbered', 'attempt' in bar.update(100), False)
+    waiting = bar.retrying(2, 5, False)
+    check('while reconnecting, the update says so',
+          (waiting['reconnecting'], waiting['attempt'], waiting['downloaded']), ('restart', 2, 100))
+    bar.rewind(0)
+    after = bar.update(100)
+    check('and the ones after it keep the attempt',
+          (after['attempt'], after['attempts'], 'reconnecting' in after), (2, 5, False))
 
     print()
     if FAILURES:

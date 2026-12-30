@@ -74,6 +74,7 @@ export const RPC_FIXTURES = {
   // does `r.mappings.map(...)`, so an object here threw during render and
   // left a blank page — the exact failure this suite exists to notice.
   get_core_mappings: { success: true, mappings: [], available_cores: [] },
+  get_emulator_languages: { success: true, choice: "off", system: "", languages: [], emulators: [], others: [] },
 
   // ── Library ───────────────────────────────────────────────────────────
   get_library_groups: { success: true, groups: [] },
@@ -129,6 +130,21 @@ const GAME = {
 };
 
 export const POPULATED_FIXTURES = {
+  emulator_updates: {
+    success: true, checked_at: 1792449790, stale: false,
+    failed_groups: [], auto_check: true,
+    items: [
+      { id: "flatpak:x", group: "apps", name: "Emulator X", current: "1.0", latest: "1.1", size: 60e6 },
+      { id: "core:snes9x", group: "cores", name: "snes9x", current: "2026-01-01", latest: "2026-12-25", size: 0 },
+      { id: "core:mgba", group: "cores", name: "mgba", current: "2026-01-01", latest: "2026-12-25", size: 0 },
+    ],
+    previous: [
+      { id: "standalone:pcsx2", group: "standalone", name: "PCSX2", current: "v2.9.263", latest: "v2.9.251", size: 60e6, crashed: true },
+      { id: "core:fceumm", group: "cores", name: "fceumm", current: "2026-12-20", latest: "2026-01-01", size: 5e6 },
+    ],
+    run: { active: false, id: "", name: "", percent: null, bytes_done: 0, bytes_total: 0,
+      position: 0, count: 0, failed: [], waiting: false },
+  },
   // Two standalone emulators beside RetroDECK, so the Emulators page has rows.
   get_emulator_status: {
     success: true, installed: true, kind: "retrodeck",
@@ -136,9 +152,27 @@ export const POPULATED_FIXTURES = {
     standalone: [
       { key: "eden", name: "Eden", installed: true, executable: "/home/t/AppImages/eden.AppImage", platforms: ["switch"] },
       { key: "cemu", name: "Cemu", installed: true, executable: "flatpak:info.cemu.Cemu", platforms: ["wii u"] },
+      { key: "rpcs3", name: "RPCS3", installed: false, executable: null, platforms: [], optional: true, active: false,
+        installable: "PlayStation 3" },
+      { key: "ryujinx", name: "Ryujinx", installed: false, executable: null, platforms: [], active: false, installable: "" },
     ],
     stale_paths: [], save_dirs: {}, bios_dir: "/home/t/bios",
     configured_paths: {}, default_paths: {}, expected_paths: {},
+  },
+  // Eden has a language of its own; Cemu and the core follow the one of all.
+  get_emulator_languages: {
+    success: true, choice: "system", system: "fr", languages: ["fr", "en", "de", "sv"],
+    emulators: [
+      { key: "eden", name: "Eden", used: true, choice: "de", language: "de", languages: ["fr", "en", "de"],
+        region_choice: "jp", region: "jp", region_auto: "eu", regions: ["eu", "us", "jp"] },
+      { key: "cemu", name: "Cemu", used: true, choice: "", language: "fr", languages: ["fr", "en", "de"],
+        region_choice: "", region: "", region_auto: "", regions: [] },
+      { key: "core_snes9x", name: "Snes9x", used: true, choice: "", language: "fr", languages: ["fr", "en", "de"],
+        region_choice: "", region: "eu", region_auto: "eu", regions: ["eu", "us", "jp"] },
+      { key: "ryujinx", name: "Ryujinx", used: false, choice: "", language: "en", languages: ["fr", "en"],
+        region_choice: "", region: "us", region_auto: "eu", regions: ["eu", "us"] },
+    ],
+    others: [{ key: "xemu", name: "xemu" }, { key: "core_mgba", name: "mGBA" }],
   },
   // Enough activity that the Settings page grows as it loads: rows above the
   // ones under test arrive late, which is what a position-based focus memory
@@ -166,7 +200,7 @@ export const POPULATED_FIXTURES = {
     mappings: [{
       slug: "test", platform_name: "Test Platform",
       resolved_core: "snes9x", source: "override", override: "snes9x",
-      retrodeck_default: null, retrodeck_choices: ["snes9x"],
+      retrodeck_default: null, retrodeck_choices: ["snes9x"], emulator: "core_snes9x",
     }],
   },
   get_plugin_stats: {

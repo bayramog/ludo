@@ -36,9 +36,11 @@ from urllib.parse import quote, urljoin
 from romm_sync_engine.settings_file import SETTINGS_ENCODING, read_settings
 from romm_sync_engine.process_lock import ProcessLock
 from romm_sync_engine.owned_tasks import OwnedTasks
-from romm_sync_engine.i18n_msg import Msg
+from romm_sync_engine import download_steps
+from romm_sync_engine.i18n_msg import Msg, msg_fields
 
 from .host import HostProfile
+from .ingame_menu import InGameMenu
 from .install_socket import InstallSocket, ScanSocket
 from .release_token import release_token
 
@@ -107,7 +109,7 @@ try:
         build_sync_status, is_path_validly_downloaded, detect_retrodeck,
         platform_folder_candidates,
         flatpak_app_installed,
-        find_standalone_builds, standalone_spec,
+        INSTALLABLE_STANDALONES, find_standalone_builds, standalone_spec,
         _extract_archive, _archive_member_names, archive_launches_as_is, WIIU_SLUGS, resolve_wiiu_rom,
         always_unpacked,
         get_desktop_tile_status, add_desktop_tile, remove_desktop_tile,
@@ -118,11 +120,17 @@ try:
         qr_matrix,
         romm_io_cancellation,
     )
+    from romm_sync_engine.bios_manager import system_entries
     from romm_sync_engine import ps3_games, ps3_link
     from .ps3_add_ons import Ps3AddOns
+    from .emulator_updates import WHY, EmulatorUpdates
+    from romm_sync_engine.updates import failure
     from romm_sync_engine import retrodeck_vita3k, vita_games
-    from romm_sync_engine import shadps4, xenia
+    from romm_sync_engine import save_wipe, shadps4, xenia
     from romm_sync_engine.i18n_msg import msg_fields
+    from romm_sync_engine.emulator_config import languages as console_languages
+    from romm_sync_engine.emulator_config.language import EmulatorLanguage
+    from romm_sync_engine.emulator_config.retroarch import core_key
     SYNC_CORE_AVAILABLE = True
 except ImportError as e:
     logging.warning(f"sync_core not available: {e}")
@@ -209,6 +217,10 @@ groups_file = CONFIG_DIR / 'library_groups.json'
 # language chip and filter; a schema-4 snapshot has them on no row, and they
 # would trickle in with the incremental refresh like the flags of schema 2.
 SNAPSHOT_SCHEMA = 5
+# Bump when _group_sibling_roms would now choose another tile or keep other
+# versions. The next connect then groups the library again from groups_file,
+# without a fetch. 1: packages can't be the tile, archives beside a folder stay.
+GROUPING_RULES = 1
 
 
 def _seed_snapshot(server_url):
@@ -1028,6 +1040,21 @@ class _RPCWork:
         publish()
 
 
+CORE_DAMAGED = Msg('engine.core.damaged',
+                   "The core could not be downloaded correctly. Try again later.")
+
+_ADD_ON_DOWNLOADING = {
+    'update': Msg('engine.download.update', 'Downloading update…'),
+    'DLC': Msg('engine.download.dlc', 'Downloading DLC…'),
+    'add-on': Msg('engine.download.addOn', 'Downloading add-on…'),
+}
+_ADD_ON_DECOMPRESSING = {
+    'update': Msg('engine.download.decompressingUpdate', 'Decompressing update…'),
+    'DLC': Msg('engine.download.decompressingDlc', 'Decompressing DLC…'),
+    'add-on': Msg('engine.download.decompressingAddOn', 'Decompressing add-on…'),
+}
+
+
 class _ProgressTable(dict):
     """rom_id -> download progress entry, which nudges the UI on what matters.
 
@@ -1035,10 +1062,16 @@ class _ProgressTable(dict):
     nudge goes out only when a download starts, changes phase or message
     (downloading -> extracting, say), ends, or is dropped: the moments a user
     sees. Progress within a phase is read by the UI's one shared poller.
+
+    A message or detail given as a Msg also carries its locale key, so the UI
+    shows it in its own language.
     """
 
     def __setitem__(self, key, value):
         old = self.get(key)
+        if isinstance(value, dict):
+            value = {**value, **msg_fields('message', value.get('message')),
+                     **msg_fields('detail', value.get('detail'))}
         super().__setitem__(key, value)
         if (not isinstance(old, dict) or not isinstance(value, dict)
                 or old.get('state') != value.get('state')
@@ -1080,7 +1113,7 @@ class LudoBackend:
     # Class-level default so emulator_install_state() answers before one starts.
     _emu_install: dict = {'active': False, 'phase': '', 'pct': None,
                           'detail': '', 'error': None, 'installed': False,
-                          'repaired': []}
+                          'repaired': [], 'key': ''}
 
     # Detached Switch firmware install: the task handle plus the progress the
     # frontend polls while it runs. Class-level defaults because _stop_sync,
@@ -1144,6 +1177,8 @@ class LudoBackend:
     # rows that changed, so it builds no group and would otherwise leave a
     # changed version's old details in groups_file.
     _group_row_patches: dict = {}
+    # The library was grouped by older rules; see GROUPING_RULES.
+    _grouping_is_old = False
 
     # Per-platform server ROM counts as of the last time we walked each platform,
     # {platform_id: ungrouped count}. The reconciliation baseline: a platform
@@ -1309,8 +1344,12 @@ class LudoBackend:
         # fetch_switch_add_on is downloading for that game.
         self._switch_fetch_state = {}
         self._ps3_add_ons = Ps3AddOns(self) if SYNC_CORE_AVAILABLE else None
+        self._emulator_updates = EmulatorUpdates(self) if SYNC_CORE_AVAILABLE else None
+        self._ingame = InGameMenu(self, CONFIG_DIR / 'ingame')
         RomMClient.region_order_source = self._saved_region_order
         RomMClient.language_source = self._saved_language
+        if SYNC_CORE_AVAILABLE:
+            console_languages.follow_steam(self._host.in_steam)
         logging.info(f"Ludo backend {self._host.version} on host "
                      f"{self._host.name!r} (updates from {self._host.asset_suffix})")
 
@@ -1343,6 +1382,9 @@ class LudoBackend:
             for future, work in list(self._rpc_jobs.items()):
                 work.cancel()
                 future.cancel()
+        if self._emulator_updates:
+            self._emulator_updates.stop()
+        self._ingame.stop()
         stop = self._detach_sync()
         thread = threading.Thread(target=stop, name='ludo-stop-sync', daemon=True)
         thread.start()
@@ -1481,15 +1523,7 @@ class LudoBackend:
         # (or in RetroDECK while Ludo was closed) that hasn't uploaded yet.
         # The client is attached in _connect; nothing here touches the network.
         if self._auto_sync is None:
-            self._auto_sync = AutoSyncManager(
-                romm_client=None,
-                retroarch=self._retroarch,
-                settings=self._settings,
-                log_callback=lambda msg: logging.info(f"[AUTO-SYNC] {msg}"),
-                get_games_callback=lambda: self._available_games,
-                rom_removed_callback=self._on_rom_removed_from_server,
-                parent_window=None,
-            )
+            self._auto_sync = self._new_auto_sync()
             # Play sessions are recorded offline too, before sync can start.
             self._auto_sync.start_play_watch()
 
@@ -1539,7 +1573,23 @@ class LudoBackend:
         threading.Thread(target=self._steam_shortcut_loop, args=(self._stop_event,),
                          daemon=True, name="steam-shortcuts").start()
 
+        threading.Thread(target=self._emulator_update_loop, args=(self._stop_event,),
+                         daemon=True, name="emulator-update-check").start()
+        threading.Thread(target=self._emulator_crash_loop, args=(self._stop_event,),
+                         daemon=True, name="emulator-crashes").start()
+
         logging.info("Sync started (retry + reachability threads; managers start on connect)")
+
+    def _new_auto_sync(self, client=None):
+        return AutoSyncManager(
+            romm_client=client,
+            retroarch=self._retroarch,
+            settings=self._settings,
+            log_callback=lambda msg: logging.info(f"[AUTO-SYNC] {msg}"),
+            get_games_callback=lambda: self._available_games,
+            rom_removed_callback=self._on_rom_removed_from_server,
+            parent_window=None,
+        )
 
     def _stop_sync(self):
         self._detach_sync()()
@@ -2063,10 +2113,12 @@ class LudoBackend:
         offline. Called after every successful fetch. Best-effort: never raises
         into the caller (a failed snapshot must not break a working session)."""
         try:
+            self._platforms_may_have_changed()
             url = self._settings.get('RomM', 'url') if self._settings else ''
             self._persist_group_rows(url)
             data = {
                 'schema': SNAPSHOT_SCHEMA,
+                'grouping': 0 if self._grouping_is_old else GROUPING_RULES,
                 'fetched_at': datetime.now(timezone.utc).isoformat(),
                 'server_url': url,
                 'games': self._slim_for_snapshot(self._available_games),
@@ -2232,6 +2284,7 @@ class LudoBackend:
             self._absorb_variant_entries(games)
             self._reconcile_downloads(games)
             self._available_games = games
+            self._grouping_is_old = data.get('grouping') != GROUPING_RULES
             self._romm_collections = data.get('collections') or None
             self._romm_smart_collections = data.get('smart_collections') or None
             self._romm_virtual_collections = data.get('virtual_collections') or None
@@ -2256,6 +2309,7 @@ class LudoBackend:
                     logging.warning("Snapshot platform marks unusable; ignoring")
             logging.info(f"Hydrated {len(self._available_games)} games from snapshot "
                          f"(fetched {self._snapshot_fetched_at})")
+            self._platforms_may_have_changed()
             return self._snapshot_fetched_at
         except Exception as e:
             logging.warning(f"Failed to hydrate library snapshot: {e}")
@@ -2479,6 +2533,8 @@ class LudoBackend:
             # — behind it, save-sync stays dead for that whole stretch.
             self._ensure_device_registered()
             self._read_server_features()
+
+            self._apply_grouping_rules(self._romm_client)
 
             # Load game list — unless the server provably still holds exactly
             # what we hydrated from the snapshot.
@@ -2765,15 +2821,7 @@ class LudoBackend:
                 # need it long before connect gets here — so this is the fallback
                 # and the else branch below (attaching the client) is the live path.
                 if self._auto_sync is None:
-                    self._auto_sync = AutoSyncManager(
-                        romm_client=self._romm_client,
-                        retroarch=self._retroarch,
-                        settings=self._settings,
-                        log_callback=lambda msg: logging.info(f"[AUTO-SYNC] {msg}"),
-                        get_games_callback=lambda: self._available_games,
-                        rom_removed_callback=self._on_rom_removed_from_server,
-                        parent_window=None,
-                    )
+                    self._auto_sync = self._new_auto_sync(self._romm_client)
                     self._auto_sync.start_play_watch()
                 else:
                     self._auto_sync.romm_client = self._romm_client
@@ -2858,6 +2906,7 @@ class LudoBackend:
             log_callback=lambda msg: logging.info(f"[COLLECTION-SYNC] {msg}"),
             steam_manager=self._steam_manager,
         )
+        self._collection_sync.on_game_downloaded = self._add_download_to_steam
         self._collection_sync.start()
 
         # Update BIOS tracking manager's collection_sync reference
@@ -3537,6 +3586,24 @@ class LudoBackend:
             logging.error(f"regroup_library error: {e}", exc_info=True)
             return {'success': False, 'needs_rebuild': True, 'message': str(e)}
 
+    def _apply_grouping_rules(self, client):
+        """Group a library saved under older rules again; see GROUPING_RULES."""
+        if not self._grouping_is_old:
+            return
+        try:
+            result = self._regroup_games(client)
+            if result is None:
+                return   # no version rows to do it from: a full refresh will
+            games, changed = result
+            self._grouping_is_old = False
+            if changed:
+                self._available_games = games
+                self._sweep_game_steam_shortcuts(games)
+            self._persist_snapshot()
+            logging.info(f"New grouping rules: {changed} tile(s) changed")
+        except Exception as e:
+            logging.warning(f"Could not apply the new grouping rules: {e}")
+
     def _regroup_games(self, client):
         """(new library list, tiles changed), or None when any grouped entry
         lacks _group_rows. Builds a new list; the live one is not touched."""
@@ -3574,10 +3641,14 @@ class LudoBackend:
                 out.append(g)
                 continue
             main = grouped[0]
-            if main.get('id') == g.get('rom_id'):
+            same_tile = main.get('id') == g.get('rom_id')
+            if same_tile and ({s.get('id') for s in main.get('sibling_roms') or []}
+                              == {s.get('id') for s in g.get('sibling_roms') or []}):
                 out.append(g)
                 continue
             entry = self._game_entry(main, download_dir, listing)
+            if same_tile and g.get('_variant_downloads'):
+                entry['_variant_downloads'] = g['_variant_downloads']
             # Device-side marks a fetch carries over the same way.
             if g.get('sync_disabled'):
                 entry['sync_disabled'] = True
@@ -4041,6 +4112,40 @@ class LudoBackend:
             return {'running': bool(getattr(self._auto_sync, 'game_running', False))}
         except Exception:
             return {'running': False}
+
+    # The in-game menu (ingame_menu.py). Each answers {'success': …}.
+    async def ingame_open(self, combo: bool = False):
+        return await self._ingame.open(bool(combo))
+
+    async def ingame_running(self):
+        return await self._ingame.running()
+
+    async def ingame_states(self):
+        return await self._ingame.states()
+
+    async def ingame_save(self):
+        return await self._ingame.save()
+
+    async def ingame_load(self, slot: int):
+        return await self._ingame.load(slot)
+
+    async def ingame_restart(self):
+        return await self._ingame.restart()
+
+    async def ingame_own_menu(self):
+        return await self._ingame.own_menu()
+
+    async def ingame_disc(self, index: int):
+        return await self._ingame.disc(index)
+
+    async def ingame_pause(self):
+        return await self._ingame.pause()
+
+    async def ingame_resume(self, settled=False):
+        return await self._ingame.resume(bool(settled))
+
+    async def ingame_exit(self, save: bool):
+        return await self._ingame.exit(save)
 
     async def get_sync_indicator(self):
         return {'success': True, 'enabled': self._sync_indicator()}
@@ -5096,6 +5201,7 @@ class LudoBackend:
                     except Exception as e:
                         logging.warning(f"could not point RetroArch at the save folder: {e}")
                 status = ra.refresh_installation()
+                self._settle_emulators()
             return {'success': True, 'changed': changed, **status}
         except Exception as e:
             logging.error(f"set_library_paths error: {e}", exc_info=True)
@@ -5967,7 +6073,7 @@ class LudoBackend:
         if rom_id is not None:
             self._download_progress[rom_id] = {
                 'percent': percent, 'downloaded': 0, 'total': 0, 'speed': 0,
-                'eta': 0, 'state': 'extracting', 'message': 'Extracting…',
+                'eta': 0, 'state': 'extracting', 'message': download_steps.EXTRACTING,
             }
 
     def _maybe_unzip_download(self, dest: Path, rom_id: int = None,
@@ -6037,7 +6143,7 @@ class LudoBackend:
 
     # What the Downloads row says under a decompressing game: the step is new
     # and takes a while, so it names why it is happening.
-    _DECOMPRESS_DETAIL = 'so Eden can open it'
+    _DECOMPRESS_DETAIL = Msg('engine.download.soEdenCanOpen', 'so Eden can open it')
 
     def _maybe_decompress_switch(self, path: Path, rom_id: int = None) -> Path:
         """Turn a downloaded .nsz/.xcz into the .nsp/.xci Eden can open.
@@ -6067,7 +6173,8 @@ class LudoBackend:
                 if rom_id is not None:
                     self._download_progress[rom_id] = {
                         'percent': pct, 'downloaded': 0, 'total': 0, 'speed': 0,
-                        'eta': 0, 'state': 'extracting', 'message': 'Decompressing…',
+                        'eta': 0, 'state': 'extracting',
+                        'message': Msg('engine.download.decompressing', 'Decompressing…'),
                         'detail': self._DECOMPRESS_DETAIL,
                     }
             result = path
@@ -6153,6 +6260,38 @@ class LudoBackend:
             logging.error(f"repair_emulator_paths error: {e}", exc_info=True)
             return {'success': False, 'message': str(e)}
 
+    @staticmethod
+    def _new_install(key=''):
+        """_emu_install as an install begins, of standalone emulator `key` or,
+        without one, of RetroDECK or RetroArch."""
+        return {'active': True, 'phase': 'Starting…', 'pct': None, 'detail': '',
+                'error': None, 'installed': False, 'repaired': [],
+                'bytes_done': None, 'bytes_total': None, 'key': key}
+
+    def _install_progress(self, phase, pct, detail='', done=None, total=None):
+        # Never let the reported percentage go backwards: flatpak
+        # restarts its own counter per component, and a bar that jumps
+        # back reads as a failed retry.
+        prev = self._emu_install.get('pct')
+        if pct is None:
+            # Lines like "Installation complete." carry no number. Hold
+            # the last one rather than dropping the bar back to
+            # indeterminate right as the install finishes.
+            pct = prev
+        elif prev is not None and pct < prev:
+            pct = prev
+        self._emu_install['phase'] = phase
+        self._emu_install['pct'] = pct
+        self._emu_install['detail'] = detail or ''
+        # Same one-way rule for the byte counter, and for the same
+        # reason: it sits next to the bar, so the two must agree.
+        if total:
+            self._emu_install['bytes_total'] = total
+        if done is not None:
+            prev_done = self._emu_install.get('bytes_done')
+            self._emu_install['bytes_done'] = (
+                done if prev_done is None else max(prev_done, done))
+
     async def install_emulator(self):
         """Start installing the emulator for this machine — RetroDECK, or
         RetroArch on ARM — as a per-user flatpak, in the background.
@@ -6166,40 +6305,16 @@ class LudoBackend:
             if not ra:
                 return {'success': False, 'message': 'RetroArch interface unavailable'}
             if self._emu_install.get('active'):
+                if self._emu_install.get('key'):
+                    return {'success': False, 'message': 'Another emulator is being installed'}
                 return {'success': True, 'message': 'Install already running'}
 
             support = ra.emulator_install_support()
             if not support['available']:
                 return {'success': False, 'message': support['reason']}
 
-            self._emu_install = {'active': True, 'phase': 'Starting…',
-                                 'pct': None, 'detail': '', 'error': None,
-                                 'installed': False, 'repaired': [],
-                                 'bytes_done': None, 'bytes_total': None}
-
-            def progress(phase, pct, detail='', done=None, total=None):
-                # Never let the reported percentage go backwards: flatpak
-                # restarts its own counter per component, and a bar that jumps
-                # back reads as a failed retry.
-                prev = self._emu_install.get('pct')
-                if pct is None:
-                    # Lines like "Installation complete." carry no number. Hold
-                    # the last one rather than dropping the bar back to
-                    # indeterminate right as the install finishes.
-                    pct = prev
-                elif prev is not None and pct < prev:
-                    pct = prev
-                self._emu_install['phase'] = phase
-                self._emu_install['pct'] = pct
-                self._emu_install['detail'] = detail or ''
-                # Same one-way rule for the byte counter, and for the same
-                # reason: it sits next to the bar, so the two must agree.
-                if total:
-                    self._emu_install['bytes_total'] = total
-                if done is not None:
-                    prev_done = self._emu_install.get('bytes_done')
-                    self._emu_install['bytes_done'] = (
-                        done if prev_done is None else max(prev_done, done))
+            self._emu_install = self._new_install()
+            progress = self._install_progress
 
             def run():
                 try:
@@ -6251,6 +6366,7 @@ class LudoBackend:
                             self._start_sync()
                         except Exception as e:
                             logging.error(f"restart after emulator install: {e}", exc_info=True)
+                        self._settle_emulators()
                 except Exception as e:
                     logging.error(f"install_emulator error: {e}", exc_info=True)
                     self._emu_install['error'] = str(e)
@@ -6271,10 +6387,114 @@ class LudoBackend:
                                  'error': str(e), 'installed': False}
             return {'success': False, 'message': str(e)}
 
+    async def install_standalone_emulator(self, key: str):
+        """Install a standalone emulator (INSTALLABLE_STANDALONES) from Flathub
+        in the background; emulator_install_state() tells how far."""
+        try:
+            return await asyncio.to_thread(self._start_standalone_install, key)
+        except Exception as e:
+            logging.error(f"install_standalone_emulator error: {e}", exc_info=True)
+            return {'success': False, 'reason': 'error', 'message': str(e)}
+
+    def _start_standalone_install(self, key):
+        ra = self._retroarch
+        if not ra or key not in INSTALLABLE_STANDALONES:
+            return {'success': False, 'reason': 'unknown'}
+        if self._emu_install.get('active'):
+            return {'success': False, 'reason': 'busy'}
+        if self._emulator_updates._playing():
+            return {'success': False, 'reason': 'playing'}
+        # The updates' lock: two flatpak runs at once would wait on each other,
+        # and the Decky plugin may be open as well.
+        lock = self._emulator_updates.exclusive()
+        if not lock:
+            return {'success': False, 'reason': 'elsewhere'}
+        spec = standalone_spec(key)
+        self._emu_install = self._new_install(key)
+
+        def run():
+            state = self._emu_install
+            try:
+                r = ra.install_emulator(progress_callback=self._install_progress,
+                                        app_id=spec['flatpak_id'])
+                if r.get('success'):
+                    state['installed'] = True
+                    logging.info(f"[EMU-INSTALL] {spec['name']} installed")
+                    self._settle_emulators()
+                else:
+                    logging.warning(f"[EMU-INSTALL] {spec['name']}: {r.get('message')}")
+                    state.update(self._install_error(r.get('message')))
+            except Exception as e:
+                logging.error(f"[EMU-INSTALL] {spec['name']}: {e}", exc_info=True)
+                state.update(self._install_error(e))
+            finally:
+                lock.release()
+                state['detail'] = ''
+                state['active'] = False
+
+        try:
+            threading.Thread(target=run, daemon=True, name='emulator-install').start()
+        except RuntimeError:        # no thread to be had
+            lock.release()
+            self._emu_install['active'] = False
+            raise
+        return {'success': True}
+
+    @staticmethod
+    def _install_error(error):
+        """What to tell the user of a failed install, as an update's is told."""
+        why = WHY.get(failure(error)['why'], WHY[''])
+        return {'error': str(why), **msg_fields('error', why)}
+
     async def emulator_install_state(self):
         """Progress of the install started by install_emulator(). `pct` is None
         while flatpak reports nothing parseable — show it as indeterminate."""
         return {'success': True, **self._emu_install}
+
+    async def emulator_updates(self, refresh: bool = False):
+        """The updates there are for emulators and cores, and how far a run of
+        them has got. See EmulatorUpdates.state. `refresh` looks online first."""
+        try:
+            if refresh:
+                await asyncio.to_thread(self._emulator_updates.check)
+                self._emulator_updates.seen()
+            return await asyncio.to_thread(self._emulator_updates.state)
+        except Exception as e:
+            logging.error(f"emulator_updates error: {e}", exc_info=True)
+            return {'success': False, 'items': [], 'message': str(e)}
+
+    async def update_emulators(self, ids: list):
+        """Install these updates in the background, by the ids above."""
+        try:
+            return await asyncio.to_thread(self._emulator_updates.start, ids)
+        except Exception as e:
+            logging.error(f"update_emulators error: {e}", exc_info=True)
+            return {'success': False, 'reason': 'error', 'message': str(e)}
+
+    async def rollback_emulator(self, id: str):
+        """Put back the version its last update replaced, in the background."""
+        try:
+            return await asyncio.to_thread(self._emulator_updates.start, [id], True)
+        except Exception as e:
+            logging.error(f"rollback_emulator error: {e}", exc_info=True)
+            return {'success': False, 'reason': 'error', 'message': str(e)}
+
+    async def forget_previous_version(self, id: str):
+        """Delete that older version, for the room it takes."""
+        try:
+            return {'success': await asyncio.to_thread(self._emulator_updates.forget, id)}
+        except Exception as e:
+            logging.error(f"forget_previous_version error: {e}", exc_info=True)
+            return {'success': False, 'message': str(e)}
+
+    async def set_emulator_update_check(self, enabled: bool):
+        """Whether Ludo looks for these updates once a day and says so."""
+        try:
+            self._emulator_updates.set_auto_check(enabled)
+            return {'success': True, 'enabled': bool(enabled)}
+        except Exception as e:
+            logging.error(f"set_emulator_update_check error: {e}", exc_info=True)
+            return {'success': False, 'message': str(e)}
 
     async def get_core_mappings(self):
         """For the core-mapping settings page: one row per platform in the
@@ -6292,19 +6512,8 @@ class LudoBackend:
                 return {'success': False, 'mappings': [], 'available_cores': [],
                         'message': 'RetroArch interface unavailable'}
             available = sorted(ra.get_available_cores().keys())
-            # Unique platforms (slug + label) that have at least one DOWNLOADED
-            # game — the core choice only matters for games you can actually
-            # launch locally, so platforms with nothing downloaded are hidden.
-            seen, rows = set(), []
-            for g in (self._available_games or []):
-                if not g.get('is_downloaded'):
-                    continue
-                slug = g.get('platform_slug') or (g.get('romm_data') or {}).get('platform_slug')
-                if not slug or slug in seen:
-                    continue
-                seen.add(slug)
-                label = self._platform_name_for(g)
-                rows.append(self._core_mapping(label, slug))
+            rows = [self._core_mapping(label, slug)
+                    for slug, label in self._played_platforms().items()]
             rows.sort(key=lambda r: (r['platform_name'] or '').lower())
             support = ra.core_download_support()
             return {'success': True, 'available_cores': available, 'mappings': rows,
@@ -6315,6 +6524,18 @@ class LudoBackend:
         except Exception as e:
             logging.error(f"get_core_mappings error: {e}", exc_info=True)
             return {'success': False, 'mappings': [], 'available_cores': [], 'message': str(e)}
+
+    def _played_platforms(self) -> dict:
+        """{slug: label} of the platforms that have at least one DOWNLOADED
+        game — the core choice only matters for games you can actually launch
+        locally, so platforms with nothing downloaded are hidden."""
+        found = {}
+        for g in list(self._available_games or []):
+            if g.get('is_downloaded'):
+                slug = g.get('platform_slug') or (g.get('romm_data') or {}).get('platform_slug')
+                if slug and slug not in found:
+                    found[slug] = self._platform_name_for(g)
+        return found
 
     def _core_mapping(self, label, slug):
         """One platform's row on the Emulator Cores page."""
@@ -6332,7 +6553,64 @@ class LudoBackend:
             info['standalone'] = standalone
             info['resolved_core'] = standalone['name'] if standalone['installed'] else ''
             info['source'] = 'standalone' if standalone['installed'] else 'none'
+        # What runs the platform's games, as the emulators' settings name it.
+        core = info.get('resolved_core')
+        info['emulator'] = (standalone.get('key') if standalone
+                            else core_key(core) if core else '')
         return info
+
+    # ── the emulators in use, and their settings ────────────────────────────
+
+    def _emulators_used(self) -> dict:
+        """{key: name} of the emulators and cores here that run the user's
+        games, by the keys of the emulators' settings."""
+        used = {}
+        for slug, label in self._played_platforms().items():
+            row = self._core_mapping(label, slug)
+            standalone = row.get('standalone') or {}
+            if row['emulator'] and row.get('resolved_core'):
+                used[row['emulator']] = (
+                    self.core_label(row['resolved_core'])
+                    if row['emulator'].startswith('core_')
+                    else standalone.get('name') or row['resolved_core'])
+        # Standalone emulators, then cores, each by name.
+        return dict(sorted(used.items(), key=lambda e: (
+            e[0].startswith('core_'), e[1].casefold())))
+
+    def _emulator_language(self):
+        return EmulatorLanguage(self._retroarch, self._settings, self._emulators_used())
+
+    # The platforms the emulators were last settled for.
+    _settled_platforms: frozenset = frozenset()
+
+    def _platforms_may_have_changed(self):
+        """The library was read or changed: a platform with its first game can
+        bring in an emulator that hasn't had the user's settings yet."""
+        try:
+            if not self._retroarch or not self._settings:
+                return
+            platforms = frozenset(self._played_platforms())
+            if platforms != self._settled_platforms:
+                self._settled_platforms = platforms
+                self._settle_emulators()
+        except Exception as e:      # the library matters more
+            logging.error(f"looking for new platforms: {e}", exc_info=True)
+
+    def _settle_emulators(self):
+        """Give the emulators in use the settings chosen for them, in the
+        background. Called when which ones are in use may have changed."""
+        if not self._retroarch or not self._settings:
+            return
+
+        def run():
+            try:
+                # Asked first: most users never chose anything.
+                if EmulatorLanguage(self._retroarch, self._settings).in_use():
+                    done = self._emulator_language().settle()
+                    logging.info(f"Emulators in use, their settings: {done}")
+            except Exception as e:
+                logging.error(f"settling the emulators: {e}", exc_info=True)
+        threading.Thread(target=run, daemon=True, name='settle-emulators').start()
 
     async def download_core(self, core: str):
         """Install one core from the libretro buildbot (RetroArch's own core
@@ -6341,10 +6619,22 @@ class LudoBackend:
             ra = self._retroarch
             if not ra:
                 return {'success': False, 'message': 'RetroArch interface unavailable'}
-            result = await asyncio.get_event_loop().run_in_executor(
-                None, ra.download_core, core)
+            lock = self._emulator_updates.exclusive()
+            if not lock:
+                return {'success': False, 'core': core,
+                        'message': 'Emulator updates are running. Try again once they are done.'}
+            try:
+                result = await asyncio.get_event_loop().run_in_executor(
+                    None, ra.download_core, core)
+            finally:
+                lock.release()
             if result.get('success'):
                 logging.info(f"Installed emulator core: {core}")
+                self._settle_emulators()    # it can be a platform's from now on
+            elif result.get('why'):
+                said = (CORE_DAMAGED if result['why'] == 'damaged'
+                        else WHY.get(result['why'], WHY['']))
+                result = {**result, 'message': said, **msg_fields('message', said)}
             return result
         except Exception as e:
             logging.error(f"download_core error: {e}", exc_info=True)
@@ -6391,6 +6681,7 @@ class LudoBackend:
                 return {'success': False, 'status': 'running',
                         'message': 'Close Cemu and RetroArch before switching Wii U emulators.'}
             ra.set_core_override(slug, core or '')
+            self._settle_emulators()
             # Recompute so the UI reflects the new source/resolved core.
             label = slug
             for g in (self._available_games or []):
@@ -6634,13 +6925,25 @@ class LudoBackend:
             return {'success': False, 'message': str(e)}
 
     async def reset_all_settings(self):
-        """Delete all downloaded ROMs from ALL collections, delete downloaded
-        BIOS files, and reset sync state.  Credentials are preserved."""
+        """Delete all downloaded ROMs from ALL collections, their saves and
+        downloaded BIOS files, and reset sync state.  Credentials are preserved.
+
+        Refused, with nothing touched, while an emulator is open: it would write
+        its save again after the deletion, or damage the drive it holds."""
         import configparser, shutil
         config_dir   = CONFIG_DIR
         ini_path     = config_dir / 'settings.ini'
 
         try:
+            saves = self._auto_sync
+            if saves is None and self._retroarch:
+                saves = self._new_auto_sync()
+            emulator = save_wipe.busy(saves) if saves else ''
+            if emulator:
+                why = Msg('engine.logout.closeEmulator', f'Close {emulator} first.',
+                          emulator=emulator)
+                return {'success': False, 'error': str(why), **msg_fields('error', why)}
+
             # Grab BIOS system_dir before stopping sync (needs retroarch ref)
             bios_system_dir = None
             if self._retroarch and hasattr(self._retroarch, 'bios_manager') and self._retroarch.bios_manager:
@@ -6659,6 +6962,12 @@ class LudoBackend:
 
             self._stop_sync()
             logging.info("Reset: sync stopped")
+
+            # Saves emulators keep in folders and drives of their own. Before the
+            # ROMs go: which save is a game's is read from its file.
+            wiped_saves, kept_saves = save_wipe.wipe(saves) if saves else (0, [])
+            logging.info(f"Reset: deleted {wiped_saves} emulator save(s); "
+                         f"left alone: {kept_saves or 'none'}")
 
             config = configparser.ConfigParser()
             read_settings(config, ini_path)
@@ -6682,6 +6991,22 @@ class LudoBackend:
             # what we delete is exactly what we showed as downloaded.
             deleted_roms = 0
             for g in (self._available_games or []):
+                # Other versions of the game, on disk under its record.
+                for version in self._variant_downloads(g).values():
+                    path = version.get('local_path')
+                    if not path or path == g.get('local_path'):
+                        continue
+                    try:
+                        if Path(path).is_dir():
+                            shutil.rmtree(path)
+                        else:
+                            Path(path).unlink()
+                        deleted_roms += 1
+                    except FileNotFoundError:
+                        pass
+                    except Exception as e:
+                        logging.error(f"Reset: failed to delete {path}: {e}")
+                g.pop('_variant_downloads', None)
                 if not g.get('is_downloaded'):
                     continue
                 lp = g.get('local_path')
@@ -6766,6 +7091,15 @@ class LudoBackend:
                     except Exception as e:
                         logging.error(f"Reset: failed to delete save {sp}: {e}")
                         continue
+                    # Ludo's copies of the saves it replaced ("x.srm.backup",
+                    # "x.srm.local-<time>"), whole saves themselves.
+                    if bucket == 'saves':
+                        for old in (*sp.parent.glob(f'{glob.escape(sp.name)}.backup'),
+                                    *sp.parent.glob(f'{glob.escape(sp.name)}.local-*')):
+                            try:
+                                old.unlink()
+                            except OSError as e:
+                                logging.error(f"Reset: could not delete {old}: {e}")
                     # A state carries sidecars RetroArch wrote next to it: the
                     # .png thumbnail shown in the restore UI and the .backup
                     # RetroArch keeps of the last overwrite. Neither is in the
@@ -6805,7 +7139,8 @@ class LudoBackend:
             logging.info(f"Reset complete: {deleted_roms} ROM(s), {deleted_bios} BIOS file(s), "
                          f"{deleted_saves} save/state file(s) deleted")
             return {'success': True, 'deleted_roms': deleted_roms,
-                    'deleted_bios': deleted_bios, 'deleted_saves': deleted_saves}
+                    'deleted_bios': deleted_bios,
+                    'deleted_saves': deleted_saves + wiped_saves, 'kept_saves': kept_saves}
 
         except Exception as e:
             logging.error(f"reset_all_settings error: {e}", exc_info=True)
@@ -6838,6 +7173,8 @@ class LudoBackend:
                 # reset_all_settings deletes ROMs/BIOS, clears sync state, and
                 # sets needs_onboarding; it also stops sync.
                 result = await self.reset_all_settings()
+                if not result.get('success'):
+                    return result       # still signed in, to try again
             else:
                 self._stop_sync()
             if retired:
@@ -9326,17 +9663,21 @@ class LudoBackend:
         parent = idx.get(self._variant_parent_index().get(rom.get('id')))
         return parent if parent and not parent.get('no_server_file') else None
 
-    def _collection_tile_count(self, col: dict, count):
+    def _tile_count_index(self):
+        return self._games_index(), self._variant_parent_index()
+
+    def _collection_tile_count(self, col: dict, count, index=None):
         """The number of tiles a collection opens to.
 
         RomM counts rows, but no-file versions fold onto their game's entry when
         the collection opens (see _playable_parent). Without ids, keep RomM's.
+        `index` is _tile_count_index(), for counting many: building it walks
+        the whole library.
         """
         ids = col.get('rom_ids') or col.get('roms') or []
         if not ids or not all(isinstance(i, int) for i in ids):
             return count
-        idx = self._games_index()
-        parents = self._variant_parent_index()
+        idx, parents = index or self._tile_count_index()
         tiles = set()
         for rid in ids:
             parent = idx.get(parents.get(rid)) if rid not in idx else None
@@ -9740,13 +10081,19 @@ class LudoBackend:
         """Return which siblings of a ROM are downloaded locally."""
         try:
             idx = self._games_index()
-            g = idx.get(rom_id)
-            if not g:
-                return {'success': True, 'downloaded_ids': [], 'no_file_ids': []}
-            try:
-                last = int(self._settings.get('LastVersion', str(rom_id), '') or 0)
-            except Exception:
-                last = 0
+            g, last = idx.get(rom_id), 0
+            if g:
+                try:
+                    last = int(self._settings.get('LastVersion', str(rom_id), '') or 0)
+                except Exception:
+                    pass
+            else:
+                # A version opened by its own id (Continue playing, a
+                # collection): its game knows what is on disk.
+                rom_id = self._variant_parent_index().get(rom_id)
+                g = idx.get(rom_id)
+                if not g:
+                    return {'success': True, 'downloaded_ids': [], 'no_file_ids': []}
             sibling_roms = g.get('sibling_roms', [])
             ids = [rom_id] + [s.get('id') for s in sibling_roms if s.get('id')]
             no_file = [r.get('id') for key in ('_sibling_files', '_region_save_siblings')
@@ -9782,6 +10129,11 @@ class LudoBackend:
         if slug:
             return (self._platform_slug_to_name or {}).get(slug) or slug
         return 'Unknown'
+
+    def _steam_collection_name(self, g):
+        """The Steam collection a game's shortcut joins; '' for none."""
+        name = self._platform_name_for(g)
+        return '' if name == 'Unknown' else name
 
     async def get_library_groups(self, mode: str = 'platform'):
         """Return library entry groups for the chosen mode ('platform'|'collection').
@@ -9832,6 +10184,7 @@ class LudoBackend:
                 # favorite and smart collections interleave (sorted by name),
                 # and smart ones are told apart only by their kind badge.
                 groups = []
+                index = self._tile_count_index()
                 for col in list(self._romm_collections or []) + \
                           list(self._romm_smart_collections or []):
                     name = col.get('name')
@@ -9840,7 +10193,7 @@ class LudoBackend:
                     count = col.get('rom_count')
                     if count is None:
                         count = len(col.get('roms') or col.get('rom_ids') or [])
-                    count = self._collection_tile_count(col, count)
+                    count = self._collection_tile_count(col, count, index)
                     # Kind drives the badge (favorite/smart/virtual) and section,
                     # mirroring RomM's collection index.
                     if col.get('is_favorite'):
@@ -9874,7 +10227,7 @@ class LudoBackend:
                         count = col.get('rom_count')
                         if count is None:
                             count = len(col.get('rom_ids') or [])
-                        count = self._collection_tile_count(col, count)
+                        count = self._collection_tile_count(col, count, index)
                         covers = (col.get('path_covers_small')
                                   or col.get('path_covers_large') or [])[:4]
                         vgroups.append({'key': vid, 'label': name,
@@ -10827,6 +11180,50 @@ class LudoBackend:
                 return {'success': False, 'status': 'cemu-mlc', 'message': str(e)}
             return {'success': False, 'message': str(e)}
 
+    async def get_emulator_languages(self):
+        """Emulator settings: the language of all, this machine's own, each
+        emulator with its choices and what it is set to now (`used` for those
+        that run the user's games), and under `others` the ones in use Ludo has
+        nothing to set in."""
+        try:
+            if not self._retroarch or not self._settings:
+                return {'success': False, 'message': 'RetroArch interface unavailable'}
+            return {'success': True, **await asyncio.to_thread(
+                lambda: self._emulator_language().describe())}
+        except Exception as e:
+            logging.error(f"get_emulator_languages error: {e}", exc_info=True)
+            return {'success': False, 'message': str(e)}
+
+    async def set_emulator_language(self, emulator, choice=''):
+        """Save a language choice and write it into the emulators it is for:
+        one, or 'default' for all those without a choice of their own.
+
+        `results` has what came of each; `success` only means the choice was
+        saved. One that couldn't be set now is set when it next starts a game.
+        """
+        try:
+            if not self._retroarch or not self._settings:
+                return {'success': False, 'message': 'RetroArch interface unavailable'}
+            return {'success': True, **await asyncio.to_thread(
+                lambda: self._emulator_language().choose(
+                    str(emulator or ''), str(choice or '')))}
+        except Exception as e:
+            logging.error(f"set_emulator_language error: {e}", exc_info=True)
+            return {'success': False, 'message': str(e)}
+
+    async def set_emulator_region(self, emulator, region=''):
+        """The same for the console region of one emulator, '' for the one that
+        goes with its language."""
+        try:
+            if not self._retroarch or not self._settings:
+                return {'success': False, 'message': 'RetroArch interface unavailable'}
+            return {'success': True, **await asyncio.to_thread(
+                lambda: self._emulator_language().choose_region(
+                    str(emulator or ''), str(region or '')))}
+        except Exception as e:
+            logging.error(f"set_emulator_region error: {e}", exc_info=True)
+            return {'success': False, 'message': str(e)}
+
     async def list_emulator_builds(self, key='eden'):
         """Every install of a standalone emulator, plus which one is selected.
 
@@ -10883,12 +11280,15 @@ class LudoBackend:
                     return {'success': False, 'status': 'running'}
                 self._settings.set('Emulators', 'switch_emulator', key)
                 logging.info(f"Switch emulator set to {key}")
+                self._settle_emulators()
                 copied = 0
                 try:
                     copied = sync.carry_switch_saves()['copied']
                     sync.register_switch_extcontent_dir()
+                    if self._romm_client and self._romm_client.authenticated:
+                        sync.ensure_switch_keys()
                 except Exception as e:
-                    # Both are tried again: at the next sync and launch.
+                    # All are tried again: at the next sync and launch.
                     logging.warning(f"after changing the Switch emulator: {e}")
                 return {'success': True, 'status': 'ok', 'copied': copied}
             return await asyncio.to_thread(change)
@@ -10909,6 +11309,7 @@ class LudoBackend:
                     key, path or '', self._settings.get('Emulators', option, ''))
             self._settings.set('Emulators', f'{key}_path', str(path or ''))
             logging.info(f"{key} build set to {path or 'automatic'}")
+            self._settle_emulators()        # another build, another settings file
             return {'success': True}
         except Exception as e:
             logging.error(f"set_emulator_build error: {e}", exc_info=True)
@@ -11064,6 +11465,74 @@ class LudoBackend:
         except Exception as e:
             logging.warning(f"forgetting steam shortcuts failed: {e}")
 
+    @staticmethod
+    def _steam_auto_add_pref():
+        try:
+            return bool(load_decky_settings().get('steam_auto_add'))
+        except Exception as e:
+            logging.error(f"steam_auto_add read error: {e}")
+            return False
+
+    async def get_steam_auto_add(self):
+        """Does each game downloaded get its own Steam shortcut? Off by default."""
+        return await asyncio.to_thread(self._steam_auto_add_pref)
+
+    async def set_steam_auto_add(self, enabled: bool):
+        def change():
+            settings = load_decky_settings()
+            settings['steam_auto_add'] = bool(enabled)
+            save_decky_settings(settings)
+            if not enabled and steam_game_shortcuts is not None:
+                steam_game_shortcuts.drop_adds()
+            return bool(enabled)
+        try:
+            return await asyncio.to_thread(change)
+        except Exception as e:
+            logging.error(f"set_steam_auto_add error: {e}")
+            return not enabled
+
+    def _add_download_to_steam(self, rom_id):
+        """A game was downloaded: ask the shell for its Steam shortcut, if the
+        user wants those. Never raises: the download is fine either way."""
+        try:
+            if steam_game_shortcuts is None or not self._steam_auto_add_pref():
+                return
+            if rom_id not in self._games_index():
+                # Another version of a game: its tile is what has a shortcut.
+                rom_id = self._variant_parent_index().get(rom_id)
+            if rom_id and steam_game_shortcuts.queue_add(rom_id):
+                _events.publish('game')
+        except Exception as e:
+            logging.warning(f"steam shortcut for download {rom_id}: {e}")
+
+    async def get_pending_steam_adds(self):
+        """The rom ids of downloads whose shortcut the shell should add now, each
+        to be reported with finish_steam_add. One not in the list yet waits."""
+        def pending():
+            if steam_game_shortcuts is None or not self._steam_auto_add_pref():
+                return []
+            games = self._games_index()
+            return [r for r in steam_game_shortcuts.pending_adds()
+                    if (games.get(r) or {}).get('is_downloaded')]
+        try:
+            return await asyncio.to_thread(pending)
+        except Exception as e:
+            logging.error(f"get_pending_steam_adds error: {e}", exc_info=True)
+            return []
+
+    async def finish_steam_add(self, rom_id: int):
+        """This game's shortcut was added."""
+        await asyncio.to_thread(steam_game_shortcuts.drop_adds, {int(rom_id)})
+        return True
+
+    def _emulator_update_loop(self, stop):
+        """Look for updates of emulators and cores once a day."""
+        self._emulator_updates.loop(stop)
+
+    def _emulator_crash_loop(self, stop):
+        """Look for an emulator that crashed and has an older version."""
+        self._emulator_updates.watch_crashes(stop)
+
     def _steam_shortcut_loop(self, stop):
         """Steam saves its in-memory shortcut list over shortcuts.vdf, undoing
         a game shortcut added or removed while it ran. Check every 20s (a local
@@ -11137,6 +11606,69 @@ class LudoBackend:
             return {'available': False, 'installed': False, 'appid': None,
                     'steam_running': False, 'deck_appid': None, 'reason': str(e)}
 
+    async def get_game_launch_info(self, rom_id: int):
+        """What a start from the game's own Steam shortcut has to do first:
+        nothing when it's here, download it when it isn't (#170).
+
+        Answered from memory and disk, never from RomM, so a downloaded game
+        still starts offline. `ready` is False until the library list is loaded
+        (Steam may just have started Ludo): "not known" means nothing before.
+        """
+        try:
+            rom_id = int(rom_id)
+            connected = bool(self._romm_client and self._romm_client.authenticated)
+            idx = self._games_index()
+            out = {'success': True, 'ready': bool(idx), 'connected': connected,
+                   'known': False, 'downloaded': False, 'game': None}
+            g = idx.get(rom_id)
+            if g:
+                game = self._serialize_game(g)
+            else:
+                # Regrouping can fold the version a shortcut was made for into
+                # another entry; it still starts and downloads by its own id.
+                parent = idx.get(self._variant_parent_index().get(rom_id))
+                if not parent:
+                    return out
+                here = self._variant_game(idx, rom_id, rom_id)
+                g = here or next((dict(parent, **s) for s in (parent.get('_sibling_files') or [])
+                                  if isinstance(s, dict) and s.get('id') == rom_id), None)
+                game = self._serialize_game(parent, is_downloaded=bool(here))
+                game['rom_id'] = rom_id
+                for k in ('sibling_roms', 'region_count', 'file_name', 'no_server_file'):
+                    game.pop(k, None)
+                if g and not here and _no_server_file(g):
+                    game['no_server_file'] = True
+                g = here or {'platform_slug': parent.get('platform_slug'),
+                             'file_name': (g or {}).get('fs_name')}
+            # Half a game is on disk while it downloads or unpacks: not here yet.
+            coming = (self._download_progress.get(rom_id) or {}).get('state') in (
+                'downloading', 'extracting')
+            downloaded = bool(game['is_downloaded']) and not coming
+            if not downloaded and not coming and g.get('file_name') and g.get('platform_slug'):
+                # Copied in by hand, or downloaded before the list knew it.
+                root = Path(self._settings.get('Download', 'rom_directory',
+                                               _default_roms_dir())).expanduser()
+                path, downloaded = await asyncio.to_thread(
+                    _resolve_download_path, root, g['platform_slug'], g['file_name'])
+                if downloaded:
+                    # The launch reads the list, so tell it.
+                    if idx.get(rom_id) is g:
+                        is_md, dc = _detect_multi_disc(str(path), True)
+                        g.update(is_downloaded=True, local_path=str(path),
+                                 is_multi_disc=is_md, disc_count=dc)
+                    else:
+                        self._record_variant_download(
+                            parent, rom_id, name=game.get('name'),
+                            file_name=g['file_name'], local_path=path)
+            game['is_downloaded'] = bool(downloaded)
+            if downloaded:
+                game.pop('no_server_file', None)
+            return dict(out, known=True, downloaded=bool(downloaded), game=game)
+        except Exception as e:
+            logging.error(f"get_game_launch_info error: {e}", exc_info=True)
+            return {'success': False, 'ready': True, 'connected': False, 'known': False,
+                    'downloaded': False, 'game': None, 'message': str(e)}
+
     async def set_game_steam_shortcut(self, rom_id: int, enabled: bool, exe: str = '',
                                       start_dir: str = '', launch_options: str = ''):
         """Desktop: add or remove a game's shortcut in shortcuts.vdf.
@@ -11160,7 +11692,7 @@ class LudoBackend:
                 try:
                     return steam_game_shortcuts.add_game_shortcut(
                         rom_id, name, exe, start_dir=start_dir, launch_options=args,
-                        cover_path=cover, platform_name=g.get('platform_name') or '')
+                        cover_path=cover, platform_name=self._steam_collection_name(g))
                 finally:
                     if cover:
                         try:
@@ -11201,7 +11733,7 @@ class LudoBackend:
                 icon_path = self._write_grid_icon(int(appid), art['icon'])
             return {'success': True, 'icon_path': icon_path,
                     'name': g.get('display_name') or g.get('name') or '',
-                    'platform_name': g.get('platform_name') or '',
+                    'platform_name': self._steam_collection_name(g),
                     'art': {k: base64.b64encode(v).decode('ascii') for k, v in art.items()}}
         except Exception as e:
             logging.error(f"get_game_steam_art error: {e}", exc_info=True)
@@ -11791,13 +12323,19 @@ class LudoBackend:
                         # The game's own bar carries the add-on's download, so
                         # it says whose bytes these are.
                         if progress_callback:
-                            progress_callback(prog)
-                        cur = self._download_progress.get(rom_id)
-                        if cur is not None:
-                            cur['message'] = f'Downloading {noun}…'
+                            message, detail = download_steps.step(
+                                prog, plain=_ADD_ON_DOWNLOADING[noun])
+                            progress_callback({**prog, 'message': message, 'detail': detail})
                     ok, msg = self._romm_client.download_rom(
                         add_on_id, add_on.get('name') or file_name, target,
-                        _labelled)
+                        _labelled,
+                        cancellation_checker=lambda: rom_id in self._download_cancels)
+                    if not ok and rom_id in self._download_cancels:
+                        # What is here stays; the rest can still be fetched
+                        # from the game's page.
+                        logging.info(f"add-ons of rom {rom_id} cancelled by user")
+                        report['cancelled'] = True
+                        break
                     if not ok:
                         logging.warning(f"add-on download failed: {file_name}: {msg}")
                         report['failures'].append((file_name, msg or 'download failed'))
@@ -11806,7 +12344,7 @@ class LudoBackend:
                     self._download_progress[rom_id] = {
                         'percent': pct, 'downloaded': 0, 'total': 0, 'speed': 0,
                         'eta': 0, 'state': 'extracting',
-                        'message': f'Decompressing {noun}…',
+                        'message': _ADD_ON_DECOMPRESSING[noun],
                         'detail': self._DECOMPRESS_DETAIL,
                     }
                 result = sync.install_switch_add_on(target, on_decompress=_decompressing)
@@ -12546,13 +13084,15 @@ class LudoBackend:
             # frontend polls get_download_progress() to drive the fill UI and to learn
             # when it finished (state done/error).
             cur = self._download_progress.get(rom_id)
-            if cur and cur.get('state') == 'downloading':
+            if cur and cur.get('state') in ('downloading', 'extracting'):
                 return {'success': True, 'started': True, 'message': 'Already downloading'}
 
             self._download_cancels.discard(rom_id)
             self._download_progress[rom_id] = {
                 'percent': 0, 'downloaded': 0, 'total': 0,
-                'speed': 0, 'eta': 0, 'state': 'downloading', 'message': '',
+                'speed': 0, 'eta': 0, 'state': 'downloading',
+                # Until the first bytes: RomM is still building a folder's zip.
+                'message': Msg('engine.download.preparing', 'Preparing…'),
             }
 
             def _worker():
@@ -12563,10 +13103,12 @@ class LudoBackend:
                             self._download_progress[rom_id] = {
                                 'percent': int(info['extracting']), 'downloaded': 0,
                                 'total': 0, 'speed': 0, 'eta': 0,
-                                'state': 'extracting', 'message': 'Extracting…',
+                                'state': 'extracting',
+                                'message': info.get('message') or download_steps.EXTRACTING,
                             }
                             return
                         prog = info.get('progress')  # 0..1
+                        message, detail = download_steps.step(info)
                         self._download_progress[rom_id] = {
                             'percent': int(round((prog or 0) * 100)),
                             # Unrounded, for fills that should move every
@@ -12576,7 +13118,8 @@ class LudoBackend:
                             'total': info.get('total', 0),
                             'speed': info.get('speed', 0),
                             'eta': info.get('eta', 0),
-                            'state': 'downloading', 'message': '',
+                            'state': 'downloading',
+                            'message': message, 'detail': detail,
                         }
                     except Exception:
                         pass
@@ -12611,9 +13154,13 @@ class LudoBackend:
                     # sits undownloaded beside it is not the game they meant.
                     sweep = (self._handle_switch_add_ons(rom_id, final, _on_progress)
                              if ok else None)
+                    self._download_cancels.discard(rom_id)
                     # RPCS3 too only knows the updates and DLC it installed.
                     ps3_fail = (self._ps3_add_ons.install_downloaded(
-                                    rom_id, final, lambda pct: _on_progress({'extracting': pct}))
+                                    rom_id, final, lambda pct: _on_progress({
+                                        'extracting': pct,
+                                        'message': Msg('engine.download.installingAddOns',
+                                                       'Installing updates and DLC…')}))
                                 if ok and ps3_games.is_ps3(platform_slug) else '')
                     # `g` was resolved before the download started, which can be
                     # minutes ago — long enough for the 5-minute library refresh
@@ -12728,6 +13275,13 @@ class LudoBackend:
                     base_missing = bool(
                         sweep and sweep.get('entry_file_installed')
                         and sweep.get('base') is None)
+                    if base_missing and sweep.get('cancelled'):
+                        # It was the base game that was being fetched.
+                        self._download_progress[rom_id] = {
+                            'percent': 0, 'downloaded': 0, 'total': 0,
+                            'speed': 0, 'eta': 0, 'state': 'cancelled', 'message': '',
+                        }
+                        return
                     base_note = ''
                     if base_missing:
                         fails = '; '.join(f"{n}: {m}" for n, m in sweep['failures'])
@@ -12754,6 +13308,8 @@ class LudoBackend:
                         warning = {'title': Msg('engine.activity.ps3NotInstalled',
                                                 "Downloaded, but its updates aren't installed"),
                                    'body': ps3_fail}
+                    if ok and not base_missing:
+                        self._add_download_to_steam(rom_id)
                     self._download_progress[rom_id] = {
                         'warning': warning,
                         'percent': 100 if ok else 0, 'downloaded': 0, 'total': 0,
@@ -12908,7 +13464,14 @@ class LudoBackend:
         try:
             import shutil
             idx = self._games_index()
-            g = idx.get(rom_id)
+            ids, g = [rom_id], idx.get(rom_id)
+            if not g:
+                # A version by its own id (a Continue playing tile): the file is
+                # on record with its game, which goes as from its own tile.
+                parent = self._variant_parent_index().get(rom_id)
+                g = idx.get(parent)
+                if g:
+                    ids.append(parent)
             download_dir = Path(self._settings.get('Download', 'rom_directory',
                                                    _default_roms_dir())).expanduser()
             # Regional/disc variants of this game are on disk under the parent's
@@ -12943,11 +13506,12 @@ class LudoBackend:
             # Before the early return below: a game whose ROM file is already
             # gone can still have saves on disk, and those are exactly the
             # strays a re-download would inherit.
-            removed_saves = self._delete_saves_for_rom(rom_id)
+            removed_saves = sum(self._delete_saves_for_rom(i) for i in ids)
             self._delete_vita_install(g, target)
             await asyncio.to_thread(self._ps3_add_ons.forget, g or {})
-            # Its Steam shortcut would launch a game that isn't here (#105).
-            self._forget_steam_shortcuts([rom_id])
+            # Deleting a game also takes it out of Steam. A shortcut may point
+            # at a game that was never downloaded (#170), but not outlive this.
+            self._forget_steam_shortcuts(ids)
             if not target or not target.exists():
                 if g:
                     g['is_downloaded'] = False; g['local_path'] = None
@@ -13296,6 +13860,31 @@ class LudoBackend:
             logging.error(f"set_save_state_on_quit error: {e}")
             return not enabled
 
+    @staticmethod
+    def _ingame_combo_pref():
+        """[] is off. Until beta.43 it was a switch, stored as true or false."""
+        from romm_sync_engine import pad_combo
+        stored = load_decky_settings().get('ingame_combo', True)
+        return pad_combo.valid(stored) or (list(pad_combo.DEFAULT) if stored else [])
+
+    async def get_ingame_combo(self):
+        """The buttons that open the in-game menu when held; [] for none."""
+        return self._ingame_combo_pref()
+
+    async def set_ingame_combo(self, buttons: list):
+        """Counts from the next game: the running one was set up without it.
+        Returns what is in force afterwards."""
+        from romm_sync_engine import pad_combo
+        try:
+            chosen = pad_combo.valid(buttons)
+            if chosen or buttons == []:
+                settings = load_decky_settings()
+                settings['ingame_combo'] = chosen or False
+                save_decky_settings(settings)
+        except Exception as e:
+            logging.error(f"set_ingame_combo error: {e}")
+        return self._ingame_combo_pref()
+
     def _resume_slot_for_launch(self, game, core, resume):
         """The state to boot into, with the save-on-quit choice handed to the
         launch. No choice made in Ludo: the overlay leaves RetroArch's own
@@ -13456,12 +14045,32 @@ class LudoBackend:
             # Resolved AFTER the sync: the state to resume into may be the one
             # that just came down from the server, and reconcile has to have
             # filed it under the launching core first.
+            # After Save and exit in the in-game menu, any launch continues there.
+            resume = self._ingame.take_resume(effective_rom_id) or resume
             entry_slot = self._resume_slot_for_launch(g, core, resume)
+            # In Gaming Mode the window can't be put in front this way, and there
+            # a game Steam doesn't know can't have the plugin's menu either.
+            self._retroarch.ingame_menu = (
+                self._host.ingame_menu and not self._host.in_steam
+                and not self._retroarch._gamescope_running())
+            self._retroarch.ingame_combo = self._ingame_combo_pref()
+            menu_core = core
+            if self._retroarch.ingame_menu and not core:
+                menu_core, _ = self._retroarch.suggest_core_for_platform(
+                    platform_name, system_slug=self._platform_slug_for(g),
+                    rom_path=g.get('local_path'))
+            # Before the launch: the game is on screen, and the player can ask
+            # for the menu, well before launch_game is done watching it.
+            forget = self._ingame.launched(g, launch_path, menu_core, platform_name)
+            if resume:
+                self._ingame.continue_there()
             # Off the event loop: it waits to see whether the emulator survives.
             ok, msg = await asyncio.get_event_loop().run_in_executor(
                 None, lambda: self._retroarch.launch_game(
                     Path(launch_path), platform_name, entry_slot=entry_slot,
                     platform_slug=self._platform_slug_for(g)))
+            if not ok:
+                forget()
             # Remember an explicit disc choice so the next plain Play resumes it.
             if ok and disc:
                 try:
@@ -13790,12 +14399,10 @@ class LudoBackend:
         if not sysdir:
             return rel, base
         try:
-            for p in sysdir.rglob('*'):
-                try:
-                    rel.add(p.relative_to(sysdir).as_posix().lower())
-                    base.add(p.name.lower())
-                except (OSError, ValueError):
-                    continue
+            root = str(sysdir)
+            for path, _is_dir in system_entries(root):
+                rel.add(os.path.relpath(path, root).lower())
+                base.add(os.path.basename(path).lower())
         except OSError as e:
             logging.debug(f"could not index the BIOS dir: {e}")
         return rel, base
@@ -13818,15 +14425,19 @@ class LudoBackend:
         server holds no firmware at all. Sets _server_firmware_failed so the
         caller can tell "asked, got nothing" from "couldn't ask".
         """
+        out, answered = self._fetch_server_firmware(force)
+        self._server_firmware_failed = not answered
+        return out
+
+    def _fetch_server_firmware(self, force: bool = False):
+        """(_server_firmware's answer, whether the server gave it)."""
         if not force and self._server_firmware_cache is not None:
-            self._server_firmware_failed = False
-            return self._server_firmware_cache
-        self._server_firmware_failed = True
-        out = {}
+            return self._server_firmware_cache, True
+        out, old = {}, (self._server_firmware_cache or {}, False)
         try:
             c = self._romm_client
             if not (c and c.authenticated):
-                return self._server_firmware_cache or {}
+                return old
             from urllib.parse import urljoin
             url = urljoin(c.base_url, '/api/platforms')
             r = None
@@ -13842,11 +14453,19 @@ class LudoBackend:
                     logging.debug(f"[BIOS] /api/platforms -> {r.status_code}")
                     # A real HTTP answer (401/404/500) won't change on a retry.
                     if r.status_code != 429 and r.status_code < 500:
-                        return self._server_firmware_cache or {}
+                        return old
                 time.sleep(1.0)
             if r is None or r.status_code != 200:
-                return self._server_firmware_cache or {}
-            for pl in (r.json() or []):
+                return old
+            platforms = r.json()
+            if not isinstance(platforms, list):
+                # A proxy's own page: not a RomM that lost all its firmware.
+                logging.warning("[BIOS] /api/platforms is not a list")
+                return old
+            bm = self._bios_manager()
+            if bm:
+                bm.remember_platforms(platforms)
+            for pl in platforms:
                 if not isinstance(pl, dict):
                     continue
                 fw = pl.get('firmware') or []
@@ -13866,10 +14485,9 @@ class LudoBackend:
                 }
         except Exception as e:
             logging.warning(f"[BIOS] could not read server firmware: {e}")
-            return self._server_firmware_cache or {}
+            return old
         self._server_firmware_cache = out
-        self._server_firmware_failed = False
-        return out
+        return out, True
 
     def _switch_gap(self, game: dict) -> dict:
         """{'firmware': bool, 'keys': bool} when this is a Switch game and Eden
@@ -14056,6 +14674,22 @@ class LudoBackend:
         """
         if not gap:
             return gap, []
+        fetched = await self._fetch_bios_gap(platform_name, gap)
+        # The core's own data files come from libretro, so RomM's list does not
+        # have them and its download does not wait for them. The launch itself
+        # looks for them too: here, it is for the warning to be true.
+        ra, added = self._retroarch, []
+        if gap['core'] in ra.get_available_cores():
+            added, _ = await asyncio.to_thread(ra.add_core_system_files, gap['core'])
+        if not fetched and not added:
+            return gap, []
+        # Re-derive rather than assume: a file can arrive under a name that still
+        # doesn't satisfy the check, and claiming a fixed gap we haven't
+        # re-measured is how a black screen gets launched with no warning at all.
+        return self._bios_gap(game, platform_name), fetched
+
+    async def _fetch_bios_gap(self, platform_name: str, gap: dict) -> list:
+        """The missing files RomM had, in the time a launch can wait for them."""
         timeout = self._bios_fetch_timeout(gap)
         try:
             fetched = await asyncio.wait_for(
@@ -14065,17 +14699,13 @@ class LudoBackend:
             logging.warning(f"[BIOS] pre-launch fetch for {platform_name} timed "
                             f"out after {timeout}s — launching "
                             f"with the warning instead")
-            return gap, []
+            return []
         except Exception as e:
             logging.warning(f"[BIOS] pre-launch fetch failed: {e}")
-            return gap, []
-        if not fetched:
-            return gap, []
-        logging.info(f"[BIOS] fetched before launch for {platform_name}: {fetched}")
-        # Re-derive rather than assume: a file can arrive under a name that still
-        # doesn't satisfy the check, and claiming a fixed gap we haven't
-        # re-measured is how a black screen gets launched with no warning at all.
-        return self._bios_gap(game, platform_name), fetched
+            return []
+        if fetched:
+            logging.info(f"[BIOS] fetched before launch for {platform_name}: {fetched}")
+        return fetched
 
     async def get_bios_inventory(self, refresh: bool = False):
         """Per-platform BIOS inventory for the BIOS page.
@@ -14136,6 +14766,8 @@ class LudoBackend:
                     return False, True
                 if emulator_saves.firmware_is_current(entry):
                     return True, False
+                if emulator_saves.firmware_is_newer(entry) is False:
+                    return False, True
                 # No marker (installed by hand, or before Ludo kept one): trust
                 # the version Eden itself reports when it is this very release.
                 want = emulator_saves.firmware_version_from_name(f.get('file_name'))
@@ -14153,6 +14785,12 @@ class LudoBackend:
             rel, base = self._installed_bios_index()
             names = self._platform_slug_to_name or {}
             out = []
+            sync = self._bios_sync()
+            if sync and not self._server_firmware_failed:
+                # RomM deleted the last file of a platform: its row stays while
+                # there are files of it here to remove.
+                server = {**{slug: {'name': names.get(slug) or slug, 'files': []}
+                             for slug in sync.known_slugs()}, **server}
             for slug, entry in sorted(server.items(),
                                       key=lambda kv: (kv[1].get('name') or kv[0]).lower()):
                 pname = names.get(slug) or entry.get('name') or slug
@@ -14224,8 +14862,17 @@ class LudoBackend:
                 # install happens, not in whatever order the server listed.
                 label = ' + '.join(k for k in ('firmware', 'keys')
                                    if k in missing_kinds)
+                moved = 0
+                if sync and slug != 'switch':
+                    try:
+                        moved = len(sync.changes(server, slug, quick=True))
+                    except (OSError, ValueError) as e:
+                        logging.debug(f"[BIOS-SYNC] {slug}: {e}")
+                if not entry.get('files') and not moved:
+                    continue
                 out.append({'slug': slug, 'name': entry.get('name') or pname,
                             'platform_name': pname, 'core': core,
+                            'changed_count': moved,
                             'severity': severity, 'missing_count': missing,
                             'missing_label': label,
                             'files': files})
@@ -14242,6 +14889,95 @@ class LudoBackend:
         except Exception as e:
             logging.error(f"get_bios_status error: {e}", exc_info=True)
             return {'success': False, 'message': str(e), 'platforms': []}
+
+    def _bios_sync(self):
+        """The engine's comparison of the BIOS folder with RomM, or None."""
+        bm = self._bios_manager()
+        return bm.sync() if bm else None
+
+    # {(what, platform slug): its task}
+    _bios_tasks: dict = None
+
+    async def _bios_task(self, key, start, work, *args):
+        """Decky answers one call at a time, so none can wait for RomM or for a
+        download: ``start`` sets the work going, and it is asked for again
+        while the answer is {running}."""
+        tasks = self._bios_tasks = self._bios_tasks or {}
+        task = tasks.get(key)
+        if not task or (start and task.done()):
+            if not start:
+                return {'success': False}
+            task = tasks[key] = asyncio.create_task(asyncio.to_thread(work, *args))
+        await asyncio.wait({task}, timeout=0.3)
+        return task.result() if task.done() else {'success': True, 'running': True}
+
+    async def check_bios_sync(self, platform_slug: str, start: bool = True):
+        """What changed on RomM for this platform's BIOS files, asked anew.
+
+        {success, checked, changes: [{kind, name, old, size}]}, or {running}
+        (_bios_task). kind is one of bios_sync's; checked is False when RomM
+        could not be asked.
+        """
+        slug = (platform_slug or '').lower()
+        return await self._bios_task(('check', slug), start,
+                                     self._check_bios_sync_blocking, slug)
+
+    def _check_bios_sync_blocking(self, slug):
+        try:
+            server, answered = self._fetch_server_firmware(force=True)
+            if slug == 'switch':
+                # In the emulator's folders, and by an installer of their own:
+                # install_switch_firmware.
+                manager = self._auto_sync
+                if not answered or not manager:
+                    return {'success': True, 'checked': False, 'changes': []}
+                changes = manager.switch_bios_changes()
+                if changes:
+                    logging.info(f"[BIOS-SYNC] switch: {changes}")
+                return {'success': True, 'checked': True, 'changes': changes}
+            sync = self._bios_sync()
+            if not answered or not sync:
+                return {'success': True, 'checked': False, 'changes': []}
+            changes = sync.changes(server, slug)
+            if changes:
+                logging.info(f"[BIOS-SYNC] {slug}: "
+                             f"{[(c.kind, c.old, c.name) for c in changes]}")
+            return {'success': True, 'checked': True,
+                    'changes': [{'kind': c.kind, 'name': c.name, 'old': c.old,
+                                 'size': c.size} for c in changes]}
+        except Exception as e:
+            logging.error(f"check_bios_sync error: {e}", exc_info=True)
+            return {'success': False, 'checked': False, 'changes': []}
+
+    async def sync_bios(self, platform_slug: str, changes: list, start: bool = True):
+        """Do the ``changes`` that check_bios_sync gave, and no other.
+        {success, done: how many, failed: [names]}, or {running} (_bios_task)."""
+        slug = (platform_slug or '').lower()
+        agreed = {(c.get('kind'), c.get('old') or '', c.get('name')) for c in changes or []}
+        return await self._bios_task(('sync', slug), start,
+                                     self._sync_bios_blocking, slug, agreed)
+
+    def _sync_bios_blocking(self, slug, agreed):
+        try:
+            server, answered = self._fetch_server_firmware(force=True)
+            sync = self._bios_sync()
+            if not answered or not sync or slug == 'switch':
+                return {'success': False, 'done': 0, 'failed': []}
+            bm = self._bios_manager()
+            name = (server.get(slug) or {}).get('name') or slug
+            done, failed = sync.apply(
+                server, slug,
+                lambda file_name, to: bm.download_bios_from_romm(name, file_name, to=to),
+                only=agreed)
+            bm.scan_installed_bios()
+            if done:
+                _record_activity('sync', Msg('engine.activity.biosSynced',
+                                             'BIOS files synced with RomM'),
+                                 (self._platform_slug_to_name or {}).get(slug) or name)
+            return {'success': not failed, 'done': len(done), 'failed': failed}
+        except Exception as e:
+            logging.error(f"sync_bios error: {e}", exc_info=True)
+            return {'success': False, 'done': 0, 'failed': []}
 
     async def download_bios(self, platform_slug: str, file_name: str = ''):
         """Fetch one BIOS file, or every missing file for the platform when
@@ -14397,6 +15133,9 @@ class LudoBackend:
             state['installed'] = result.get('installed', 0)
             state['skipped'] = result.get('skipped', 0)
             state['keys'] = result.get('keys', 0)
+            if state['installed'] or state['keys']:
+                _record_activity('sync', Msg('engine.activity.biosSynced',
+                                             'BIOS files synced with RomM'), 'Nintendo Switch')
         except Exception as e:
             logging.error(f"switch firmware install failed: {e}", exc_info=True)
             state['status'], state['message'] = 'failed', str(e)
@@ -14484,7 +15223,15 @@ class LudoBackend:
                 core = await self._pre_launch_sync(g, launch_path)
             except SaveConflictPending as c:
                 return {'success': False, 'save_conflict': c.conflict}
+            resume = self._ingame.take_resume(effective_rom_id) or resume
             entry_slot = self._resume_slot_for_launch(g, core, resume)
+            self._retroarch.ingame_menu = self._host.ingame_menu and self._host.in_steam
+            self._retroarch.ingame_combo = self._ingame_combo_pref()
+            menu_core = core
+            if self._retroarch.ingame_menu and not core:
+                menu_core, _ = self._retroarch.suggest_core_for_platform(
+                    platform_name, system_slug=self._platform_slug_for(g),
+                    rom_path=g.get('local_path'))
             # Off the loop: RetroDECK's PS3 firmware may install first.
             cmd, err = await asyncio.to_thread(
                 self._retroarch.build_launch_command,
@@ -14525,7 +15272,15 @@ class LudoBackend:
             spec_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = spec_path.with_suffix('.json.tmp')
             tmp.write_text(json.dumps(spec), encoding='utf-8')
+            self._ingame.launched(g, launch_path, menu_core, platform_name)
             os.replace(tmp, spec_path)
+            standalone = self._retroarch.standalone_emulator_status(
+                platform_name, self._platform_slug_for(g))
+            # PCSX2 gives way to the core at times (build_pcsx2_launch_command).
+            on_core = not standalone or (standalone.get('optional') and '-L' in cmd)
+            self._ingame.steam_starts('' if on_core else standalone.get('key') or '')
+            if resume:
+                self._ingame.continue_there()
             # Remember an explicit disc choice so the next plain Play resumes it.
             if disc:
                 try:

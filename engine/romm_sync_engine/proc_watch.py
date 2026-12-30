@@ -34,7 +34,7 @@ import time
 from pathlib import Path
 
 KINDS = ('retroarch', 'eden', 'cemu', 'xemu', 'rpcs3', 'ryujinx', 'xenia', 'pcsx2',
-         'vita3k', 'shadps4')
+         'vita3k', 'shadps4', 'dolphin')
 
 # Interpreters and shells are never the emulator, and they are exactly what
 # carries "retroarch" in a command line by accident -- a script about
@@ -125,8 +125,13 @@ def classify_comm(comm):
     if name in ('xemu', 'vita3k'):
         return name
     # Its main thread calls itself "shadPS4:Main". Not its launcher window.
-    if name.startswith('shadps4') and not name.startswith('shadps4qt'):
+    if name.startswith('shadps4') and not name.startswith(('shadps4qt', 'shadps4-qt')):
         return 'shadps4'
+    # Not "dolphin", KDE's file manager, nor the script that starts the flatpak
+    # ("dolphin-emu-wrapper", cut to 15): ending that takes the sandbox with it
+    # before Dolphin has closed.
+    if name.startswith('dolphin-emu') and not name.startswith('dolphin-emu-wra'):
+        return 'dolphin'
     # pcsx2-qt, or its AppImage's runtime ("pcsx2-Qt.AppIm", the file name
     # cut to 15 characters). ARMSX2 is its ARM fork, and shares its saves.
     if name.startswith(('pcsx2', 'armsx2')):
@@ -185,10 +190,54 @@ def cmdline_is_retroarch(cmdline, comm, own_app_id):
                  or 'content' in cmd or 'bwrap' in cmd))
 
 
+def retroarch_is_running(own_app_id=None):
+    """Is RetroArch open, by the rules above? Also under the name a core gave
+    its main thread."""
+    try:
+        pids = [int(d) for d in os.listdir(_PROC) if d.isdigit()]
+    except OSError:
+        return False
+    for pid in pids:
+        stat = _read_stat(pid)
+        if pid == os.getpid() or not stat or stat[3] or _dead(stat[1]):
+            continue
+        if (classify_comm(stat[0]) == 'retroarch'
+                or cmdline_is_retroarch(_read_cmdline(pid), stat[0], own_app_id)):
+            return True
+    return False
+
+
+def steam_game_running():
+    """Is a game started from Steam open, whatever plays it? Steam runs each
+    under its own ``reaper SteamLaunch AppId=...``. The one Ludo itself was
+    started under, as a shortcut, doesn't count."""
+    ours, pid = set(), os.getpid()
+    while pid and pid not in ours:
+        ours.add(pid)
+        try:
+            with open(f'{_PROC}/{pid}/stat', 'rb') as f:
+                pid = int(f.read().rsplit(b')', 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    try:
+        pids = [int(n) for n in os.listdir(_PROC) if n.isdigit()]
+    except OSError:
+        return False
+    for pid in pids:
+        st = _read_stat(pid)
+        if st and st[0] == 'reaper' and not _dead(st[1]) and pid not in ours \
+                and 'SteamLaunch' in _read_cmdline(pid):
+            return True
+    return False
+
+
 class ProcWatch:
     """Remembers what it found so the next look can be cheap. Thread-safe."""
 
-    def __init__(self, own_app_id=None, clock=time.monotonic, self_pid=None):
+    def __init__(self, own_app_id=None, clock=time.monotonic, self_pid=None, hints=True):
+        """``hints``: take the PIDs of expect_launch(). They go to the first to
+        ask, so only the sync monitor does."""
+        self._hints = hints
         self._app_id = own_app_id
         self._clock = clock
         self._me = self_pid if self_pid is not None else os.getpid()
@@ -279,7 +328,7 @@ class ProcWatch:
         scan every RUNNING_RESCAN seconds, and at once when an emulator's PIDs
         have all gone so a close is confirmed before it is reported.
         """
-        if _hint_pids:
+        if self._hints and _hint_pids:
             self._adopt_hints()
         with self._lock:
             tracked = {k: dict(v) for k, v in self._tracked.items()}
