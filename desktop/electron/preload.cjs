@@ -67,6 +67,8 @@ const COMBO_NAMES = { 1: "a", 2: "b", 3: "x", 4: "y", 5: "start", 6: "select", 7
   9: "l1", 10: "r1", 15: "l3", 16: "r3" };
 const UI_BUTTONS = 14;      // the sticks' own buttons are above it
 let choosing = null;
+let before = new Set();
+const down = new Map();     // evdev node → names, in the order pressed
 let releasePads = () => {};
 
 // Desktop-only bridge the shared plugin UI feature-detects (window.__rommDesktop)
@@ -104,6 +106,8 @@ window.__rommDesktop = {
     capture(cb) {
       releasePads();
       choosing = cb;
+      // Down already: not part of the choice until let go.
+      before = new Set([...down.values()].flat());
       return () => { if (choosing === cb) choosing = null; };
     },
     onTick: (cb) => onInGame("tick", cb),
@@ -357,7 +361,6 @@ function startPolling() {
   // Chromium won't surface here at all. They join the SAME emit path as the
   // browser poll, so held-button release, focus gating and de-duplication all
   // behave identically no matter which source produced the press.
-  const down = new Map();   // evdev node → names, in the order pressed
   ipcRenderer.on("romm:native-pad", (_e, kind, payload) => {
     // Read here as the combination itself is (ingame.cjs), so what was chosen
     // is what will be seen. One pad can be several nodes.
@@ -368,7 +371,10 @@ function startPolling() {
       down.set(payload.node, payload.down ? [...now, name] : now);
     }
     if (choosing && kind !== "direction") {
-      choosing([...down.values()].reduce((a, b) => (b.length > a.length ? b : a), []));
+      const all = [...down.values()];
+      for (const n of before) if (!all.some((names) => names.includes(n))) before.delete(n);
+      choosing(all.map((names) => names.filter((n) => !before.has(n)))
+        .reduce((a, b) => (b.length > a.length ? b : a), []));
     }
     if (kind === "button" && payload.id > UI_BUTTONS) return;
     // A pad must not move the UI while a launched game holds focus.

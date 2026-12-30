@@ -54,7 +54,7 @@ describe("the in-game menu's buttons", { skip: SKIP }, () => {
   const row = (page, text) => page.getByText(text).waitFor({ timeout: 5000 });
   const open = async (page) => {
     await page.getByText("In-game menu", { exact: true }).click();
-    await page.getByText("Which buttons open it when held for a second").waitFor();
+    await page.getByText("Which buttons open it when held briefly").waitFor();
   };
 
   test("another choice is kept, told to the shell and shown", () => settings({}, async (page, sent) => {
@@ -73,7 +73,7 @@ describe("the in-game menu's buttons", { skip: SKIP }, () => {
     // By keys: with the mouse there is no highlight to come back.
     await page.getByText("In-game menu", { exact: true }).evaluate((el) => el.closest('[tabindex="0"]').focus());
     await page.keyboard.press("ArrowDown"); await page.keyboard.press("ArrowUp"); await page.keyboard.press("Enter");
-    await page.getByText("Which buttons open it when held for a second").waitFor();
+    await page.getByText("Which buttons open it when held briefly").waitFor();
     await page.waitForFunction(() => /^L3/.test(document.activeElement?.textContent ?? ""));
     await page.keyboard.press("ArrowDown"); await page.keyboard.press("ArrowDown"); await page.keyboard.press("Enter");
     await page.waitForFunction(() => window.__hold);
@@ -103,6 +103,17 @@ describe("the in-game menu's buttons", { skip: SKIP }, () => {
     await page.evaluate(() => { window.__hold(["b"]); window.__hold([]); });
     await page.waitForFunction(() => !window.__hold);
     assert.equal(sent.length, 0);
+  }));
+
+  test("a button the pad never lets go of doesn't keep the window open", () => settings({}, async (page, sent) => {
+    await open(page);
+    await page.getByText("Choose your own…").click();
+    await page.waitForFunction(() => window.__hold);
+    await page.evaluate(() => window.__hold(["l1", "r2"]));
+    await row(page, "Hold L1 + R2 while playing to pause, save or exit.");
+    await page.evaluate(() => window.__hold(["r2"]));
+    await page.waitForFunction(() => !window.__hold, null, { timeout: 3000 });
+    assert.equal(sent.length, 1);
   }));
 
   test("isn't there without a menu", () => settings({ menu: false }, async (page) => {
