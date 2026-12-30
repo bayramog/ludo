@@ -410,7 +410,7 @@
   "settings.ingameMenuOwnSet": "Vos boutons : {{buttons}}",
   "settings.ingameMenuFooter": "Certains jeux réagissent à Start et peuvent se mettre en pause ou passer une scène.",
   "settings.ingameMenuChoose": "Choisir vos boutons",
-  "settings.ingameMenuChooseHint": "Maintenez deux ou trois boutons ensemble",
+  "settings.ingameMenuChooseHint": "Maintenez de deux à quatre boutons ensemble",
   "settings.ingameMenuChooseFooter": "Enregistré après un court instant. Prenez des boutons que vos jeux n'utilisent pas ensemble.",
   "settings.ingameMenuNotSaved": "Impossible d'enregistrer les boutons",
   "settings.playTime": "Temps de jeu",

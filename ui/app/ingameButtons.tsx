@@ -8,6 +8,8 @@ import { UserMenuRow } from "./kit";
 import { ChoiceModal } from "./pages/emulators";
 import { V2 } from "./theme";
 
+// pad_combo.py's limit as well.
+const MOST = 4;
 const HOLD_MS = 700;
 // Once one is let go, how long the others get before the window closes anyway.
 const LET_GO_MS = 400;
@@ -48,20 +50,27 @@ export function MenuButtonsModal({ chosen, onPick, closeModal }: {
   );
 }
 
-function Cap({ children, on }: { children?: any; on?: boolean }) {
+// As wide as the longest name, so a box doesn't change size when it is filled.
+function Cap({ name }: { name?: string }) {
+  const on = !!name;
   return (
     <span style={{
-      minWidth: '54px', height: '46px', padding: '0 12px', boxSizing: 'border-box',
+      width: '64px', height: '46px', boxSizing: 'border-box', flex: 'none',
       display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
       borderRadius: '12px', fontSize: '15px', fontWeight: 700, color: V2.fg,
       background: on ? 'rgba(139,116,232,0.28)' : 'rgba(255,255,255,0.05)',
       border: `1px solid ${on ? V2.brand : V2.border}`,
-    }}>{children}</span>
+      transition: 'background 0.16s ease, border-color 0.16s ease',
+    }}>{name && <span key={name} style={{ animation: 'igbIn 0.18s cubic-bezier(0.22,1,0.36,1)' }}>{NAMES[name]}</span>}</span>
   );
 }
 
+const plus = { width: '24px', flex: 'none', textAlign: 'center' as const, color: V2.fgFaint };
+
 function HoldButtonsModal({ onPick, closeModal }: { onPick: (buttons: string[]) => void; closeModal?: () => void }) {
   const [held, setHeld] = useState<string[]>([]);
+  // The boxes: a button keeps the one it took, whatever is let go beside it.
+  const [boxes, setBoxes] = useState<(string | undefined)[]>([]);
   const [done, setDone] = useState(false);
   const now = useRef({ held: [] as string[], most: 0, done: false, closing: false, timer: undefined as any });
   const pressed = useRef<string[]>([]);      // where the page is told of each button
@@ -84,7 +93,12 @@ function HoldButtonsModal({ onPick, closeModal }: { onPick: (buttons: string[]) 
     if (!next.length && s.most === 1 && was[0] === 'b') { closeModal?.(); return; }
     s.most = next.length ? Math.max(s.most, next.length) : 0;
     setHeld(next);
-    if (next.length === 2 || next.length === 3) {
+    setBoxes((old) => {
+      const now = Array.from({ length: MOST }, (_, i) => i).map((i) => (next.includes(old[i]!) ? old[i] : undefined));
+      for (const n of all) if (NAMES[n] && !now.includes(n) && now.includes(undefined)) now[now.indexOf(undefined)] = n;
+      return now;
+    });
+    if (next.length >= 2 && next.length <= MOST) {
       s.timer = setTimeout(() => { s.done = true; setDone(true); onPick(next); }, HOLD_MS);
     }
   };
@@ -103,22 +117,32 @@ function HoldButtonsModal({ onPick, closeModal }: { onPick: (buttons: string[]) 
     pressed.current = down ? [...rest, name] : rest;
     show(pressed.current);
   };
-  const enough = held.length === 2 || held.length === 3;
-  const caps = held.length ? held : ['', ''];
+  const enough = held.length >= 2 && held.length <= MOST;
   return (
     <ChoiceModal title={t('settings.ingameMenuChoose')} explains={t('settings.ingameMenuChooseHint')} closeModal={closeModal}
       footer={t('settings.ingameMenuChooseFooter')}>
-      <style>{'@keyframes igbFill { from { width: 0; } to { width: 100%; } }'}</style>
+      <style>{'@keyframes igbFill { from { width: 0; } to { width: 100%; } } @keyframes igbIn { from { opacity: 0; transform: scale(0.8); } to { opacity: 1; transform: none; } }'}</style>
       <Focusable noFocusRing autoFocus onActivate={() => { /* holds the focus */ }} onOKActionDescription="" onButtonDown={on(true)} onButtonUp={on(false)}
         onCancelButton={(e: any) => { e?.stopPropagation?.(); if (!host.ingame?.buttonName) closeModal?.(); }}
         data-hold-buttons role="status" aria-label={buttonsText(held) || t('settings.ingameMenuChooseHint')} style={{ outline: 'none' }}>
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'center', gap: '10px', padding: '22px 0 14px' }}>
-          {caps.map((n, i) => (
-            <span key={n || i} style={{ display: 'inline-flex', alignItems: 'center', gap: '10px' }}>
-              {i > 0 && <span style={{ color: V2.fgFaint }}>+</span>}
-              <Cap on={!!n}>{NAMES[n]}</Cap>
-            </span>
-          ))}
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '22px 0 14px' }}>
+          <Cap name={boxes[0]} />
+          <span style={plus}>+</span>
+          <Cap name={boxes[1]} />
+          {/* These make room for themselves, and give it back. */}
+          {[2, 3].map((i) => {
+            const on = boxes.slice(i).some(Boolean);
+            return (
+              <span key={i} data-more={on ? 'on' : 'off'} style={{
+                display: 'inline-flex', alignItems: 'center', overflow: 'hidden', flex: 'none',
+                width: on ? '88px' : 0, opacity: on ? 1 : 0,
+                transition: 'width 0.24s cubic-bezier(0.22,1,0.36,1), opacity 0.2s ease',
+              }}>
+                <span style={plus}>+</span>
+                <Cap name={boxes[i]} />
+              </span>
+            );
+          })}
         </div>
         <div style={{ height: '3px', margin: '4px 12px 12px', borderRadius: '2px', background: 'rgba(255,255,255,0.08)' }}>
           {enough && <div key={held.join()} style={{

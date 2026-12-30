@@ -4,7 +4,7 @@
 // toaster comes from @decky/api, and openFilePicker (api) needs to open a modal
 // (ui) — routing both through here avoids a circular import.
 import { useEffect, useState, type ReactNode } from "react";
-import { inMouseMode } from "./gamepad";
+import { inMouseMode, resumePadAt } from "./gamepad";
 import { playSound } from "./sound";
 
 // ── Modals ──────────────────────────────────────────────────────────────────
@@ -29,7 +29,8 @@ const notifyModals = () => modalSubs.forEach((f) => f());
 // Guard on still-connected + not display:none; a plain .focus() re-triggers the
 // gamepad marker mirror so the highlight follows.
 function restoreOpener(el: HTMLElement | null, frames = 10) {
-  if (!el || inMouseMode()) return;
+  if (!el) return;
+  if (inMouseMode()) { resumePadAt(el); return; }
   requestAnimationFrame(() => {
     const scrims = document.querySelectorAll(".desk-modal-scrim");
     // Closed from outside a React event, the modal can still be on the page in
