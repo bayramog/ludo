@@ -117,7 +117,8 @@ def test_it_loads_where_there_is_no_fcntl():
 def test_what_can_be_a_combination():
     assert P.valid(['select', 'r1']) == ['select', 'r1']
     assert P.valid(('a', 'b', 'l2')) == ['a', 'b', 'l2']
-    for no in (None, True, False, [], ['l3'], ['l3', 'l3'], ['l3', 'home'], ['a', 'b', 'x', 'y'], 'l3', [1, 2], [['a'], 'b']):
+    assert P.valid(['l1', 'r1', 'select', 'start'])
+    for no in (None, True, False, [], ['l3'], ['l3', 'l3'], ['l3', 'home'], ['a', 'b', 'x', 'y', 'l1'], 'l3', [1, 2], [['a'], 'b']):
         assert P.valid(no) is None, no
 
 

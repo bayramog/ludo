@@ -82,14 +82,14 @@ describe("the in-game menu's buttons", { skip: SKIP }, () => {
     await hold("r1", "select"); await page.waitForTimeout(300); await hold("r1"); await hold();
     await page.waitForTimeout(1200);
     assert.equal(sent.length, 0);
-    await hold("a", "b", "x", "y"); await page.waitForTimeout(1200);
-    assert.equal(sent.length, 0, "four are too many");
+    await hold("a", "b", "x", "y", "l1"); await page.waitForTimeout(1200);
+    assert.equal(sent.length, 0, "five are too many");
     await hold(); await hold("r1"); await hold("r1", "select");
     await row(page, "Hold Select + R1 while playing to pause, save or exit.");
     assert.equal(sent.length, 1);
-    assert.equal(await page.getByText("Hold two or three buttons together").count(), 1, "until they are let go");
+    assert.equal(await page.getByText("Hold two to four buttons together").count(), 1, "until they are let go");
     await hold();
-    await page.getByText("Hold two or three buttons together").waitFor({ state: "detached" });
+    await page.getByText("Hold two to four buttons together").waitFor({ state: "detached" });
     await page.waitForFunction(() => /^In-game menu/.test(document.activeElement?.textContent ?? ""), null, { timeout: 3000 });
     await page.keyboard.press("Enter");         // on the row it came back to
     await row(page, "Your own: Select + R1");
@@ -114,6 +114,46 @@ describe("the in-game menu's buttons", { skip: SKIP }, () => {
     await page.evaluate(() => window.__hold(["r2"]));
     await page.waitForFunction(() => !window.__hold, null, { timeout: 3000 });
     assert.equal(sent.length, 1);
+  }));
+
+  for (const how of ["the mouse opened it", "the mouse moved meanwhile"]) {
+    test(`the highlight comes back to the row though ${how}`, () => settings({}, async (page) => {
+      const pad = (id) => page.evaluate((b) => { window.__rommGamepad.button(b, true); window.__rommGamepad.button(b, false); }, id);
+      if (how.includes("opened")) {
+        await open(page);
+        await page.getByText("Choose your own…").click();
+      } else {
+        await page.getByText("In-game menu", { exact: true }).evaluate((el) => el.closest('[tabindex="0"]').focus());
+        await pad(1);
+        await page.waitForFunction(() => /^L3/.test(document.activeElement?.textContent ?? ""));
+        await page.evaluate(() => { for (const d of ["down", null, "down", null]) window.__rommGamepad.direction(d); });
+        await pad(1);
+      }
+      await page.waitForFunction(() => window.__hold);
+      await page.mouse.move(300, 300); await page.mouse.move(340, 360); await page.mouse.move(400, 420);
+      await page.evaluate(() => window.__hold(["l1", "r2"]));
+      await row(page, "Hold L1 + R2 while playing to pause, save or exit.");
+      await page.evaluate(() => window.__hold([]));
+      await page.waitForFunction(() => !window.__hold);
+      await page.waitForFunction(() => /^In-game menu/.test(document.querySelector(".gpfocus")?.textContent ?? ""), null, { timeout: 3000 });
+    }));
+  }
+
+  test("two boxes from the start, more only for more buttons, each in its place", () => settings({}, async (page) => {
+    await open(page);
+    await page.getByText("Choose your own…").click();
+    await page.waitForFunction(() => window.__hold);
+    const boxes = () => page.locator("[data-hold-buttons]").evaluate((el) =>
+      [...el.querySelectorAll("span")].filter((x) => x.style.width === "64px").map((x) => x.textContent).join("|")
+      + ` ${2 + el.querySelectorAll('[data-more="on"]').length}`);
+    const hold = async (...b) => { await page.evaluate((x) => window.__hold(x), b); return boxes(); };
+    assert.equal(await boxes(), "||| 2");
+    assert.equal(await hold("r2"), "R2||| 2");
+    assert.equal(await hold("r2", "l1"), "R2|L1|| 2");
+    assert.equal(await hold("r2", "l1", "start"), "R2|L1|Start| 3");
+    assert.equal(await hold("l1", "start"), "|L1|Start| 3");
+    assert.equal(await hold("l1", "start", "r2", "select"), "R2|L1|Start|Select 4");
+    assert.equal(await hold(), "||| 2");
   }));
 
   test("isn't there without a menu", () => settings({ menu: false }, async (page) => {

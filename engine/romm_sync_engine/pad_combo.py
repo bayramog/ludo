@@ -30,7 +30,7 @@ def valid(names):
     if not isinstance(names, (list, tuple)):
         return None
     known = {n for n in names if isinstance(n, str) and n in CODES}
-    return list(names) if len(known) == len(names) and 2 <= len(names) <= 3 else None
+    return list(names) if len(known) == len(names) and 2 <= len(names) <= 4 else None
 
 
 HOLD = 0.35

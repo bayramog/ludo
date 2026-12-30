@@ -410,7 +410,7 @@
   "settings.ingameMenuOwnSet": "Your own: {{buttons}}",
   "settings.ingameMenuFooter": "Some games react to Start, and can pause or skip a scene.",
   "settings.ingameMenuChoose": "Choose your own",
-  "settings.ingameMenuChooseHint": "Hold two or three buttons together",
+  "settings.ingameMenuChooseHint": "Hold two to four buttons together",
   "settings.ingameMenuChooseFooter": "Saved when you hold them for a moment. Pick buttons your games don't use together.",
   "settings.ingameMenuNotSaved": "Couldn't save the buttons",
   "settings.playTime": "Play time",
