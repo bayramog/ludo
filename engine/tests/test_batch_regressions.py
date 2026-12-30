@@ -8,7 +8,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import zipfile
+from itertools import permutations
 from pathlib import Path
 from unittest import mock
 
@@ -183,7 +185,8 @@ def eden(d):
         m.retroarch = mock.Mock(save_dirs={})
         settings = {'device_id': 'dev', 'eden_data_dir': str(data)}
         m.settings.get = lambda s, k, d='': settings.get(k, d)
-        m.build_sync_inventory = lambda: [dict(current, _path=str(pack))]
+        packed = E.pack_parts({'account': save}, BASE, d / 'local.zip')
+        m.build_sync_inventory = lambda: [dict(current, _path=str(packed))]
         m._record_synced = m.mark_all_synced = lambda *a, **kw: False
         m.save_download_blocked = set()
         client.authenticated = True
@@ -195,13 +198,25 @@ def eden(d):
         check('active progress survived', local.read_bytes(), b'LOCAL')
         check('no baseline for a skipped slot', client.confirmed, [])
 
-        # The primary still restores, regardless of where it appears in the batch.
-        primary = dict(current, action='download')
+        # A first upload can also arrive alongside server-only checkpoints.
         others = [named, dict(named, slot='manual', save_id=43, emulator=''),
                   dict(named, slot='backup', save_id=44, emulator='ryujinx')]
+        m._activity_lock = threading.Lock()
+        m._activity_uploads = []
+        client.upload_save = mock.Mock(return_value=True)
+        for order in permutations(others):
+            local.write_bytes(b'LOCAL')
+            client.negotiate_sync = lambda *_: (2, [dict(current, action='upload'), *order])
+            result = m.run_negotiated_save_sync()
+            check('only the primary uploaded',
+                  (result['uploaded'], result['downloaded'], result['errors']), (1, 0, 0))
+            check('uploaded progress survived', local.read_bytes(), b'LOCAL')
+
+        # The primary still restores, regardless of where it appears in the batch.
+        primary = dict(current, action='download')
         for ops in ([primary, *others], [*others, primary]):
             client.confirmed.clear()
-            client.negotiate_sync = lambda *_: (2, ops)
+            client.negotiate_sync = lambda *_: (3, ops)
             result = m.run_negotiated_save_sync()
             check('only the primary restored', (result['downloaded'], result['errors']), (1, 0))
             check('only the primary confirmed', client.confirmed, [(41, 'dev')])
