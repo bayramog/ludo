@@ -21,7 +21,7 @@ Topics:
     game           an emulator started or closed  -> game_running
     downloads      a download started, changed phase or ended
                                                   -> get_downloads
-    ingame         Select + Start were held in a game (pad_combo.py, a shell
+    ingame         the menu's buttons were held in a game (pad_combo.py, a shell
                    inside Steam only)             -> ingame_open
 """
 import logging

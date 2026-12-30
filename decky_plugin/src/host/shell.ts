@@ -166,7 +166,14 @@ function leaveGame(): void {
   try { routerHook.removeRoute(MENU); } catch { /* not there */ }
 }
 
+// Steam's button codes (Decky's GamepadButton) by the names the setting has.
+const BUTTON_NAMES: Record<number, string> = {
+  1: "a", 2: "b", 3: "x", 4: "y", 5: "l1", 6: "r1", 7: "l2", 8: "r2",
+  13: "select", 14: "start", 15: "l3", 16: "r3",
+};
+
 const ingame: HostInGame = {
+  buttonName: (button) => BUTTON_NAMES[button],
   onCombo(cb) {
     const l = addEventListener<[string]>("ludo_changed", (topic) => { if (topic === "ingame") cb(); });
     return () => removeEventListener("ludo_changed", l);

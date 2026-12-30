@@ -1,5 +1,5 @@
-// The in-game menu's window side: notice Select + Start held while a game has
-// the screen, put this window in front of it, and give the screen back.
+// The in-game menu's window side: notice its buttons held while a game has the
+// screen, put this window in front of it, and give the screen back.
 //
 // Coming to the front: GNOME and KDE both refuse focus() from behind a
 // fullscreen game, and both accept a window that is shown anew. So: hide, show.
@@ -13,31 +13,44 @@ const { spawn } = require("child_process");
 const { PadReader } = require("./native-input.cjs");
 const kwin = require("./kwin.cjs");
 
-const START = 5, SELECT = 6;
+// native-input.cjs's buttons by the names the setting has (engine pad_combo.py).
+const NAMES = { 1: "a", 2: "b", 3: "x", 4: "y", 5: "start", 6: "select", 7: "l2", 8: "r2",
+  9: "l1", 10: "r1", 15: "l3", 16: "r3" };
 const HOLD_MS = 900;
 // How long KWin gets to change over before it is done the other way.
 const KWIN_MS = 400;
 
-// Fires `onHold` once per press-and-hold of Select + Start on one device.
+// Fires `onHold` once per press-and-hold of the chosen buttons on one
+// device. An empty choice never fires.
 class ComboWatch {
   constructor(onHold, ms = HOLD_MS) {
     this.onHold = onHold;
     this.ms = ms;
-    this.held = new Map();   // evdev node → Set of the two
+    this.chosen = ["l3", "r3"];
+    this.held = new Map();   // evdev node → Set of what is down
     this.timer = null;
   }
-  both() { return [...this.held.values()].some((s) => s.size === 2); }
+  choose(names) {
+    this.chosen = Array.isArray(names) ? names : [];
+    clearTimeout(this.timer);
+    this.timer = null;       // counts from the next press
+  }
+  all() {
+    return this.chosen.length > 1
+      && [...this.held.values()].some((s) => this.chosen.every((n) => s.has(n)));
+  }
   button(id, down, node) {
-    if (id !== START && id !== SELECT) return;
+    const name = NAMES[id];
+    if (!name) return;
     let s = this.held.get(node);
     if (!s) this.held.set(node, s = new Set());
-    if (down) s.add(id); else s.delete(id);
+    if (down) s.add(name); else s.delete(name);
     this.check();
   }
   gone(node) { this.held.delete(node); this.check(); }
   check() {
-    if (this.both()) {
-      if (!this.timer) this.timer = setTimeout(() => { if (this.both()) this.onHold(); }, this.ms);
+    if (this.all()) {
+      if (!this.timer) this.timer = setTimeout(() => { if (this.all()) this.onHold(); }, this.ms);
     } else if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;

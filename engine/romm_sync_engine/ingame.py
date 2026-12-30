@@ -646,6 +646,12 @@ class InGame(StateNotes):
             self.disc = index
             return True
 
+    def own_menu(self):
+        """RetroArch's own menu, over the running game."""
+        with self._lock:
+            self._send('MENU_TOGGLE')
+            return True
+
     def quit(self, timeout=10.0):
         """Close RetroArch the way its own Quit does, so it writes the save."""
         with self._lock:

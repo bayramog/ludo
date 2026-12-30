@@ -24,7 +24,7 @@ class InGameMenu:
         self._game = None
         self._thumbs = {}
         self._combo = None
-        self._combo_on = True   # Select + Start opens it, for this game
+        self._buttons = []      # which open it when held, for this game
         self._by_steam = False
 
     # ── Around a launch ─────────────────────────────────────────────────────
@@ -33,19 +33,19 @@ class InGameMenu:
         """A game is about to start. Returns the way back, for a launch that
         failed: the game before it may still be there."""
         before = (self._session, self._start, self._game, self._thumbs,
-                  self._combo_on, self._by_steam)
+                  self._buttons, self._by_steam)
         ra = self._plugin._retroarch
         emulator = getattr(ra, 'launched_emulator', None)
 
         def undo():
             (self._session, self._start, self._game, self._thumbs,
-             self._combo_on, self._by_steam) = before
+             self._buttons, self._by_steam) = before
             if ra:
                 ra.launched_emulator = emulator
         if ra:
             ra.launched_emulator = None
         self._session, self._start, self._game, self._thumbs = None, None, None, {}
-        self._combo_on = bool(getattr(ra, 'ingame_combo', True))
+        self._buttons = list(getattr(ra, 'ingame_combo', ()))
         self._by_steam = False
         if not ra or not getattr(ra, 'ingame_menu', False):
             return undo
@@ -66,10 +66,10 @@ class InGameMenu:
         ra.launched_emulator = (key, None)
         self._by_steam = True
         self.stop()
-        if not self._combo_on:
+        if not self._buttons:
             return
         self._combo = pad_combo.ComboWatch(
-            lambda: events.publish('ingame'), lambda: self._playing(key)).start()
+            lambda: events.publish('ingame'), lambda: self._playing(key), self._buttons).start()
 
     def continue_there(self):
         """The game just announced is to go on where the player left it. For
@@ -202,6 +202,7 @@ class InGameMenu:
                 'game_size': getattr(s, 'game_size', None),
                 'last_saved': saved, 'can_save': s.can_save,
                 'can_restart': s.can_restart, 'synced': s.synced,
+                'own_menu': hasattr(s, 'own_menu'),
                 'port': s.port, 'discs': s.discs, 'disc': s.disc}
 
     def _states(self, s):
@@ -254,8 +255,8 @@ class InGameMenu:
         return {'success': s.quit(), 'saved': bool(save)}
 
     async def open(self, combo=False):
-        """`combo`: asked for with Select + Start, which can be turned off."""
-        if combo and not self._combo_on:
+        """`combo`: asked for with the buttons, which can be turned off."""
+        if combo and not self._buttons:
             return {'success': False}
         return await self._run(self._open)
 
@@ -266,11 +267,11 @@ class InGameMenu:
         if s is None or ra is None:
             return {'running': False}
         try:
-            return {'combo': self._combo_on, 'running': await asyncio.to_thread(
+            return {'combo': self._buttons, 'running': await asyncio.to_thread(
                 lambda: s.answers() or (s.port and ra.emulator_process_running()))}
         except Exception as e:
             logging.debug(f"in-game menu: {e}")
-            return {'combo': self._combo_on, 'running': True}
+            return {'combo': self._buttons, 'running': True}
 
     async def states(self):
         return await self._run(self._states)
@@ -283,6 +284,10 @@ class InGameMenu:
 
     async def restart(self):
         return await self._run(lambda s: {'success': s.restart()})
+
+    async def own_menu(self):
+        """Once the game is back on the screen."""
+        return await self._run(lambda s: {'success': s.own_menu()})
 
     async def disc(self, index):
         return await self._run(lambda s: {'success': s.change_disc(index)})

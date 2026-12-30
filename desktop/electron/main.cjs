@@ -706,6 +706,7 @@ if (!app.requestSingleInstanceLock()) {
   // its timers crawl while it's hidden.
   ipcMain.on("romm:ingame-show", (_e, port) => { setTimeout(() => ingame?.show(port), 50); });
   ipcMain.on("romm:ingame-hide", () => ingame?.hide());
+  ipcMain.on("romm:ingame-buttons", (_e, names) => ingame?.combo.choose(names));
   ipcMain.on("romm:ingame-back", () => ingame?.back());
 
   // Physically-attached gamepads, which the renderer can't discover itself

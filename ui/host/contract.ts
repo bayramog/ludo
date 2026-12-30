@@ -310,8 +310,17 @@ export type HostInGame = {
    * off the screen by someone else: the page unmounts then.
    */
   present?(page: () => any): void;
-  /** Select + Start were held while a game had the screen. Returns unsubscribe. */
+  /** The menu's buttons were held while a game had the screen. Returns unsubscribe. */
   onCombo(cb: () => void): () => void;
+  /** Which buttons those are; none for []. Only for a shell that listens for
+   *  them itself: elsewhere the backend does. */
+  setButtons?(buttons: string[]): void;
+  /** While buttons are being chosen: `cb` gets those held down on one
+   *  controller, and nothing they do reaches the UI. Returns stop. Undefined
+   *  where the UI's own button events have to do, named by `buttonName`. */
+  capture?(cb: (held: string[]) => void): () => void;
+  /** The name of a GamepadButton, for those a combination can have. */
+  buttonName?(button: number): string | undefined;
   /** Come in front of the game; the controllers are Ludo's until hide/back.
    *  A shell that can tell when the game is covered resolves then. */
   show(port: number | null): void | Promise<void>;

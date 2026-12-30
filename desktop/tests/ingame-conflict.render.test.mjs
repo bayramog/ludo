@@ -326,3 +326,35 @@ test("the menu's blur comes and goes with its fade, not all at once", { skip: SK
     assert.ok(nearly < full + none * 0.1, `no jump at the end: ${seen}`);
   });
 });
+
+test("Y leads to RetroArch's own menu, once the game is back; other emulators have none", { skip: SKIP }, async () => {
+  const ok = { success: true };
+  for (const own_menu of [true, false]) {
+    await withPage({
+      ingame_open: { ...ok, rom_id: 1, name: "Home Alone", platform: "SNES", picture: null, last_saved: null, can_save: true, can_restart: true, synced: true, port: 55355, discs: [], disc: 0, own_menu },
+      ingame_states: { ...ok, states: [] }, ingame_running: { running: true }, ingame_pause: ok, ingame_resume: ok, ingame_own_menu: ok,
+    }, () => {
+      let combo;
+      window.__combo = () => combo();
+      window.__order = [];
+      window.__rommDesktop = { ingame: {
+        onCombo: (cb) => { combo = cb; return () => {}; }, onTick: () => () => {},
+        show: () => window.dispatchEvent(new Event("focus")), hide: () => window.__order.push("hide"), back() {},
+      } };
+      const real = window.fetch;
+      window.fetch = (u, ...a) => {
+        const call = /api\/ingame_(resume|own_menu)/.exec(String(u?.url ?? u));
+        if (call) window.__order.push(call[1]);
+        return real(u, ...a);
+      };
+    }, async (page) => {
+      await page.evaluate(() => window.__combo());
+      await page.waitForFunction(() => document.activeElement?.dataset?.ig === "continue", null, { timeout: 5000 });
+      assert.equal(await page.getByText("RetroArch menu").count(), own_menu ? 1 : 0);
+      await page.keyboard.press("m");
+      if (own_menu) await page.locator('[data-ig="continue"]').waitFor({ state: "detached", timeout: 5000 });
+      else await page.waitForTimeout(500);
+      assert.deepEqual(await page.evaluate(() => window.__order), own_menu ? ["resume", "hide", "resume", "own_menu"] : []);
+    });
+  }
+});

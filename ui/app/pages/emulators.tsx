@@ -249,7 +249,7 @@ function AvailableSection({ emulators, updating }: { emulators: EmuStandalone[];
 
 // The chrome both choices below share, the same as FolderActionsModal's: a
 // folder row and these ask the same shape of question.
-function ChoiceModal({ title, explains, footer, closeModal, children }: {
+export function ChoiceModal({ title, explains, footer, closeModal, children }: {
   title: string; explains: string; footer: any; children: any; closeModal?: () => void;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);

@@ -4124,6 +4124,9 @@ class LudoBackend:
     async def ingame_restart(self):
         return await self._ingame.restart()
 
+    async def ingame_own_menu(self):
+        return await self._ingame.own_menu()
+
     async def ingame_disc(self, index: int):
         return await self._ingame.disc(index)
 
@@ -13724,22 +13727,28 @@ class LudoBackend:
 
     @staticmethod
     def _ingame_combo_pref():
-        return bool(load_decky_settings().get('ingame_combo', True))
+        """[] is off. Until beta.43 it was a switch, stored as true or false."""
+        from romm_sync_engine import pad_combo
+        stored = load_decky_settings().get('ingame_combo', True)
+        return pad_combo.valid(stored) or (list(pad_combo.DEFAULT) if stored else [])
 
     async def get_ingame_combo(self):
-        """Whether holding Select + Start in a game opens the in-game menu."""
+        """The buttons that open the in-game menu when held; [] for none."""
         return self._ingame_combo_pref()
 
-    async def set_ingame_combo(self, enabled: bool):
-        """Counts from the next game: the running one was set up without it."""
+    async def set_ingame_combo(self, buttons: list):
+        """Counts from the next game: the running one was set up without it.
+        Returns what is in force afterwards."""
+        from romm_sync_engine import pad_combo
         try:
-            settings = load_decky_settings()
-            settings['ingame_combo'] = bool(enabled)
-            save_decky_settings(settings)
-            return bool(enabled)
+            chosen = pad_combo.valid(buttons)
+            if chosen or buttons == []:
+                settings = load_decky_settings()
+                settings['ingame_combo'] = chosen or False
+                save_decky_settings(settings)
         except Exception as e:
             logging.error(f"set_ingame_combo error: {e}")
-            return not enabled
+        return self._ingame_combo_pref()
 
     def _resume_slot_for_launch(self, game, core, resume):
         """The state to boot into, with the save-on-quit choice handed to the

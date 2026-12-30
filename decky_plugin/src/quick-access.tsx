@@ -31,6 +31,7 @@ import { getServiceStatusLite } from "./app/rpc";
 import { watchTopic } from "./app/push";
 import { ingameRunning } from "./app/rpc";
 import { openMenu } from "./app/ingame";
+import { buttonsText } from "./app/ingameButtons";
 import { openInLibrary } from "./app/nav";
 import { ROMM_ICON } from "./romm-icon";
 import { useActiveDownloads, useDownloadProgress, useQueuedDownloads, watchProgress } from "./app/downloads";
@@ -178,15 +179,15 @@ export function QuickAccessPanel() {
 // download rows follow the shared progress store (pushed, not polled).
 const _rowStyle = { display: 'flex', alignItems: 'center', gap: '8px', fontSize: '0.85em', padding: '2px 0', color: '#d1d5db' } as const;
 
-// Another way to the in-game menu than holding Select and Start.
+// Another way to the in-game menu than holding its buttons.
 function GameMenuRow() {
   const [running, setRunning] = useState(false);
-  const [combo, setCombo] = useState(true);
+  const [combo, setCombo] = useState<string[]>([]);
   useEffect(() => {
     const look = async () => {
       const r = await ingameRunning();
       setRunning(r?.running === true);
-      setCombo(r?.combo !== false);
+      setCombo(r?.combo ?? []);
     };
     void look().catch(() => { });
     return watchTopic('game', look, 2000, 5000);
@@ -196,7 +197,7 @@ function GameMenuRow() {
     <PanelSectionRow>
       <ButtonItem
         layout="below"
-        description={combo ? "Or hold Select and Start in the game." : undefined}
+        description={combo.length ? `Or hold ${buttonsText(combo)} in the game.` : undefined}
         onClick={() => { Navigation.CloseSideMenus(); setTimeout(() => { void openMenu(); }, 300); }}
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>

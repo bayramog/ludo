@@ -1,4 +1,4 @@
-// The in-game menu: Select + Start held in a game brings Ludo in front of it,
+// The in-game menu: its buttons held in a game bring Ludo in front of it,
 // showing the paused picture with a bar of actions along the bottom.
 //
 // The order when it opens matters. The backend takes the picture and pauses,
@@ -11,7 +11,7 @@ import { toaster } from "./toast";
 import { FaCheck, FaCloudUploadAlt, FaCompactDisc, FaFolderOpen, FaPlay, FaRedoAlt, FaRegSave, FaSignOutAlt } from "react-icons/fa";
 import { dateLocale, t } from "./i18n";
 import {
-  ingameDisc, ingameExit, ingameLoad, ingameOpen, ingamePause, ingameRestart, ingameResume, ingameRunning,
+  getInGameCombo, ingameDisc, ingameExit, ingameLoad, ingameOpen, ingameOwnMenu, ingamePause, ingameRestart, ingameResume, ingameRunning,
   ingameSave, ingameStates, type InGameInfo, type InGameState,
 } from "./rpc";
 import { GameCover } from "./media";
@@ -97,6 +97,9 @@ export async function openMenu(combo = false) {
 /** Start listening for the combination. Returns stop. */
 export function startInGameMenu(): () => void {
   const off = host.ingame?.onCombo(() => { void openMenu(true); });
+  if (host.ingame?.setButtons) {
+    void getInGameCombo().then((b) => { if (Array.isArray(b)) host.ingame?.setButtons?.(b); }).catch(() => { /* the usual ones */ });
+  }
   return () => { off?.(); _stopWatch?.(); _stopWatch = null; };
 }
 
@@ -281,7 +284,7 @@ function InGameMenu({ info, closeModal }: { info: InGameInfo; closeModal?: () =>
   }
 
   // The bar drops, then the game itself is on screen, then it runs.
-  async function toGame(wait = LEAVE_MS) {
+  async function toGame(wait = LEAVE_MS, ownMenu = false) {
     if (gone.current) return;
     busy.current = true;
     setSec(null); setUp(false);
@@ -291,6 +294,7 @@ function InGameMenu({ info, closeModal }: { info: InGameInfo; closeModal?: () =>
     try { await ingameResume(); } catch { /* asked again below */ }
     host.ingame?.hide();
     try { await ingameResume(true); } catch { /* its window is up; its own keys work */ }
+    if (ownMenu) try { await ingameOwnMenu(); } catch { /* the game goes on */ }
     closeModal?.();
     watchForEnd();
   }
@@ -492,7 +496,11 @@ function InGameMenu({ info, closeModal }: { info: InGameInfo; closeModal?: () =>
               </Tile>
             </Focusable>
           )}
-          <Focusable noFocusRing flow-children="horizontal" className={`ig-row${info.can_save ? '' : ' ig-ends'}`}>
+          <Focusable noFocusRing flow-children="horizontal" className={`ig-row${info.can_save ? '' : ' ig-ends'}`}
+            {...(info.own_menu ? {
+              onOptionsButton: (e: any) => { e?.stopPropagation?.(); if (!busy.current) void toGame(LEAVE_MS, true); },
+              onOptionsActionDescription: t('ingame.ownMenu'),
+            } : {}) as any}>
             {button('continue', <FaPlay size={21} />, t('ingame.continue'), 1, () => { if (!busy.current) void toGame(); }, { tone: 'main' })}
             {info.can_save && button('save', saveFace[0], saveFace[1], 2, () => { void save(); })}
             {info.can_save && button('load', <FaFolderOpen size={21} />, t('ingame.load'), 3, () => { if (!busy.current) openSec('load'); }, { open: sec === 'load' })}
