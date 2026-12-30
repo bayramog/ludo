@@ -12,7 +12,7 @@ GAME = {'rom_id': 40, 'name': 'Home Alone'}
 
 def make(tmp_path, on=True):
     asked = []
-    ra = SimpleNamespace(ingame_menu=on, ingame_session=lambda *a: asked.append(a) or 'session')
+    ra = SimpleNamespace(ingame_menu=on, ingame_combo=('l3', 'r3'), ingame_session=lambda *a: asked.append(a) or 'session')
     return InGameMenu(SimpleNamespace(_retroarch=ra, _auto_sync=None), tmp_path), asked
 
 
@@ -67,8 +67,8 @@ def test_a_game_steam_starts_is_listened_to(tmp_path, monkeypatch):
     made, told = [], []
 
     class Watch:
-        def __init__(self, hold, alive):
-            self.hold, self.alive, self.up = hold, alive, False
+        def __init__(self, hold, alive, buttons):
+            self.hold, self.alive, self.buttons, self.up = hold, alive, buttons, False
             made.append(self)
 
         def start(self):
@@ -104,10 +104,10 @@ def test_no_listening_without_a_menu(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_select_and_start_can_be_turned_off(tmp_path):
+async def test_the_buttons_can_be_turned_off(tmp_path):
     m, _ = make(tmp_path)
     ra = m._plugin._retroarch
-    ra.ingame_combo = False
+    ra.ingame_combo = []
     ra.emulator_process_running = lambda: True
     s = SimpleNamespace(keeper=False, answers=lambda: True, port=1)
     ra.ingame_session = lambda *a: s
@@ -119,8 +119,8 @@ async def test_select_and_start_can_be_turned_off(tmp_path):
     # The other ways in still work, and a paused game is still looked after.
     assert (await m.open())['success'] is True
     assert s.keeper is True
-    assert await m.running() == {'combo': False, 'running': True}
-    ra.ingame_combo = True                      # counts from the next game
+    assert await m.running() == {'combo': [], 'running': True}
+    ra.ingame_combo = ['select', 'r1']          # counts from the next game
     assert (await m.open(True))['success'] is False
     m.launched(GAME, '/a.sfc', 'snes9x', 'SNES')
     assert (await m.open(True))['success'] is True
@@ -135,20 +135,58 @@ async def test_the_choice_is_kept_and_on_at_first(monkeypatch):
     monkeypatch.setattr(B, 'load_decky_settings', lambda: dict(kept))
     monkeypatch.setattr(B, 'save_decky_settings', kept.update)
     p = B.LudoBackend.__new__(B.LudoBackend)
-    assert await p.get_ingame_combo() is True
-    assert await p.set_ingame_combo(False) is False
-    assert await p.get_ingame_combo() is False
+    assert await p.get_ingame_combo() == ['l3', 'r3']
+    assert await p.set_ingame_combo([]) == []
+    assert await p.get_ingame_combo() == []
+    assert await p.set_ingame_combo(['select', 'r1']) == ['select', 'r1']
+    for wrong in (['l3'], ['l3', 'home'], None, True):
+        assert await p.set_ingame_combo(wrong) == ['select', 'r1']
+    kept['ingame_combo'] = False                # as it was stored when a switch
+    assert await p.get_ingame_combo() == []
+    kept['ingame_combo'] = True
+    assert await p.get_ingame_combo() == ['l3', 'r3']
 
 
-def test_without_the_combination_the_emulator_keeps_its_own():
+def _retroarch(cfg, combo, gaming_mode=False):
     from romm_sync_engine.sync_core import RetroArchInterface as R
-    cfg = {'input_quit_gamepad_combo': '4', 'input_menu_toggle_gamepad_combo': '4'}
-    ra = SimpleNamespace(ingame_combo=True, COMBO_START_SELECT='4',
-                         _retroarch_cfg_value=lambda k: cfg.get(k, ''))
-    assert any('combo' in x for x in R._ingame_menu_lines(ra))
-    ra.ingame_combo = False
-    lines = R._ingame_menu_lines(ra)
-    assert lines and not any('combo' in x or 'exit_emulator' in x for x in lines)
+    ra = R.__new__(R)
+    ra.ingame_menu, ra.ingame_combo = True, combo
+    ra._retroarch_cfg_value = lambda k: cfg.get(k, '')
+    ra._gamescope_running = lambda: gaming_mode
+    ra.is_retrodeck_installation = lambda: False
+    return ra
+
+
+def test_the_emulator_keeps_what_the_menu_does_not_need():
+    # RetroDECK's: its menu on L3 + R3, Quit on Select + Start.
+    cfg = {'input_menu_toggle_gamepad_combo': '2', 'input_quit_gamepad_combo': '4',
+           'input_enable_hotkey_btn': '4', 'input_exit_emulator_btn': '7'}
+    menu, quits, hotkey = ('input_menu_toggle_gamepad_combo = "0"', 'input_quit_gamepad_combo = "0"',
+                           'input_exit_emulator_btn = "nul"')
+    for combo, off in ((['l3', 'r3'], {menu}), (['select', 'start'], {quits, hotkey}),
+                       (['select', 'start', 'r1'], {quits, hotkey}), (['l3', 'r1'], set()), ([], set())):
+        lines = _retroarch(cfg, combo)._ingame_menu_lines()
+        assert lines and {x for x in lines if 'combo' in x or 'exit_emulator' in x} == off, combo
+
+
+def test_retroarchs_menu_on_the_sticks_in_gaming_mode_unless_they_open_ludos():
+    for combo, given in ((['l3', 'r3'], ''), (['select', 'start'], '2'), ([], '2')):
+        assert _retroarch({}, combo, gaming_mode=True)._menu_toggle_combo() == given
+    ra = _retroarch({}, ['l3', 'r3'], gaming_mode=True)
+    ra.ingame_menu = False
+    assert ra._menu_toggle_combo() == '2'
+
+
+@pytest.mark.asyncio
+async def test_retroarchs_own_menu(tmp_path):
+    asked = []
+    m, _ = make(tmp_path)
+    s = SimpleNamespace(own_menu=lambda: asked.append(1) or True)
+    m._plugin._retroarch.ingame_session = lambda *a: s
+    m.launched(GAME, '/a.sfc', 'snes9x', 'SNES')
+    assert await m.own_menu() == {'success': True} and asked
+    m._session = SimpleNamespace()              # an emulator without one
+    assert await m.own_menu() == {'success': False}
 
 
 def test_a_states_picture_gets_the_games_shape(tmp_path):

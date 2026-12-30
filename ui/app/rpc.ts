@@ -262,8 +262,8 @@ export const getResumeStateEnabled = callable<[], boolean>("get_resume_state_ena
 export const setResumeStateEnabled = callable<[boolean], boolean>("set_resume_state_enabled");
 export const getSaveStateOnQuit = callable<[], boolean>("get_save_state_on_quit");
 export const setSaveStateOnQuit = callable<[boolean], boolean>("set_save_state_on_quit");
-export const getInGameCombo = callable<[], boolean>("get_ingame_combo");
-export const setInGameCombo = callable<[boolean], boolean>("set_ingame_combo");
+export const getInGameCombo = callable<[], string[]>("get_ingame_combo");
+export const setInGameCombo = callable<[string[]], string[]>("set_ingame_combo");
 export const getStateThumbnails = callable<[number[], (boolean)?], any>("get_state_thumbnails");
 // BIOS inventory: what RomM holds per platform vs. what's in RetroArch's system
 // dir. Distinct from get_bios_status, which reports background download progress.
@@ -334,17 +334,20 @@ export type InGameInfo = {
   /** The picture is of the game alone, which had this many pixels of the screen. */
   game_size?: [number, number] | null;
   last_saved: number | null; can_save: boolean; can_restart: boolean; synced: boolean; port: number | null; discs: string[]; disc: number;
+  /** RetroArch plays it, which has a menu of its own. */
+  own_menu?: boolean;
 };
 export type InGameState = {
   slot: number; time: number; before_loading: boolean; other_core: boolean; picture: string | null;
 };
 type Done = { success: boolean };
 export const ingameOpen = callable<[combo: boolean], InGameInfo>("ingame_open");
-export const ingameRunning = callable<[], { running: boolean; combo?: boolean }>("ingame_running");
+export const ingameRunning = callable<[], { running: boolean; combo?: string[] }>("ingame_running");
 export const ingameStates = callable<[], { success: boolean; states?: InGameState[] }>("ingame_states");
 export const ingameSave = callable<[], Done & { time?: number }>("ingame_save");
 export const ingameLoad = callable<[number], Done>("ingame_load");
 export const ingameRestart = callable<[], Done>("ingame_restart");
+export const ingameOwnMenu = callable<[], Done>("ingame_own_menu");
 export const ingameDisc = callable<[number], Done>("ingame_disc");
 export const ingamePause = callable<[], Done>("ingame_pause");
 export const ingameResume = callable<[settled?: boolean], Done>("ingame_resume");

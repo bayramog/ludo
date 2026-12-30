@@ -6,7 +6,8 @@ import { EMOJI_FONT } from "../tiles";
 import { GameActionButton, spokenPct, UpdateActionBtn, V2Button, V2Segment, V2SettingsRow, V2SettingsSection, V2Switch, _gameLabel, V2CardRow, RSwitchTrack} from "../kit";
 import { V2, fmtAgo, fmtBytes, fmtPlayTime } from "../theme";
 import { FaGlobe, FaBell, FaLanguage, FaBookmark, FaBug, FaCameraRetro, FaCheck, FaCheckCircle, FaChevronDown, FaChevronLeft, FaChevronRight, FaClock, FaCloudUploadAlt, FaDownload, FaExternalLinkAlt, FaGamepad, FaGithub, FaHistory, FaLayerGroup, FaMicrochip, FaPlay, FaRedo, FaRegWindowMaximize, FaStopwatch, FaSync, FaTimes, FaTimesCircle, FaTrash, FaUndo, FaWifi, FaExclamationTriangle, FaSave, FaUser} from "react-icons/fa";
-import { Focusable, Navigation, host } from "@ludo/host";
+import { Focusable, Navigation, host, showModal } from "@ludo/host";
+import { MenuButtonsModal, STICKS, buttonsText, sameButtons } from "../ingameButtons";
 import { toaster, notificationPrefs, saveNotificationPrefs, loadNotificationPrefs } from "../toast";
 import { useAutoFocus } from "../shell";
 import { _broadcastLibRefresh } from "../events";
@@ -687,11 +688,11 @@ export function SettingsPage() {
       .then((v) => setSaveOnQuit(!!v))
       .catch(() => { /* leave the default */ });
   }, []);
-  // Gameplay: Select + Start opens the in-game menu, where the shell has one.
-  const [menuCombo, setMenuCombo] = useState<boolean>(true);
+  // Gameplay: the buttons that open the in-game menu, where the shell has one.
+  const [menuButtons, setMenuButtons] = useState<string[]>(STICKS);
   useEffect(() => {
     getInGameCombo()
-      .then((v) => setMenuCombo(v !== false))
+      .then((v) => { if (Array.isArray(v)) setMenuButtons(v); })
       .catch(() => { /* leave the default */ });
   }, []);
   // Saves: the live upload pill. No local mirror of the value — the pill's own
@@ -836,13 +837,14 @@ export function SettingsPage() {
     }
   };
 
-  const handleMenuComboToggle = async (enabled: boolean) => {
-    setMenuCombo(enabled);
-    try {
-      setMenuCombo((await setInGameCombo(enabled)) !== false);
-    } catch {
-      setMenuCombo(!enabled);
-    }
+  const pickMenuButtons = async (buttons: string[]) => {
+    const before = menuButtons;
+    setMenuButtons(buttons);
+    let now = before;
+    try { now = await setInGameCombo(buttons); } catch { /* reported below */ }
+    setMenuButtons(now);
+    if (sameButtons(now, buttons)) host.ingame?.setButtons?.(now);
+    else toaster.toast({ title: t('settings.ingameMenuNotSaved'), body: '' });
   };
 
   const handleRdButtonToggle = async (enabled: boolean) => {
@@ -1411,9 +1413,14 @@ export function SettingsPage() {
               divider
               icon={<FaGamepad size={16} />}
               title={t('settings.ingameMenu')}
-              subtitle={t('settings.ingameMenuHint')}
-              onClick={() => handleMenuComboToggle(!menuCombo)}
-              right={<V2Switch checked={menuCombo} />}
+              subtitle={menuButtons.length ? t('settings.ingameMenuHint', { buttons: buttonsText(menuButtons) }) : t('settings.ingameMenuOffHint')}
+              onClick={() => showModal(<MenuButtonsModal chosen={menuButtons} onPick={(b) => { void pickMenuButtons(b); }} />)}
+              right={(
+                <span style={{ display: 'flex', alignItems: 'center', gap: '10px', fontSize: '13px', color: V2.fgMuted, whiteSpace: 'nowrap' }}>
+                  {menuButtons.length ? buttonsText(menuButtons) : t('settings.ingameMenuOff')}
+                  <FaChevronRight size={12} style={{ color: V2.fgFaint }} />
+                </span>
+              )}
             />
           )}
           <V2CardRow

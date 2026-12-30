@@ -61,6 +61,14 @@ function onInGame(kind, cb) {
   return () => ipcRenderer.removeListener("romm:ingame", h);
 }
 
+// The buttons of the in-game menu's combination (the names in ingame.cjs), and
+// whoever is choosing one: the pads tell only them then, not the UI.
+const COMBO_NAMES = { 1: "a", 2: "b", 3: "x", 4: "y", 5: "start", 6: "select", 7: "l2", 8: "r2",
+  9: "l1", 10: "r1", 15: "l3", 16: "r3" };
+const UI_BUTTONS = 14;      // the sticks' own buttons are above it
+let choosing = null;
+let releasePads = () => {};
+
 // Desktop-only bridge the shared plugin UI feature-detects (window.__rommDesktop)
 // to show an Exit row in the account menu — the Deck build has no such object.
 window.__rommDesktop = {
@@ -86,12 +94,18 @@ window.__rommDesktop = {
   takeLaunch() {
     try { return ipcRenderer.sendSync("romm:take-launch"); } catch { return null; }
   },
-  // The in-game menu (electron/ingame.cjs). onCombo: Select + Start was held
+  // The in-game menu (electron/ingame.cjs). onCombo: its buttons were held
   // while a game had the screen. show: in front of it. hide: back to it.
   // onTick: every second while hidden. back: the game is over, so this window
   // is on screen again.
   ingame: {
     onCombo: (cb) => onInGame("combo", cb),
+    setButtons(names) { ipcRenderer.send("romm:ingame-buttons", names); },
+    capture(cb) {
+      releasePads();
+      choosing = cb;
+      return () => { if (choosing === cb) choosing = null; };
+    },
     onTick: (cb) => onInGame("tick", cb),
     show(port) { ipcRenderer.send("romm:ingame-show", port); },
     hide() { ipcRenderer.send("romm:ingame-hide"); },
@@ -226,6 +240,7 @@ function startPolling() {
       for (const id of s.buttons) buttons.add(id);
       if (dir === null) dir = s.dir;
     }
+    if (choosing) { sent = { buttons, dir }; return; }
     if (adoptNext) { adoptNext = false; sent = { buttons, dir }; return; }
     const pad = window.__rommGamepad;
     if (pad) {
@@ -242,6 +257,8 @@ function startPolling() {
     sources.clear();
     flush();
   }
+
+  releasePads = releaseAll;
 
   function poll() {
     // Don't drive the app while it's in the background — when a game launches,
@@ -340,7 +357,20 @@ function startPolling() {
   // Chromium won't surface here at all. They join the SAME emit path as the
   // browser poll, so held-button release, focus gating and de-duplication all
   // behave identically no matter which source produced the press.
+  const down = new Map();   // evdev node → names, in the order pressed
   ipcRenderer.on("romm:native-pad", (_e, kind, payload) => {
+    // Read here as the combination itself is (ingame.cjs), so what was chosen
+    // is what will be seen. One pad can be several nodes.
+    if (kind === "gone") down.delete(payload.node);
+    else if (kind === "button" && COMBO_NAMES[payload.id]) {
+      const name = COMBO_NAMES[payload.id];
+      const now = (down.get(payload.node) || []).filter((n) => n !== name);
+      down.set(payload.node, payload.down ? [...now, name] : now);
+    }
+    if (choosing && kind !== "direction") {
+      choosing([...down.values()].reduce((a, b) => (b.length > a.length ? b : a), []));
+    }
+    if (kind === "button" && payload.id > UI_BUTTONS) return;
     // A pad must not move the UI while a launched game holds focus.
     if (!document.hasFocus()) return;
     // One source PER DEVICE NODE, keyed by the evdev path. This is what makes a

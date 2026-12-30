@@ -1,4 +1,4 @@
-"""Select + Start held, read from devices that are pipes here."""
+"""The menu's buttons held, read from devices that are pipes here."""
 import os
 import struct
 import sys
@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from romm_sync_engine import pad_combo as P  # noqa: E402
 
 TMP = Path(tempfile.mkdtemp())
-A = 0x130
+A, L3, R3 = (P.CODES[n] for n in ('a', 'l3', 'r3'))
 
 
 def press(pad, *codes, down=1):
@@ -25,7 +25,7 @@ def until(ok, seconds=3):
     return ok()
 
 
-def watching(n=1, alive=lambda: True):
+def watching(n=1, alive=lambda: True, buttons=P.DEFAULT):
     """A watch over n pads; their writing ends, and the times it fired."""
     paths, pads, fired = [], [], []
     for i in range(n):
@@ -33,7 +33,7 @@ def watching(n=1, alive=lambda: True):
         os.mkfifo(path)
         pads.append(os.open(path, os.O_RDWR))
         paths.append(str(path))
-    w = P.ComboWatch(lambda: fired.append(time.monotonic()), alive, find=lambda: paths).start()
+    w = P.ComboWatch(lambda: fired.append(time.monotonic()), alive, buttons, find=lambda names: paths).start()
     assert until(lambda: len(w._fds) == n)
     return w, pads, fired
 
@@ -49,10 +49,10 @@ def test_fires_once_per_hold():
     w, (pad,), fired = watching()
     P.HOLD, was = 0.2, P.HOLD
     try:
-        press(pad, P.SELECT, P.START)
+        press(pad, L3, R3)
         time.sleep(0.6)
         assert len(fired) == 1
-        press(pad, P.START, down=0), time.sleep(0.1), press(pad, P.START)
+        press(pad, R3, down=0), time.sleep(0.1), press(pad, R3)
         assert until(lambda: len(fired) == 2)
     finally:
         P.HOLD = was
@@ -63,8 +63,8 @@ def test_not_for_a_tap_or_one_button_or_two_pads():
     w, pads, fired = watching(2)
     P.HOLD, was = 0.3, P.HOLD
     try:
-        press(pads[0], P.SELECT, P.START), time.sleep(0.1), press(pads[0], P.SELECT, P.START, down=0)
-        press(pads[0], P.SELECT, A), press(pads[1], P.START)
+        press(pads[0], L3, R3), time.sleep(0.1), press(pads[0], L3, R3, down=0)
+        press(pads[0], L3, A), press(pads[1], R3)
         time.sleep(0.6)
         assert not fired
     finally:
@@ -89,24 +89,53 @@ def test_ends_with_the_game():
         done(w, pads)
 
 
-def test_only_devices_with_both_buttons():
+def test_ones_own_buttons_with_a_trigger_that_is_an_axis():
+    w, (pad,), fired = watching(buttons=['select', 'r2'])
+    P.HOLD, was = 0.1, P.HOLD
+
+    def pull(value):
+        os.write(pad, struct.pack('llHHi', 0, 0, 3, P.AXES['r2'], value))
+    try:
+        press(pad, L3, R3, P.CODES['select']), pull(20), time.sleep(0.4)
+        assert not fired                        # a finger resting on it
+        pull(200)
+        assert until(lambda: len(fired) == 1)
+        pull(0), time.sleep(0.05), pull(255)
+        assert until(lambda: len(fired) == 2)
+    finally:
+        P.HOLD = was
+        done(w, [pad])
+
+
+def test_what_can_be_a_combination():
+    assert P.valid(['select', 'r1']) == ['select', 'r1']
+    assert P.valid(('a', 'b', 'l2')) == ['a', 'b', 'l2']
+    for no in (None, True, False, [], ['l3'], ['l3', 'l3'], ['l3', 'home'], ['a', 'b', 'x', 'y'], 'l3', [1, 2], [['a'], 'b']):
+        assert P.valid(no) is None, no
+
+
+def test_only_devices_with_all_the_buttons():
     was, P._INPUT = P._INPUT, str(TMP / 'sys')
     size = struct.calcsize('l') * 8
 
-    def device(name, *codes):
+    def device(name, *codes, kind='key'):
         bits = sum(1 << c for c in codes)
         words = []
         while bits:
             words.append(f'{bits & (1 << size) - 1:x}')
             bits >>= size
         folder = TMP / 'sys' / name / 'device/capabilities'
-        folder.mkdir(parents=True)
-        (folder / 'key').write_text(' '.join(reversed(words)) + '\n')
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / kind).write_text(' '.join(reversed(words)) + '\n')
     try:
         device('event3', 1, 30, 200)
-        device('event7', A, P.SELECT, P.START, 0x13c)
-        device('event8', A, P.START)
+        device('event7', A, L3, R3, 0x13c)
+        device('event8', A, R3)
+        device('event7', 0, 1, 5, kind='abs')
+        device('event9', L3, R3)                # not a pad
         assert P.pads() == ['/dev/input/event7']
+        assert P.pads(['r3', 'r2']) == ['/dev/input/event7']
+        assert P.pads(['r3', 'l2']) == []
     finally:
         P._INPUT = was
 

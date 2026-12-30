@@ -44,6 +44,8 @@ const { findNativePads } = require("./native-pads.cjs");
 const OK = 1, CANCEL = 2, SECONDARY = 3, OPTIONS = 4;
 const START = 5, SELECT = 6, TRIGGER_LEFT = 7, TRIGGER_RIGHT = 8;
 const BUMPER_LEFT = 9, BUMPER_RIGHT = 10;
+// Only for the in-game menu's combination: the plugin UI has no use for them.
+const STICK_LEFT = 15, STICK_RIGHT = 16;
 
 // struct input_event = struct timeval (2×64-bit on a 64-bit kernel) + __u16 type
 // + __u16 code + __s32 value. Electron ships 64-bit builds only, so 24 bytes.
@@ -62,6 +64,8 @@ const KEY_MAP = {
   0x139: TRIGGER_RIGHT, // BTN_TR2
   0x13a: SELECT,        // BTN_SELECT (Back/View)
   0x13b: START,         // BTN_START  (Start/Menu)
+  0x13d: STICK_LEFT,    // BTN_THUMBL (L3)
+  0x13e: STICK_RIGHT,   // BTN_THUMBR (R3)
 };
 
 // Per-pad KEY_MAP overrides, keyed by "vendor:product" (lowercase hex). The

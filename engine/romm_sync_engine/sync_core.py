@@ -34,7 +34,7 @@ from .emulator_config.language import EmulatorLanguage
 from .updates import GITHUB_ANSWER_LASTS, ROOM, CheckFailed, UpdateFailed, failure, https_only
 from . import bios_sync, core_system_files, core_updates, download_steps, libretro_systems
 from . import (cemu_saves, dolphin_standalone, eden_config, emulator_saves, folder_saves,
-               gamecube_saves,
+               gamecube_saves, pad_combo,
                pcsx2_standalone, play_sessions, ps2_memcard, save_channels,
                save_convert, switch_content,
                ps3_games, ps3_install, ps3_link, unit_channels, retrodeck_cemu, retrodeck_rpcs3,
@@ -11713,11 +11713,16 @@ class RetroArchInterface(_SwitchAddOns):
           * Only when the user has expressed no preference ('0' is RetroArch's
             default for "no combo"). A chosen binding is theirs, and this file
             overrides retroarch.cfg for the session.
+
+        Nor when the same two open Ludo's in-game menu, which leads to
+        RetroArch's.
         """
         try:
             if not self._gamescope_running():
                 return ''
             if self.is_retrodeck_installation():
+                return ''
+            if self.ingame_menu and self.MENU_TOGGLE_L3_R3 in self._combos_within():
                 return ''
             current = self._retroarch_cfg_value('input_menu_toggle_gamepad_combo')
         except Exception:
@@ -11736,24 +11741,32 @@ class RetroArchInterface(_SwitchAddOns):
     # RetroArch's own savestate_auto_save as the user set it.
     save_state_on_quit = None
 
-    # Set by a shell that has the in-game menu (ingame.py), opened by holding
-    # Select and Start.
+    # Set by a shell that has the in-game menu (ingame.py).
     ingame_menu = False
-    # Off: those two buttons stay the emulator's and the game's.
-    ingame_combo = True
+    # The buttons that open it when held (names from pad_combo.CODES). Empty:
+    # none do, and all of them stay the emulator's and the game's.
+    ingame_combo = pad_combo.DEFAULT
 
     # What launch_game started last: (emulator key, or '' for RetroArch, and
     # its pid, or None when Steam started it). None until the process is there.
     launched_emulator = None
 
-    # RetroArch's combo setting for Start + Select together.
-    COMBO_START_SELECT = '4'
+    # RetroArch's choices of buttons for its menu and for Quit that act at once.
+    # (L1 + R1 + Select + Start is one more than Ludo's can be.)
+    RETROARCH_COMBOS = {'2': {'l3', 'r3'}, '4': {'start', 'select'}, '5': {'l3', 'r1'},
+                        '6': {'l1', 'r1'}, '10': {'l2', 'r2'}}
+
+    def _combos_within(self):
+        """Those that holding the in-game menu's buttons would also press."""
+        held = set(self.ingame_combo or ())
+        return {n for n, both in self.RETROARCH_COMBOS.items() if both <= held}
 
     def _ingame_menu_lines(self, menu_combo=''):
         """Overlay lines the in-game menu needs, for this session only.
 
-        RetroDECK quits on Start + Select, which is what opens the menu; the
-        menu has its own Exit. Its states are shown with their pictures.
+        What RetroArch does on the buttons that open the menu is turned off:
+        RetroDECK has its own menu on L3 + R3 and quits on Start + Select. The
+        menu leads to both. Its states are shown with their pictures.
         """
         lines = ['savestate_thumbnail_enable = "true"',
                  'notification_show_screenshot = "false"',
@@ -11762,11 +11775,13 @@ class RetroArchInterface(_SwitchAddOns):
         if not self.ingame_combo:
             return lines
         value = self._retroarch_cfg_value
-        if value('input_quit_gamepad_combo') == self.COMBO_START_SELECT:
+        taken = self._combos_within()
+        if value('input_quit_gamepad_combo') in taken:
             lines.append('input_quit_gamepad_combo = "0"')
-        if not menu_combo and value('input_menu_toggle_gamepad_combo') \
-                == self.COMBO_START_SELECT:
+        if not menu_combo and value('input_menu_toggle_gamepad_combo') in taken:
             lines.append('input_menu_toggle_gamepad_combo = "0"')
+        if not {'select', 'start'} <= set(self.ingame_combo):
+            return lines
         # The other common way to bind it: Select as the hotkey button, Start
         # as Quit. Start's number depends on the pad; these are the usual ones.
         quit_btn = value('input_exit_emulator_btn')
