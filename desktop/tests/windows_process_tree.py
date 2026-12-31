@@ -30,13 +30,15 @@ class WindowsProcesses(unittest.TestCase):
         # of these identifiers is used to locate processes for termination.
         with subprocess.Popen([sys.executable, __file__, 'owner', mode], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, text=True) as proc:
+            game = None
             try:
                 lines = queue.Queue()
                 threading.Thread(target=lambda: lines.put(proc.stdout.readline()),
                                  daemon=True).start()
-                ready = lines.get(timeout=8)
+                ready = lines.get(timeout=15)
                 self.assertTrue(ready, 'owner exited before its tree was ready')
-                middle_pid, leaf_pid = map(int, ready.split())
+                middle_pid, leaf_pid, game_pid = map(int, ready.split())
+                game = psutil.Process(game_pid)
                 descendants = [psutil.Process(pid) for pid in (middle_pid, leaf_pid)]
                 since = time.monotonic()
                 if mode == 'forced':
@@ -49,10 +51,14 @@ class WindowsProcesses(unittest.TestCase):
                 self.assertEqual(proc.wait(14), 1 if mode in ('forced', 'stalled-owner-eof') else 0)
                 _, remaining = psutil.wait_procs(descendants, timeout=2)
                 self.assertFalse(remaining)
+                self.assertTrue(game.is_running(), 'the emulator died with its backend')
                 self.assertLess(time.monotonic() - since, 15)
             finally:
                 if proc.poll() is None:
                     proc.kill()
+                if game and game.is_running():
+                    game.terminate()
+                    game.wait(5)
 
 
 def fixture_process(role):
@@ -61,7 +67,20 @@ def fixture_process(role):
         from windows_lifetime import watch_owner
         stopping = watch_owner()
         middle = subprocess.Popen([sys.executable, __file__, 'middle'], stdout=subprocess.PIPE)
-        print(middle.pid, middle.stdout.readline().decode().strip(), flush=True)
+        # Keep the real Windows Popen path, replacing only the command and
+        # focus integration. The "game" is a short-lived, disposable fixture.
+        from romm_sync_engine.sync_core import RetroArchInterface
+        ra = RetroArchInterface.__new__(RetroArchInterface)
+        ra.independent_emulator = True
+        ra.retroarch_executable = sys.executable
+        ra._standalone_for_launch = lambda *_: None
+        ra._host_subprocess_env = lambda: None
+        ra._focus_window_after_launch = lambda *_a, **_kw: None
+        ra.build_launch_command = lambda *_a, **_kw: ([sys.executable, __file__, 'leaf'], None)
+        ok, message = ra.launch_game(Path(__file__))
+        if not ok:
+            raise RuntimeError(message)
+        print(middle.pid, middle.stdout.readline().decode().strip(), ra.launched_emulator[1], flush=True)
         stopping.wait()
         if sys.argv[2] == 'stalled-owner-eof':
             time.sleep(90)  # exercise the backend watchdog
@@ -80,6 +99,6 @@ if __name__ == '__main__':
     if len(sys.argv) > 1:
         fixture_process(sys.argv[1])
     else:
-        faulthandler.dump_traceback_later(60, exit=True)
+        faulthandler.dump_traceback_later(100, exit=True)
         result = unittest.main(defaultTest='WindowsProcesses.test_owned_tree', verbosity=2, exit=False).result
         sys.exit(0 if result.wasSuccessful() and result.testsRun and not result.skipped else 1)

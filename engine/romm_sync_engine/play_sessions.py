@@ -464,7 +464,7 @@ class SessionTracker:
                 return None
             return dict(self._live, boot=boot_id())
 
-    def resume(self, saved, running):
+    def resume(self, saved, running, process=None):
         """Take back a session written by a Ludo that is no longer running.
 
         Same boot and the emulator still up: the session carries on, with any
@@ -475,6 +475,10 @@ class SessionTracker:
                     'last_seen': saved['last_seen'], 'paused': saved.get('paused', 0.0),
                     'susp': saved.get('susp')}
             same_boot = saved.get('boot') and saved.get('boot') == boot_id()
+            # Windows has no /proc boot ID. Only the same emulator kind,
+            # PID and process creation time can carry this session over.
+            if process is not None or 'process' in saved:
+                same_boot = process is not None and saved.get('process') == process
             if running and same_boot:
                 self._live = live
                 self._advance(self._clock())
@@ -568,7 +572,8 @@ class PlaySessions:
     """
 
     def __init__(self, path, client_fn, device_fn, clock=time.time,
-                 suspend_clock=suspended_seconds, on_device_missing=None):
+                 suspend_clock=suspended_seconds, on_device_missing=None, process_fn=None):
+        self._process_fn = process_fn
         self.store = SessionStore(path)
         self.tracker = SessionTracker(clock, suspend_clock)
         self._clock = clock
@@ -615,7 +620,8 @@ class PlaySessions:
         saved = self.store.meta.get('live')
         if not saved:
             return
-        ended = self.tracker.resume(saved, running)
+        process = self._process_fn() if self._process_fn else None
+        ended = self.tracker.resume(saved, running, process)
         if ended:
             logging.info(f"Play session recovered from an earlier run: rom {ended[0]}")
             self._ended(*ended)
@@ -628,7 +634,11 @@ class PlaySessions:
         if not force and now - self._last_persist < PERSIST_EVERY:
             return
         self._last_persist = now
-        self.store.set_meta(live=self.tracker.live_state())
+        live = self.tracker.live_state()
+        process = self._process_fn() if self._process_fn else None
+        if live and process is not None:
+            live['process'] = process
+        self.store.set_meta(live=live)
 
     def _start_heartbeat(self, rom_id):
         self._stop_heartbeat()

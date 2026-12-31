@@ -12025,6 +12025,7 @@ class RetroArchInterface(_SwitchAddOns):
 
     # Set by a shell that has the in-game menu (ingame.py).
     ingame_menu = False
+    independent_emulator = False
     # The buttons that open it when held (names from pad_combo.CODES). Empty:
     # none do, and all of them stay the emulator's and the game's.
     ingame_combo = pad_combo.DEFAULT
@@ -12558,12 +12559,17 @@ class RetroArchInterface(_SwitchAddOns):
             env = self._host_subprocess_env()
             if not IS_WINDOWS and '-L' in cmd and '-f' in cmd:
                 kde_fullscreen.watch(env)
-            result = subprocess.Popen(cmd,
-                                    cwd=cwd,
-                                    stdout=output,
-                                    stderr=output,
-                                    text=True,
-                                    env=env)
+            options = {}
+            if IS_WINDOWS and self.independent_emulator:
+                # Never keep an Electron pipe or console alive. A restrictive
+                # parent job can refuse breakaway. Fail rather than launch a
+                # game that will be killed on exit.
+                output = subprocess.DEVNULL
+                options = dict(stdin=subprocess.DEVNULL,
+                               creationflags=(subprocess.CREATE_BREAKAWAY_FROM_JOB
+                                              | subprocess.DETACHED_PROCESS))
+            result = subprocess.Popen(cmd, cwd=cwd, stdout=output, stderr=output,
+                                      text=True, env=env, **options)
             proc_watch.expect_launch(result.pid)
             self.launched_emulator = ((standalone or {}).get('key') or '', result.pid)
 
@@ -15624,15 +15630,19 @@ class AutoSyncManager(_SwitchAddOns):
         self.play_sessions = play_sessions.PlaySessions(
             cache_dir() / 'play_sessions.json',
             client_fn=lambda: self.romm_client,
-            device_fn=lambda: self.settings.get('Device', 'device_id', '') or None)
+            device_fn=lambda: self.settings.get('Device', 'device_id', '') or None,
+            process_fn=lambda: getattr(self._proc_watch, 'identity', None))
         # When the RetroArch monitor last ran a loop. The play watcher stands
         # in for it while it is not running (see start_play_watch).
         self._monitor_beat = 0.0
         self._play_watch = None
-        # One /proc pass for all three emulators, cheap while one runs (see
-        # proc_watch). None off Linux: the old per-emulator checks stand.
-        self._proc_watch = (proc_watch.ProcWatch(own_app_id=app_id())
-                            if proc_watch.available() else None)
+        # Both the online monitor and offline play watch use the same snapshot.
+        if IS_WINDOWS:
+            from .windows_emulators import WindowsProcWatch
+            self._proc_watch = WindowsProcWatch(self.settings)
+        else:
+            self._proc_watch = (proc_watch.ProcWatch(own_app_id=app_id())
+                                if proc_watch.available() else None)
 
         # Launched-content aliases: on-disk stem -> rom_id. A ROM downloaded as
         # an archive can extract to files named nothing like the RomM entry (a
@@ -16385,6 +16395,7 @@ class AutoSyncManager(_SwitchAddOns):
             vita3k_was_running = False
             shadps4_was_running = False
             dolphin_was_running = False
+            ppsspp_was_running = False
             last_network_state = False  # Local variable, not self._last_network_state
             startup_grace_period = True
             network_retry_count = 0
@@ -16398,7 +16409,7 @@ class AutoSyncManager(_SwitchAddOns):
                     (retroarch_running, eden_running, cemu_running,
                      xemu_running, rpcs3_running, ryujinx_running,
                      xenia_running, pcsx2_running, vita3k_running,
-                     shadps4_running, dolphin_running) = self._emulators_running()
+                     shadps4_running, dolphin_running, ppsspp_running) = self._emulators_running()
 
                     # 2. Check if RetroArch network is responding (also returns content path).
                     # With no RetroArch process there is nothing to answer, and
@@ -16435,7 +16446,7 @@ class AutoSyncManager(_SwitchAddOns):
                                        or cemu_running or xemu_running
                                        or rpcs3_running or ryujinx_running
                                        or xenia_running or pcsx2_running or vita3k_running
-                                       or shadps4_running or dolphin_running)
+                                       or shadps4_running or dolphin_running or ppsspp_running)
                     if now_running != self.game_running:
                         self.game_running = now_running
                         _events.publish('game')
@@ -16486,6 +16497,10 @@ class AutoSyncManager(_SwitchAddOns):
                             self.upload_debounce.clear()
                             self.trigger_session_save_sync("PCSX2 closed")
                         pcsx2_was_running = pcsx2_running
+                    if ppsspp_was_running and not ppsspp_running:
+                        self.trigger_session_save_sync("PPSSPP closed")
+                    ppsspp_was_running = ppsspp_running
+
                     # Dolphin too plays from RetroArch's save folder.
                     if dolphin_running != dolphin_was_running:
                         if dolphin_running:
@@ -16612,6 +16627,9 @@ class AutoSyncManager(_SwitchAddOns):
                     continue
                 try:
                     running = any(self._emulators_running())
+                    if IS_WINDOWS and running != self.game_running:
+                        self.game_running = running
+                        _events.publish('game')
                     self.play_sessions.observe(running)
                     # The beat check above stays at 1s; only the look itself
                     # is spaced out while nothing runs.
@@ -16625,18 +16643,18 @@ class AutoSyncManager(_SwitchAddOns):
 
     def _emulators_running(self):
         """(retroarch, eden, cemu, xemu, rpcs3, ryujinx, xenia, pcsx2, vita3k,
-        shadps4, dolphin) running, for the monitor and the play watch."""
+        shadps4, dolphin, Windows PPSSPP) for the monitor and play watch."""
         watch = getattr(self, '_proc_watch', None)
         if watch is not None:
             up = watch.poll()
             return (up['retroarch'], up['eden'], up['cemu'], up['xemu'],
                     up['rpcs3'], up['ryujinx'], up['xenia'], up['pcsx2'],
-                    up['vita3k'], up['shadps4'], up['dolphin'])
+                    up['vita3k'], up['shadps4'], up['dolphin'], up.get('ppsspp', False))
         return (self.is_retroarch_running(), emulator_saves.eden_is_running(),
                 emulator_saves.cemu_is_running(), self._xemu_running(),
                 ps3_games.is_running(), emulator_saves.ryujinx_is_running(),
                 xenia.is_running(), bool(self._pcsx2_running()),
-                self._vita_running(), self._shadps4_running(), bool(self._dolphin_running()))
+                self._vita_running(), self._shadps4_running(), bool(self._dolphin_running()), False)
 
     def _pcsx2_running(self):
         """The running standalone PCSX2 or ARMSX2, by name, or ''. It holds
@@ -16659,6 +16677,9 @@ class AutoSyncManager(_SwitchAddOns):
     @staticmethod
     def _dolphin_running():
         """'Dolphin' while the standalone one runs, or ''. The same direct look."""
+        if IS_WINDOWS:
+            from . import windows_emulators
+            return 'Dolphin' if windows_emulators.pids('dolphin') else ''
         return 'Dolphin' if emulator_saves._pids_named('dolphin-emu') else ''
 
     def _dolphin_saves_in_use(self):
@@ -19663,6 +19684,9 @@ class AutoSyncManager(_SwitchAddOns):
 
     def _ppsspp_standalone_running(self):
         """Is a standalone PPSSPP (PPSSPPSDL, PPSSPPQt, ...) running?"""
+        if IS_WINDOWS:
+            from . import windows_emulators
+            return bool(windows_emulators.pids('ppsspp', getattr(self, 'settings', None)))
         try:
             import psutil
         except ImportError:
@@ -20087,6 +20111,12 @@ class AutoSyncManager(_SwitchAddOns):
         return emulator_saves.pack_parts(
             save['parts'], title_id, cache_dir() / 'packed_saves' / f'{title_id}.zip')
 
+    def _switch_handoff(self):
+        if not IS_WINDOWS:
+            return False
+        watch = getattr(self, '_proc_watch', None)
+        return bool(watch and watch.holds(switch_emulators.active(self.settings)))
+
     def _eden_inventory_entries(self):
         """Inventory rows for the Switch saves, packed one zip per game. Eden's
         or, when that is the active emulator, Ryujinx's.
@@ -20122,7 +20152,7 @@ class AutoSyncManager(_SwitchAddOns):
         # the same condition (unpack_save), so both directions now agree that a
         # live Eden owns its save tree.
         name = switch_emulators.name()
-        if emulator_saves.switch_is_running():
+        if self._switch_handoff() or emulator_saves.switch_is_running():
             logging.debug(f"{name} is running; deferring its saves to the sync "
                           "triggered when it closes")
             return entries
@@ -21216,16 +21246,22 @@ class AutoSyncManager(_SwitchAddOns):
         full-inventory negotiate at session boundaries (RetroArch close, connect)
         and as a debounced safety net from the file watcher.
 
-        Coalesced via a non-blocking lock: if a sync is already in flight it
-        already captures current on-disk state, so overlapping triggers are
-        dropped rather than queued.
+        Ordinary triggers coalesce. A Windows exit must take a fresh snapshot:
+        a sync started before close could have skipped the open save entirely.
         """
         if not (self.romm_client and self.romm_client.authenticated):
             return
 
         def _run():
             ok = False
-            if not self._session_sync_lock.acquire(blocking=False):
+            if IS_WINDOWS and reason.endswith(' closed'):
+                while not self._session_sync_lock.acquire(timeout=0.25):
+                    if self.should_stop.is_set():
+                        return
+                if self.should_stop.is_set():
+                    self._session_sync_lock.release()
+                    return
+            elif not self._session_sync_lock.acquire(blocking=False):
                 logging.debug("Session save-sync already running; coalescing trigger")
                 return
             try:
@@ -22851,7 +22887,7 @@ class AutoSyncManager(_SwitchAddOns):
         # but without this a restore attempted with Eden open pays for the
         # whole save every sync just to be refused at the end.
         name = switch_emulators.name()
-        if emulator_saves.switch_is_running():
+        if self._switch_handoff() or emulator_saves.switch_is_running():
             self.log(f"ℹ️ Save-sync: {name} is running; {title_id or file_name} will "
                      f"restore once it is closed.")
             return False
@@ -22894,6 +22930,8 @@ class AutoSyncManager(_SwitchAddOns):
 
         pack_hash = RomMClient.compute_content_hash(staged)
         try:
+            if self._switch_handoff():
+                raise RuntimeError(f"{name} may still be running")
             result = emulator_saves.unpack_save(
                 staged, title_id, extra_data_dir=override,
                 backup_dir=cache_dir() / 'save_backups')

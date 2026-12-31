@@ -8,7 +8,7 @@ import vm from "node:vm";
 const main = new URL("../../electron/main.cjs", import.meta.url);
 const requireMain = createRequire(main);
 
-export function bootShell({ packaged, resources, desktop, paths, platform = "win32", env, spawn, existsSync = fs.existsSync, timers = {} }) {
+export function bootShell({ packaged, resources, desktop, paths, platform = "win32", env, spawn, existsSync = fs.existsSync, timers = {}, electron = {}, widget }) {
   const events = new EventEmitter();
   const ipc = new EventEmitter();
   ipc.handle = () => {};
@@ -34,10 +34,11 @@ export function bootShell({ packaged, resources, desktop, paths, platform = "win
   }
   const modules = {
     electron: {
-      app, BrowserWindow, ipcMain: ipc, dialog: { showErrorBox(_title, detail) { events.emit("dialog", detail); } },
+      app, BrowserWindow, ...electron, ipcMain: ipc, dialog: { showErrorBox(_title, detail) { events.emit("dialog", detail); } },
       protocol: { registerSchemesAsPrivileged() {}, handle() {} },
     },
     path: paths, fs: { existsSync }, child_process: { spawn },
+    "./windows-gamebar.cjs": widget,
     "./native-input.cjs": { startNativeInput() {} },
   };
   vm.runInNewContext(fs.readFileSync(main, "utf8"), {

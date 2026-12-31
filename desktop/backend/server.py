@@ -84,6 +84,7 @@ DESKTOP_HOST = HostProfile(
     download_dir=_paths.machine_dir() / "updates",
     name="desktop",
     ingame_menu=sys.platform == "linux",
+    independent_emulator=_owner_stop is not None,
 )
 
 STATIC_ROOT = Path(__file__).resolve().parent.parent / "dist"

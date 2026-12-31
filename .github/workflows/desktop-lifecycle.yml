@@ -39,6 +39,10 @@ jobs:
             grep -Eq "^ok [0-9]+ - ${scenario} with the real (win32|linux) backend$" native.tap
           done
           grep -qx '# skipped 0' native.tap
+      - name: Check Windows emulator handoff and session recovery
+        run: python engine/tests/test_windows_sessions.py
+      - name: Check the tray and Game Bar contract
+        run: node --test desktop/tests/windows-desktop.test.mjs
       - name: Exercise normal exit, owner loss and forced process-tree cleanup
         if: ${{ !cancelled() && runner.os == 'Windows' && steps.install.outcome == 'success' }}
         run: python desktop/tests/windows_process_tree.py

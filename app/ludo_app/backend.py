@@ -1498,6 +1498,7 @@ class LudoBackend:
 
         self._settings = SettingsManager()
         self._retroarch = RetroArchInterface()
+        self._retroarch.independent_emulator = self._host.independent_emulator
         self._steam_manager = SteamShortcutManager(
             retroarch_interface=self._retroarch,
             settings=self._settings,

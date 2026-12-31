@@ -2,7 +2,7 @@
 //
 // Replaces an earlier GTK3/WebKit2GTK shell. Same lifecycle: spawn the
 // existing Python backend (backend/server.py) on a free localhost port at launch,
-// load a BrowserWindow at it, and stop the backend cleanly on window close — no
+// load a BrowserWindow at it, and stop the backend cleanly on app exit — no
 // background daemon. See desktop/README.md for the architecture.
 //
 // Two deliberate departures from that GTK shell:
@@ -21,6 +21,7 @@ const { listNativePads, findNativePads } = require("./native-pads.cjs");
 const { startNativeInput } = require("./native-input.cjs");
 const { InGameWindow } = require("./ingame.cjs");
 const { backendEnv } = require("./backend-env.cjs");
+const { createTray, showDesktop } = require("./windows-tray.cjs");
 
 // Never use an inherited Linux launcher path for a Windows shortcut or restart.
 const appImage = process.platform === "linux" && process.env.APPIMAGE;
@@ -195,6 +196,8 @@ let backend = null; // the Python child process
 let stopping = null; // shared by profile switch and quit
 let quitting = false;
 let win = null;
+let tray = null;
+let widget = null;
 let stopNativeInput = null; // teardown for the kernel pad reader (native-input.cjs)
 
 // ── Backend lifecycle ────────────────────────────────────────────────────────
@@ -490,7 +493,20 @@ function createWindow(url, fullscreen) {
       sendPadEvent(win, "gone", { node, pad });
     },
   }, padPython);
+  if (process.platform === "win32") {
+    const { Tray, Menu } = require("electron");
+    tray = createTray({ Tray, Menu, icon: ICON, win, quit: () => app.quit(), quitting: () => quitting });
+    const { gameBar, readStatus } = require("./windows-gamebar.cjs");
+    widget = gameBar({
+      local: process.env.LOCALAPPDATA,
+      status: async () => backend && !stopping ? readStatus(backendAddr) : "offline",
+      show: () => { if (!quitting) showDesktop(win); },
+    });
+    void widget.tick();
+  }
   win.on("closed", () => {
+    tray?.destroy();
+    widget?.stop();
     win = null;
     if (ingame) { ingame.stop(); ingame = null; }
     if (stopNativeInput) { stopNativeInput(); stopNativeInput = null; }
@@ -751,11 +767,7 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   app.on("second-instance", (_e, argv) => {
-    if (win) {
-      if (win.isMinimized()) win.restore();
-      if (!win.isVisible()) win.show();
-      win.focus();
-    }
+    showDesktop(win);
     const id = launchArg(argv);
     if (id) {
       if (win) win.webContents.send("romm:launch", id);
@@ -769,6 +781,7 @@ if (!app.requestSingleInstanceLock()) {
   app.on("before-quit", event => {
     const alreadyQuitting = quitting;
     quitting = true;
+    widget?.stop();
     if (!backend && !stopping) return;
     event.preventDefault();
     if (alreadyQuitting && stopping) return;

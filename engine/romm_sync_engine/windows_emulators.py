@@ -235,9 +235,8 @@ def data_dir(key, exe, settings=None):
                       'xemu': 'xemu/xemu'}.get(key, key)
 
 
-def pids(key, settings=None):
+def _match_process(key, settings, *, monitor=False):
     """Recognise normal builds, forks and an explicitly selected, renamed exe."""
-    import psutil
     from pathlib import PureWindowsPath
 
     if key == 'retroarch':
@@ -250,18 +249,92 @@ def pids(key, settings=None):
     names = {f'{stem}.exe'.casefold() for stem in spec['binaries']}
     if key == 'xenia':
         names.update({'xenia.exe', 'xenia_canary_mousehook.exe', 'xenia_canary_netplay.exe'})
+    if key == 'dolphin':
+        names.add('dolphin.exe')
     pinned = PureWindowsPath(selected) if selected else None
-    result = []
-    for proc in psutil.process_iter(['pid', 'name', 'exe']):
-        info = proc.info
+
+    def matches(info):
         name = (info['name'] or '').casefold()
         path = info['exe']
         if key == 'shadps4' and name == 'shadps4qtlauncher.exe':
-            continue
-        if (name in names or (pinned and path and PureWindowsPath(path) == pinned)
-                or (key in ('rpcs3', 'xenia', 'xemu', 'vita3k', 'shadps4') and pinned and not path and name == pinned.name.casefold())):
-            result.append(info['pid'])
-    return result
+            return False
+        if name in names:
+            return True
+        if not pinned:
+            return False
+        if path:
+            return PureWindowsPath(path) == pinned
+        # Hold saves conservatively. Never broaden the set of window-close
+        # targets for a pinned Switch build with an unreadable path.
+        return ((monitor or key in ('rpcs3', 'xenia', 'xemu', 'vita3k', 'shadps4'))
+                and name == pinned.name.casefold())
+
+    return matches
+
+
+def pids(key, settings=None):
+    """Fresh results only. Some callers use these PIDs to request window close."""
+    import psutil
+    match = _match_process(key, settings)
+    return [p.info['pid'] for p in psutil.process_iter(['pid', 'name', 'exe'])
+            if match(p.info)]
+
+
+class WindowsProcWatch:
+    """One snapshot per poll, shared by AutoSync and offline play tracking.
+
+    A launcher may go away briefly before its replacement becomes visible.
+    Require two seconds of absence before reporting the last process gone.
+    Never signal a cached PID, including after PID reuse.
+    """
+    def __init__(self, settings):
+        import threading
+        self.settings = settings
+        self.identity = None
+        self._seen = {}
+        self._lock = threading.Lock()
+
+    def poll(self):
+        import psutil
+        import time
+        from .proc_watch import KINDS
+
+        with self._lock:
+            kinds = (*KINDS, 'ppsspp')
+            known = specs()
+            matchers = {k: _match_process(k, self.settings, monitor=True)
+                        for k in (*kinds, 'armsx2') if k == 'retroarch' or k in known}
+            found = {key: set() for key in kinds}
+            for proc in psutil.process_iter(['pid', 'name', 'exe', 'create_time']):
+                info = proc.info
+                for key, match in matchers.items():
+                    if match(info):
+                        kind = 'pcsx2' if key == 'armsx2' else key
+                        created = info.get('create_time')
+                        found[kind].add((info['pid'], created))
+
+            now = time.monotonic()
+            for key, processes in found.items():
+                if processes:
+                    self._seen[key] = (now, processes)
+                elif key in self._seen and now - self._seen[key][0] >= 2:
+                    del self._seen[key]
+            # Only recover play time if one unambiguous process survived.
+            live = [(key, pid, created) for key, (_, processes) in self._seen.items()
+                    for pid, created in processes]
+            self.identity = list(live[0]) if len(live) == 1 and live[0][2] else None
+            return {key: key in self._seen for key in kinds}
+
+    def holds(self, kind):
+        """Keep the save guard active across a brief handoff, never return a PID."""
+        import time
+        with self._lock:
+            seen = self._seen.get(kind)
+            return seen is not None and time.monotonic() - seen[0] < 2
+
+    @staticmethod
+    def next_interval(running):
+        return 1.0
 
 
 def status(settings):

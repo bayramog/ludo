@@ -39,6 +39,8 @@ class HostProfile:
     name: str = "unknown"
     in_steam: bool = False
     ingame_menu: bool = False
+    # Electron's Windows backend owns a kill-on-close job. Only games leave it.
+    independent_emulator: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, "version", str(self.version).lstrip("vV"))
