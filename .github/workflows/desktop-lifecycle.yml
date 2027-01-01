@@ -76,3 +76,54 @@ jobs:
         run: python desktop/tools/prepare_windows_runtime.py --sigil sigil-build/source --output "$env:RUNNER_TEMP/Ludo İzmir 東京"
       - name: Exercise the backend, archives and save callbacks without system Python on PATH
         run: '& "$env:RUNNER_TEMP/Ludo İzmir 東京/python/python.exe" -B desktop/tests/windows_runtime.py'
+
+  gamebar-windows:
+    name: Xbox Game Bar widget (unsigned x64)
+    runs-on: windows-2022
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: desktop/gamebar
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Restore and build the UWP package
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $msbuild = & $vswhere -latest -products '*' -version '[17.0,18.0)' -requires `
+            Microsoft.Component.MSBuild Microsoft.VisualStudio.ComponentGroup.UWP.NetCoreAndStandard `
+            Microsoft.VisualStudio.Component.Windows10SDK.19041 -find 'MSBuild\Current\Bin\MSBuild.exe'
+          if (!$msbuild) { throw 'Visual Studio 2022 with UWP and Windows SDK 19041 is required' }
+          & $msbuild Ludo.GameBar.csproj /restore /t:Build /m /v:minimal `
+            /p:Configuration=Debug /p:Platform=x64 /p:AppxPackageSigningEnabled=false `
+            /p:AppxBundle=Never /p:GenerateAppxPackageOnBuild=true
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check the unsigned package and widget registration
+        run: |
+          $packages = @(Get-ChildItem AppPackages -Recurse -File -Include *.appx,*.msix |
+            Where-Object { $_.FullName -notmatch '[\\/]Dependencies[\\/]' })
+          if ($packages.Count -ne 1) { throw "Expected one widget package, found $($packages.Count)" }
+          $zip = [IO.Compression.ZipFile]::OpenRead($packages[0].FullName)
+          try {
+            if ($zip.GetEntry('AppxSignature.p7x')) { throw 'Unexpected signature' }
+            foreach ($file in 'AppxManifest.xml', 'Ludo.GameBar.exe', 'Microsoft.Gaming.XboxGameBar.winmd') {
+              if (!$zip.GetEntry($file).Length) { throw "Missing or empty package file: $file" }
+            }
+            $reader = [IO.StreamReader]::new($zip.GetEntry('AppxManifest.xml').Open())
+            try { [xml]$manifest = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            $id = $manifest.Package.Identity
+            if ($id.Name -cne 'Ludo.GameBar' -or $id.Publisher -cne 'CN=Ludo' -or $id.ProcessorArchitecture -ne 'x64') {
+              throw 'Unexpected package identity or architecture'
+            }
+            $app = $manifest.Package.Applications.Application
+            $widget = $app.Extensions.Extension.AppExtension | Where-Object {
+              $_.Name -ceq 'microsoft.gameBarUIExtension' -and $_.Id -ceq 'Ludo'
+            }
+            if ($app.Executable -ine 'Ludo.GameBar.exe' -or $widget.Properties.GameBarWidget.Type -cne 'Standard') {
+              throw 'Ludo Game Bar extension is missing or invalid'
+            }
+          } finally {
+            $zip.Dispose()
+          }
