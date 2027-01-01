@@ -2,8 +2,11 @@
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
          xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
          xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
-         IgnorableNamespaces="uap uap3">
+         xmlns:mp="http://schemas.microsoft.com/appx/2014/phone/manifest"
+         IgnorableNamespaces="uap uap3 mp">
   <Identity Name="Ludo.GameBar" Publisher="CN=Ludo" Version="1.0.0.0" />
+  <mp:PhoneIdentity PhoneProductId="01cdcd81-b1a8-4aed-838b-df0bdd2161e1"
+                    PhonePublisherId="00000000-0000-0000-0000-000000000000" />
   <Properties>
     <DisplayName>Ludo for Game Bar</DisplayName>
     <PublisherDisplayName>Ludo</PublisherDisplayName>
