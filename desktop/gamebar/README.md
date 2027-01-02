@@ -29,20 +29,23 @@ There is no guarantee of an immediate upload while Desktop is closed.
 ## Optional Xbox Game Bar widget
 
 Build `Ludo.GameBar.csproj` separately on Windows in Visual Studio 2022 with the
-UWP workload, Windows 10 SDK 19041 and the x64 target. Restore NuGet packages
-and build Debug. The source project does not contain a signing key. For a signed
-development package, use a trusted development certificate whose subject matches
-the manifest publisher. Changing the package identity requires updating
-`PACKAGE_FAMILY` in the desktop bridge and running the contract test.
+UWP workload, Windows 10 SDK 19041 and the x64 target. Restore NuGet packages.
+Use Debug for local development and Release (.NET Native) for testing on a PC
+without the development frameworks. The source project contains no signing key.
+For a signed development package, use a trusted development certificate whose
+subject matches the manifest publisher. Changing the package identity requires
+updating `PACKAGE_FAMILY` in the desktop bridge and running the contract test.
 
-On pushes to `bayramog/ludo` branch `feat/windows-gamebar-build`, the Desktop
-backend lifecycle workflow keeps an unsigned x64 Debug artifact for one day.
-Match the commit SHA and run attempt in its name to the successful widget job.
-After extraction, check both files against `SHA256SUMS` before signing.
-`Dependencies.xml` comes from the built manifest. Check the target Windows
-version and installed framework names, publishers and minimum versions on the
-test PC. Framework installers and certificates are not included. Signing
-changes the MSIX hash.
+The Desktop backend lifecycle workflow builds and validates both configurations.
+Only pushes to `bayramog/ludo` branch `feat/windows-gamebar-build` retain the
+unsigned x64 Release artifact for one day. Match the commit SHA and run attempt
+in its name to the successful Release job. After extraction, check both files
+against `SHA256SUMS` before signing. Signing changes the MSIX hash.
+
+`Dependencies.xml` comes from the packaged manifest. Compare its target Windows
+version and framework requirements with the test user's registered packages.
+Check the name, publisher, minimum version, x64 or neutral architecture and
+package status. Framework installers and certificates are not included.
 
 After deploying the widget locally, start Ludo Desktop, press Win+G and select
 **Ludo** from the widget menu. The widget reads a small status snapshot from its

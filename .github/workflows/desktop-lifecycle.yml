@@ -78,7 +78,13 @@ jobs:
         run: '& "$env:RUNNER_TEMP/Ludo İzmir 東京/python/python.exe" -B desktop/tests/windows_runtime.py'
 
   gamebar-windows:
-    name: Xbox Game Bar widget (unsigned x64)
+    name: Xbox Game Bar widget (unsigned x64 ${{ matrix.configuration }})
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: [Debug, Release]
+    env:
+      WIDGET_CONFIGURATION: ${{ matrix.configuration }}
     runs-on: windows-2022
     timeout-minutes: 15
     defaults:
@@ -97,7 +103,7 @@ jobs:
             Microsoft.VisualStudio.Component.Windows10SDK.19041 -find 'MSBuild\Current\Bin\MSBuild.exe'
           if (!$msbuild) { throw 'Visual Studio 2022 with UWP and Windows SDK 19041 is required' }
           & $msbuild Ludo.GameBar.csproj /restore /t:Build /m /v:minimal `
-            /p:Configuration=Debug /p:Platform=x64 /p:AppxPackageSigningEnabled=false `
+            "/p:Configuration=$env:WIDGET_CONFIGURATION" /p:Platform=x64 /p:AppxPackageSigningEnabled=false `
             /p:AppxBundle=Never /p:GenerateAppxPackageOnBuild=true
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Check the unsigned package and widget registration
@@ -108,11 +114,19 @@ jobs:
           $zip = [IO.Compression.ZipFile]::OpenRead($packages[0].FullName)
           try {
             if ($zip.GetEntry('AppxSignature.p7x')) { throw 'Unexpected signature' }
-            foreach ($file in 'AppxManifest.xml', 'Ludo.GameBar.exe', 'Microsoft.Gaming.XboxGameBar.winmd') {
+            foreach ($file in 'AppxManifest.xml', 'Ludo.GameBar.exe', 'Microsoft.Gaming.XboxGameBar.winmd', 'Microsoft.Gaming.XboxGameBar.dll') {
               if (!$zip.GetEntry($file).Length) { throw "Missing or empty package file: $file" }
             }
             $reader = [IO.StreamReader]::new($zip.GetEntry('AppxManifest.xml').Open())
             try { [xml]$manifest = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            if ($env:WIDGET_CONFIGURATION -eq 'Release') {
+              $development = $manifest.Package.Dependencies.PackageDependency | Where-Object {
+                $_.Name -match '(^|\.)Debug(\.|$)|^Microsoft\.NET\.Core(Runtime|Framework)\.'
+              }
+              if ($development -or $zip.GetEntry('ucrtbased.dll')) {
+                throw 'Release contains a development framework or debug CRT'
+              }
+            }
             $id = $manifest.Package.Identity
             if ($id.Name -cne 'Ludo.GameBar' -or $id.Publisher -cne 'CN=Ludo' -or $id.ProcessorArchitecture -ne 'x64') {
               throw 'Unexpected package identity or architecture'
@@ -140,11 +154,13 @@ jobs:
             $hash = Get-FileHash -LiteralPath (Join-Path $out $_) -Algorithm SHA256
             "$($hash.Hash.ToLowerInvariant())  $_"
           } | Set-Content (Join-Path $out 'SHA256SUMS') -Encoding ascii
-      - name: Save the verified unsigned test package
-        if: github.event_name == 'push' && github.repository == 'bayramog/ludo' && github.ref == 'refs/heads/feat/windows-gamebar-build'
+      - name: Save the verified unsigned Release package
+        if: >-
+          matrix.configuration == 'Release' && github.event_name == 'push' &&
+          github.repository == 'bayramog/ludo' && github.ref == 'refs/heads/feat/windows-gamebar-build'
         uses: actions/upload-artifact@v7
         with:
-          name: ludo-gamebar-unsigned-x64-${{ github.sha }}-${{ github.run_attempt }}
+          name: ludo-gamebar-unsigned-release-x64-${{ github.sha }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/ludo-gamebar/Ludo.GameBar.msix
             ${{ runner.temp }}/ludo-gamebar/Dependencies.xml
