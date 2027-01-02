@@ -35,6 +35,15 @@ development package, use a trusted development certificate whose subject matches
 the manifest publisher. Changing the package identity requires updating
 `PACKAGE_FAMILY` in the desktop bridge and running the contract test.
 
+On pushes to `bayramog/ludo` branch `feat/windows-gamebar-build`, the Desktop
+backend lifecycle workflow keeps an unsigned x64 Debug artifact for one day.
+Match the commit SHA and run attempt in its name to the successful widget job.
+After extraction, check both files against `SHA256SUMS` before signing.
+`Dependencies.xml` comes from the built manifest. Check the target Windows
+version and installed framework names, publishers and minimum versions on the
+test PC. Framework installers and certificates are not included. Signing
+changes the MSIX hash.
+
 After deploying the widget locally, start Ludo Desktop, press Win+G and select
 **Ludo** from the widget menu. The widget reads a small status snapshot from its
 own LocalState. The unpackaged Desktop host checks for that folder in the current
